@@ -385,6 +385,9 @@ fn eval_histogram_quantile(ctx: &EvalContext, args: &[Expr]) -> Result<Value, Pr
             .labels
             .get("le")
             .map_or(f64::INFINITY, |v| v.parse().unwrap_or(f64::INFINITY));
+        if le.is_nan() {
+            continue;
+        }
         let mut key_labels = s.labels.clone();
         key_labels.remove("le");
         key_labels.remove("__name__");
@@ -395,7 +398,7 @@ fn eval_histogram_quantile(ctx: &EvalContext, args: &[Expr]) -> Result<Value, Pr
 
     let mut result = Vec::new();
     for (key, mut buckets) in groups {
-        buckets.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        buckets.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f64(a.0, b.0));
         let quantile_val = histogram_quantile_from_buckets(phi, &buckets);
         if let Some(labels) = group_labels_map.remove(&key) {
             result.push(InstantSample {
@@ -410,20 +413,25 @@ fn eval_histogram_quantile(ctx: &EvalContext, args: &[Expr]) -> Result<Value, Pr
 
 /// Compute quantile from sorted histogram buckets (le, count) pairs.
 fn histogram_quantile_from_buckets(phi: f64, buckets: &[(f64, f64)]) -> f64 {
-    if buckets.is_empty() || phi.is_nan() {
+    let Some(&(last_le, total)) = buckets.last() else {
+        return f64::NAN;
+    };
+    let ok = buckets.len() >= 2 && last_le == f64::INFINITY && total.is_finite() && total > 0.0;
+    if !ok || phi.is_nan() || buckets.iter().any(|&(l, c)| l.is_nan() || c.is_nan()) {
         return f64::NAN;
     }
-    let phi = phi.clamp(0.0, 1.0);
-    let total = buckets.last().map_or(0.0, |b| b.1);
-    if total == 0.0 {
-        return f64::NAN;
+    if phi < 0.0 {
+        return f64::NEG_INFINITY;
+    } else if phi > 1.0 {
+        return f64::INFINITY;
     }
     let rank = phi * total;
-
-    let mut prev_count = 0.0;
-    let mut prev_le = 0.0;
-    for &(le, count) in buckets {
+    let (mut prev_count, mut prev_le) = (0.0, 0.0);
+    for (i, &(le, count)) in buckets.iter().enumerate() {
         if count >= rank {
+            if le == f64::INFINITY || (i == 0 && le <= 0.0) {
+                return if le == f64::INFINITY { prev_le } else { le };
+            }
             // Linear interpolation within this bucket.
             let bucket_count = count - prev_count;
             if bucket_count <= 0.0 {
@@ -432,10 +440,9 @@ fn histogram_quantile_from_buckets(phi: f64, buckets: &[(f64, f64)]) -> f64 {
             let fraction = (rank - prev_count) / bucket_count;
             return prev_le + fraction * (le - prev_le);
         }
-        prev_count = count;
-        prev_le = le;
+        (prev_count, prev_le) = (count, le);
     }
-    buckets.last().map_or(f64::NAN, |b| b.0)
+    f64::NAN
 }
 
 fn eval_string_arg(ctx: &EvalContext, arg: &Expr) -> Result<String, PromqlError> {
