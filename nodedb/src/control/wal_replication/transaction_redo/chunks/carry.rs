@@ -25,28 +25,28 @@ impl RedoChunkStore {
         &self,
         group_id: u64,
     ) -> Result<Vec<CarriedRedoStream>, RedoChunkError> {
-        let open: Vec<(u64, RedoStreamRef)> = self
+        let open: Vec<(u64, u64, RedoStreamRef)> = self
             .lock()
             .streams
             .values()
             .filter(|open| open.group_id == group_id)
-            .map(|open| (open.term, open.reference()))
+            .map(|open| (open.term, open.len, open.held_reference()))
             .collect();
         // The stream the read's own failure names: the group's first.
-        let Some(first) = open.first().map(|(_, reference)| reference.stream) else {
+        let Some(first) = open.first().map(|(_, _, reference)| reference.stream) else {
             return Ok(Vec::new());
         };
         let source = self.wal.read_source();
         tokio::task::spawn_blocking(move || {
             open.into_iter()
-                .map(|(term, reference)| {
+                .map(|(term, len, reference)| {
                     let chunks =
                         crate::wal::manager::stream_read::read_redo_stream(&source, &reference)
                             .map_err(|e| RedoChunkError::storage(reference.stream, e))?;
                     Ok(CarriedRedoStream {
                         stream: reference.stream,
                         term,
-                        len: reference.len,
+                        len,
                         chunks,
                     })
                 })
