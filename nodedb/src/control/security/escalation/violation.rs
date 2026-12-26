@@ -17,11 +17,10 @@
 //! that silently stops working.
 
 use crate::control::security::catalog::StoredAuthUser;
-use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
-use crate::control::server::shared::ddl::result::DdlError;
 use tracing::warn;
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::metadata_proposer::propose_catalog_batch_async;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::auth_context::AuthStatus;
 use crate::control::security::blacklist::store::user_entry_id;
@@ -161,7 +160,7 @@ fn replicate_verdict(state: &SharedState, verdict: StoredAuthUser, log_id: Strin
         if let Err(e) = propose_verdict(&owner, verdict).await {
             warn!(
                 user_id = %log_id,
-                error = %e.message,
+                error = %e,
                 "escalation verdict persisted locally but could not be replicated"
             );
         }
@@ -170,27 +169,18 @@ fn replicate_verdict(state: &SharedState, verdict: StoredAuthUser, log_id: Strin
 
 /// Apply the verdict's fields to the record read under the preparation lock,
 /// so a concurrent change to the account stays.
-async fn propose_verdict(state: &SharedState, verdict: StoredAuthUser) -> Result<(), DdlError> {
-    propose_rewrite(
-        state,
-        |catalog| {
-            Ok(Some(
-                catalog
-                    .get_auth_user(&verdict.id)?
-                    .unwrap_or_else(|| verdict.clone()),
-            ))
-        },
-        DdlError::internal("the escalated account has no record"),
-        |row| {
-            row.status = verdict.status.clone();
-            row.is_active = verdict.is_active;
-            row.escalation_suspensions = row
-                .escalation_suspensions
-                .max(verdict.escalation_suspensions);
-            Ok(Vec::new())
-        },
-        |row| CatalogEntry::PutAuthUser(Box::new(row)),
-    )
+async fn propose_verdict(state: &SharedState, verdict: StoredAuthUser) -> crate::Result<()> {
+    propose_catalog_batch_async(state, |catalog| {
+        let mut row = catalog
+            .get_auth_user(&verdict.id)?
+            .unwrap_or_else(|| verdict.clone());
+        row.status = verdict.status.clone();
+        row.is_active = verdict.is_active;
+        row.escalation_suspensions = row
+            .escalation_suspensions
+            .max(verdict.escalation_suspensions);
+        Ok(vec![CatalogEntry::PutAuthUser(Box::new(row))])
+    })
     .await
     .map(|_| ())
 }
