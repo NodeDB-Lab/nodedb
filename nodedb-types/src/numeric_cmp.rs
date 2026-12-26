@@ -41,6 +41,33 @@ pub fn cmp_f64(a: f64, b: f64) -> Ordering {
     }
 }
 
+/// Descending total order of two `f64` values with NaN always sorted last.
+/// `-0.0` equals `0.0`.
+pub fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    match b.partial_cmp(&a) {
+        Some(order) => order,
+        None => a.is_nan().cmp(&b.is_nan()),
+    }
+}
+
+/// Ascending total order of two `f32` values with NaN always sorted last.
+/// `-0.0` equals `0.0`.
+pub fn cmp_f32(a: f32, b: f32) -> Ordering {
+    match a.partial_cmp(&b) {
+        Some(order) => order,
+        None => a.is_nan().cmp(&b.is_nan()),
+    }
+}
+
+/// Descending total order of two `f32` values with NaN always sorted last.
+/// `-0.0` equals `0.0`.
+pub fn cmp_f32_desc(a: f32, b: f32) -> Ordering {
+    match b.partial_cmp(&a) {
+        Some(order) => order,
+        None => a.is_nan().cmp(&b.is_nan()),
+    }
+}
+
 /// A numeric string read as a number: integer text as an exact integer,
 /// fractional decimal text as an exact `Decimal`, and any other float text
 /// (an exponent, a fraction past the `Decimal` precision, `NaN`, `inf`) as
@@ -176,6 +203,24 @@ mod tests {
         assert_eq!(cmp_f64(f64::NEG_INFINITY, f64::NAN), Ordering::Less);
         assert_eq!(cmp_f64(f64::NAN, f64::NAN), Ordering::Equal);
         assert_eq!(cmp_f64(-0.0, 0.0), Ordering::Equal);
+
+        assert_eq!(cmp_f64_desc(5.0, 3.0), Ordering::Less);
+        assert_eq!(cmp_f64_desc(f64::NAN, f64::NEG_INFINITY), Ordering::Greater);
+        assert_eq!(cmp_f64_desc(f64::NEG_INFINITY, f64::NAN), Ordering::Less);
+        assert_eq!(cmp_f64_desc(f64::NAN, f64::NAN), Ordering::Equal);
+        assert_eq!(cmp_f64_desc(-0.0, 0.0), Ordering::Equal);
+
+        assert_eq!(cmp_f32(1.0, 2.0), Ordering::Less);
+        assert_eq!(cmp_f32(f32::NAN, f32::INFINITY), Ordering::Greater);
+        assert_eq!(cmp_f32(f32::NEG_INFINITY, f32::NAN), Ordering::Less);
+        assert_eq!(cmp_f32(f32::NAN, f32::NAN), Ordering::Equal);
+        assert_eq!(cmp_f32(-0.0, 0.0), Ordering::Equal);
+
+        assert_eq!(cmp_f32_desc(2.0, 1.0), Ordering::Less);
+        assert_eq!(cmp_f32_desc(f32::NAN, f32::NEG_INFINITY), Ordering::Greater);
+        assert_eq!(cmp_f32_desc(f32::NEG_INFINITY, f32::NAN), Ordering::Less);
+        assert_eq!(cmp_f32_desc(f32::NAN, f32::NAN), Ordering::Equal);
+        assert_eq!(cmp_f32_desc(-0.0, 0.0), Ordering::Equal);
         let nan = Numeric::Float(f64::NAN);
         assert_eq!(cmp_numeric(nan, Numeric::Int(i128::MAX)), Ordering::Greater);
         assert_eq!(cmp_numeric(Numeric::Int(i128::MIN), nan), Ordering::Less);
@@ -326,5 +371,30 @@ mod tests {
             assert_eq!(cmp_numeric(a, b), Ordering::Equal);
             assert_eq!(numeric_bucket_bits(a), numeric_bucket_bits(b));
         }
+    }
+
+    #[test]
+    fn cmp_float_places_positive_and_negative_nan_last_and_unifies_zeros() {
+        for nan in [f64::NAN, -f64::NAN] {
+            assert_eq!(cmp_f64(f64::INFINITY, nan), Ordering::Less);
+            assert_eq!(cmp_f64(nan, f64::NEG_INFINITY), Ordering::Greater);
+            assert_eq!(cmp_f64_desc(f64::NEG_INFINITY, nan), Ordering::Less);
+            assert_eq!(cmp_f64_desc(nan, f64::INFINITY), Ordering::Greater);
+        }
+        assert_eq!(cmp_f64(f64::NAN, -f64::NAN), Ordering::Equal);
+        assert_eq!(cmp_f64_desc(f64::NAN, -f64::NAN), Ordering::Equal);
+        assert_eq!(cmp_f64(-0.0, 0.0), Ordering::Equal);
+        assert_eq!(cmp_f64_desc(-0.0, 0.0), Ordering::Equal);
+
+        for nan in [f32::NAN, -f32::NAN] {
+            assert_eq!(cmp_f32(f32::INFINITY, nan), Ordering::Less);
+            assert_eq!(cmp_f32(nan, f32::NEG_INFINITY), Ordering::Greater);
+            assert_eq!(cmp_f32_desc(f32::NEG_INFINITY, nan), Ordering::Less);
+            assert_eq!(cmp_f32_desc(nan, f32::INFINITY), Ordering::Greater);
+        }
+        assert_eq!(cmp_f32(f32::NAN, -f32::NAN), Ordering::Equal);
+        assert_eq!(cmp_f32_desc(f32::NAN, -f32::NAN), Ordering::Equal);
+        assert_eq!(cmp_f32(-0.0_f32, 0.0_f32), Ordering::Equal);
+        assert_eq!(cmp_f32_desc(-0.0_f32, 0.0_f32), Ordering::Equal);
     }
 }
