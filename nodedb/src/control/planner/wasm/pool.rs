@@ -2,31 +2,34 @@
 
 //! WASM instance pool: pre-warmed wasmtime instances per function.
 //!
-//! Creating a wasmtime Store + Instance is moderately expensive (~10μs).
-//! The pool pre-warms a configurable number of instances per function
-//! and recycles them after invocation.
+//! An instance runs one invocation and is dropped. Linear memory, globals and
+//! tables a call changed cannot all be restored, so none is reused.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use wasmtime::{Engine, Instance, Module, Store, StoreLimits, StoreLimitsBuilder};
 
-/// Per-tenant WASM instance pool.
-///
-/// Keyed by function name. Each function has a bounded pool of pre-created
-/// instances. When the pool is empty, a new instance is created on-demand.
-/// Pool key: (tenant_id, function_name) for tenant isolation.
-type PoolKey = (u64, String);
+use crate::types::{DatabaseId, TenantId};
 
+/// The function and module a warm instance was built from. A replaced module
+/// has a new hash, so it never gets an instance of the old one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PoolKey {
+    pub database_id: DatabaseId,
+    pub tenant_id: TenantId,
+    pub function: String,
+    pub module_hash: String,
+}
+
+/// Bounded set of unused pre-created instances per [`PoolKey`].
 pub struct WasmInstancePool {
     engine: Engine,
     pools: Mutex<HashMap<PoolKey, Vec<PooledInstance>>>,
     pool_size: usize,
 }
 
-/// A pooled wasmtime instance with its Store.
-///
-/// Store carries fuel + memory limits and is reset between invocations.
+/// An unused wasmtime instance with its `Store`.
 pub struct PooledInstance {
     pub store: Store<StoreLimits>,
     pub instance: Instance,
@@ -49,69 +52,75 @@ impl WasmInstancePool {
         }
     }
 
-    /// Acquire an instance for the given tenant+function. Takes from pool or creates new.
+    /// Take an unused instance for `key`, or create one.
     pub fn acquire(
         &self,
-        tenant_id: u64,
-        func_name: &str,
+        key: &PoolKey,
         module: &Module,
         fuel: u64,
         memory_bytes: usize,
     ) -> crate::Result<PooledInstance> {
-        let key = (tenant_id, func_name.to_string());
-        {
-            let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(pool) = pools.get_mut(&key)
-                && let Some(mut inst) = pool.pop()
-            {
-                inst.store
-                    .set_fuel(fuel)
-                    .map_err(|e| crate::Error::Internal {
-                        detail: format!("failed to set WASM fuel: {e}"),
-                    })?;
-                *inst.store.data_mut() = build_store_limits(memory_bytes);
-                return Ok(inst);
-            }
-        }
-        self.create_instance(module, fuel, memory_bytes)
+        let warm = self
+            .pools
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(key)
+            .and_then(Vec::pop);
+        let Some(mut instance) = warm else {
+            return self.create_instance(module, fuel, memory_bytes);
+        };
+        set_fuel(&mut instance.store, fuel)?;
+        *instance.store.data_mut() = build_store_limits(memory_bytes);
+        Ok(instance)
     }
 
-    /// Return an instance to the pool after use.
-    pub fn release(&self, tenant_id: u64, func_name: &str, instance: PooledInstance) {
-        let key = (tenant_id, func_name.to_string());
-        let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = pools.entry(key).or_default();
-        if pool.len() < self.pool_size {
-            pool.push(instance);
-        }
-    }
-
-    /// Pre-warm the pool for a tenant+function.
+    /// Pre-warm up to `count` instances for `key`, capped at the pool size.
     pub fn warm(
         &self,
-        tenant_id: u64,
-        func_name: &str,
+        key: &PoolKey,
         module: &Module,
         fuel: u64,
         memory_bytes: usize,
         count: usize,
     ) -> crate::Result<()> {
-        let mut instances = Vec::with_capacity(count);
-        for _ in 0..count {
+        let missing = {
+            let pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
+            let current = pools.get(key).map_or(0, Vec::len);
+            self.pool_size.saturating_sub(current).min(count)
+        };
+        if missing == 0 {
+            return Ok(());
+        }
+        let mut instances = Vec::with_capacity(missing);
+        for _ in 0..missing {
             instances.push(self.create_instance(module, fuel, memory_bytes)?);
         }
-        let key = (tenant_id, func_name.to_string());
         let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = pools.entry(key).or_default();
-        pool.extend(instances);
+        let pool = pools.entry(key.clone()).or_default();
+        let room = self.pool_size.saturating_sub(pool.len());
+        pool.extend(instances.into_iter().take(room));
         Ok(())
     }
 
-    /// Remove all pooled instances for a tenant+function (on DROP FUNCTION).
-    pub fn evict(&self, tenant_id: u64, func_name: &str) {
-        let key = (tenant_id, func_name.to_string());
-        let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
-        pools.remove(&key);
+    /// Number of unused instances held for `key`.
+    pub fn warm_count(&self, key: &PoolKey) -> usize {
+        self.pools
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .map_or(0, Vec::len)
+    }
+
+    /// Drop every instance of one function, across its module versions.
+    pub fn evict(&self, database_id: DatabaseId, tenant_id: TenantId, function: &str) {
+        self.pools
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|key, _| {
+                key.database_id != database_id
+                    || key.tenant_id != tenant_id
+                    || key.function != function
+            });
     }
 
     fn create_instance(
@@ -122,9 +131,7 @@ impl WasmInstancePool {
     ) -> crate::Result<PooledInstance> {
         let mut store = Store::new(&self.engine, build_store_limits(memory_bytes));
         store.limiter(|lim| lim);
-        store.set_fuel(fuel).map_err(|e| crate::Error::Internal {
-            detail: format!("failed to set WASM fuel: {e}"),
-        })?;
+        set_fuel(&mut store, fuel)?;
 
         // WASI restrictions: no imports provided → pure compute only.
         // Any attempt to call filesystem/network/clock functions will trap.
@@ -132,9 +139,14 @@ impl WasmInstancePool {
             Instance::new(&mut store, module, &[]).map_err(|e| crate::Error::BadRequest {
                 detail: format!("WASM instantiation failed: {e}"),
             })?;
-
         Ok(PooledInstance { store, instance })
     }
+}
+
+fn set_fuel(store: &mut Store<StoreLimits>, fuel: u64) -> crate::Result<()> {
+    store.set_fuel(fuel).map_err(|e| crate::Error::Internal {
+        detail: format!("failed to set WASM fuel: {e}"),
+    })
 }
 
 #[cfg(test)]
