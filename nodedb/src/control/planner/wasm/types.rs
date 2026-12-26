@@ -2,20 +2,33 @@
 
 //! SQL ↔ WASM type mapping.
 
+use nodedb_types::columnar::{ColumnType, FloatWidth, IntWidth};
 use wasmtime::ValType;
 
 /// Map a SQL type string to a WASM value type.
 ///
 /// Scalar types map directly. Composite types (ROW) map to i32 pointer
 /// into WASM linear memory where the struct is serialized as MessagePack.
-/// FLOAT[] (vector) maps to i32 pointer + i32 length pair.
+/// An array type, `FLOAT[]` included, maps to one i32 pointer.
 pub fn sql_type_to_wasm(sql_type: &str) -> Option<ValType> {
+    // The declared width decides, as it does for a column.
+    match sql_type.parse::<ColumnType>() {
+        Ok(ColumnType::Int64) => {
+            return IntWidth::from_declared_type(sql_type).map(|width| match width {
+                IntWidth::I16 | IntWidth::I32 => ValType::I32,
+                IntWidth::I64 => ValType::I64,
+            });
+        }
+        Ok(ColumnType::Float64) => {
+            return FloatWidth::from_declared_type(sql_type).map(|width| match width {
+                FloatWidth::F32 => ValType::F32,
+                FloatWidth::F64 => ValType::F64,
+            });
+        }
+        _ => {}
+    }
     let upper = sql_type.to_uppercase();
     match upper.as_str() {
-        "INT" | "INTEGER" | "INT4" => Some(ValType::I32),
-        "BIGINT" | "INT8" => Some(ValType::I64),
-        "FLOAT" | "REAL" | "FLOAT4" => Some(ValType::F32),
-        "DOUBLE" | "FLOAT8" | "DOUBLE PRECISION" => Some(ValType::F64),
         "BOOLEAN" | "BOOL" => Some(ValType::I32),
         "TEXT" | "VARCHAR" | "STRING" => Some(ValType::I32), // ptr to linear memory
         "BYTEA" | "BLOB" => Some(ValType::I32),
@@ -52,10 +65,16 @@ pub fn wasm_type_to_sql(wasm_type: &ValType) -> &'static str {
     }
 }
 
-/// Compare two ValType values by their debug representation.
-/// wasmtime::ValType doesn't implement PartialEq in all versions.
+/// Whether two scalar value types are the same. [`sql_type_to_wasm`] yields
+/// only the four numeric types.
 fn valtype_eq(a: &ValType, b: &ValType) -> bool {
-    format!("{a:?}") == format!("{b:?}")
+    matches!(
+        (a, b),
+        (ValType::I32, ValType::I32)
+            | (ValType::I64, ValType::I64)
+            | (ValType::F32, ValType::F32)
+            | (ValType::F64, ValType::F64)
+    )
 }
 
 /// Validate that a WASM module's exported function signature matches

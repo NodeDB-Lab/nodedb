@@ -5,10 +5,28 @@ fn sql_type_mapping() {
     assert_eq!(sql_type_to_arrow("TEXT"), Some(DataType::Utf8));
     assert_eq!(sql_type_to_arrow("INT"), Some(DataType::Int32));
     assert_eq!(sql_type_to_arrow("BIGINT"), Some(DataType::Int64));
-    assert_eq!(sql_type_to_arrow("FLOAT"), Some(DataType::Float32));
+    assert_eq!(sql_type_to_arrow("FLOAT"), Some(DataType::Float64));
     assert_eq!(sql_type_to_arrow("DOUBLE"), Some(DataType::Float64));
     assert_eq!(sql_type_to_arrow("BOOLEAN"), Some(DataType::Boolean));
     assert_eq!(sql_type_to_arrow("NONSENSE"), None);
+}
+
+/// A parameter takes each number type a WASM signature and a column take.
+#[test]
+fn a_number_parameter_has_its_declared_width() {
+    for (name, expected) in [
+        ("SMALLINT", DataType::Int16),
+        ("INT4", DataType::Int32),
+        ("INT64", DataType::Int64),
+        ("REAL", DataType::Float32),
+        ("FLOAT32", DataType::Float32),
+        ("FLOAT64", DataType::Float64),
+        ("DOUBLE PRECISION", DataType::Float64),
+    ] {
+        assert_eq!(sql_type_to_arrow(name), Some(expected), "{name}");
+    }
+    assert_eq!(sql_type_to_arrow("BLOB"), Some(DataType::Binary));
+    assert_eq!(sql_type_to_arrow("INT DEFAULT 5"), None);
 }
 
 #[test]

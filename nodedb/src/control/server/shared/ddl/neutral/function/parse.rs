@@ -10,6 +10,7 @@
 
 use arrow::datatypes::DataType;
 use nodedb_sql::parser::preprocess::lex::keyword_position_outside_literals;
+use nodedb_types::columnar::{ColumnType, FloatWidth, IntWidth};
 
 use crate::control::security::catalog::FunctionParam;
 
@@ -19,17 +20,29 @@ use super::super::super::result::DdlError;
 
 /// Map SQL type name to Arrow DataType.
 pub(super) fn sql_type_to_arrow(sql_type: &str) -> Option<DataType> {
+    // The declared width of a number decides, as it does for a column.
+    match sql_type.parse::<ColumnType>() {
+        Ok(ColumnType::Int64) => {
+            return IntWidth::from_declared_type(sql_type).map(|width| match width {
+                IntWidth::I16 => DataType::Int16,
+                IntWidth::I32 => DataType::Int32,
+                IntWidth::I64 => DataType::Int64,
+            });
+        }
+        Ok(ColumnType::Float64) => {
+            return FloatWidth::from_declared_type(sql_type).map(|width| match width {
+                FloatWidth::F32 => DataType::Float32,
+                FloatWidth::F64 => DataType::Float64,
+            });
+        }
+        _ => {}
+    }
     let upper = sql_type.trim().to_uppercase();
     match upper.as_str() {
         "TEXT" | "VARCHAR" | "STRING" => Some(DataType::Utf8),
-        "INT" | "INT4" | "INTEGER" => Some(DataType::Int32),
-        "INT2" | "SMALLINT" => Some(DataType::Int16),
-        "INT8" | "BIGINT" => Some(DataType::Int64),
-        "FLOAT" | "FLOAT4" | "REAL" => Some(DataType::Float32),
-        "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" => Some(DataType::Float64),
         "DECIMAL" | "NUMERIC" => Some(DataType::Decimal128(38, 10)),
         "BOOL" | "BOOLEAN" => Some(DataType::Boolean),
-        "BYTEA" | "BINARY" => Some(DataType::Binary),
+        "BYTEA" | "BLOB" | "BINARY" => Some(DataType::Binary),
         _ => parse_parameterized_decimal(&upper),
     }
 }
