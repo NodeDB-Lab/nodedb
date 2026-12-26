@@ -6,9 +6,9 @@ use sqlparser::ast;
 
 use super::super::dml_helpers::{
     KvInsertParams, VectorPrimaryInsertParams, bind_insert_select_columns, build_kv_insert_plan,
-    build_vector_primary_insert_plan, insert_select_targets, is_vector_primary,
-    name_insert_select_outputs, refuse_row_arity_mismatch, refuse_vector_primary_shape,
-    resolve_insert_columns,
+    build_vector_primary_insert_plan, expand_insert_select_stars, insert_select_targets,
+    is_vector_primary, name_insert_select_outputs, refuse_row_arity_mismatch,
+    refuse_vector_primary_shape, resolve_insert_columns,
 };
 use super::target::{
     OnConflict, classify_on_conflict, column_schema, insert_columns, resolve_target, target_scope,
@@ -225,6 +225,11 @@ fn plan_insert_select(
     temporal: crate::TemporalScope,
 ) -> Result<Vec<SqlPlan>> {
     refuse_vector_primary_shape(target.info, "INSERT ... SELECT")?;
+    let expanded = expand_insert_select_stars(source, select, catalog, functions, temporal)?;
+    let (source, select) = match &expanded {
+        Some((q, s)) => (q, s),
+        None => (source, select),
+    };
     let names = insert_select_targets(target.columns, select, target.info)?;
     // Each copied row takes its interval from data read at run time, which
     // the plan cannot carry as a typed interval.

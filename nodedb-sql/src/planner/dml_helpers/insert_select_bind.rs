@@ -5,9 +5,9 @@
 use sqlparser::ast;
 
 use crate::error::{Result, SqlError};
-use crate::parser::normalize::normalize_ident;
+use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
 use crate::resolver::ColumnScope;
-use crate::resolver::columns::TableScope;
+use crate::resolver::columns::{ResolvedTable, TableScope};
 use crate::resolver::expr::convert_expr;
 use crate::types::*;
 
@@ -15,6 +15,92 @@ use crate::types::*;
 /// `INSERT ... SELECT` source. A user alias cannot start with it, so it
 /// never shadows a name an ORDER BY or HAVING clause refers to.
 const OUTPUT_NAME_PREFIX: &str = "__nodedb_insert_select_";
+
+/// Expand `*` and `t.*` items in an `INSERT ... SELECT` source when the
+/// `FROM` clause is a join or multi-table `FROM`.
+///
+/// Single-table sources return `Ok(None)` so existing raw-row copy paths keep
+/// working unchanged. Over a join, each closed-schema starred relation expands
+/// into explicit `qualifier.column` projections so `INSERT ... SELECT` writes
+/// the selected columns rather than the merged join row. An open-schema
+/// starred relation in a join returns `SqlError::Unsupported`.
+pub(crate) fn expand_insert_select_stars(
+    source: &ast::Query,
+    select: &ast::Select,
+    catalog: &dyn SqlCatalog,
+    functions: &crate::functions::registry::FunctionRegistry,
+    temporal: crate::TemporalScope,
+) -> Result<Option<(ast::Query, ast::Select)>> {
+    let is_multi_table =
+        select.from.len() > 1 || select.from.iter().any(|twj| !twj.joins.is_empty());
+    let has_star = select.projection.iter().any(|item| {
+        matches!(
+            item,
+            ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..)
+        )
+    });
+    if !is_multi_table || !has_star {
+        return Ok(None);
+    }
+
+    let scope = TableScope::resolve_from(catalog, functions, temporal, &select.from)?;
+    let mut expanded = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let relations: Vec<&ResolvedTable> = match item {
+            ast::SelectItem::Wildcard(_) => scope.tables_in_order().collect(),
+            ast::SelectItem::QualifiedWildcard(kind, _) => {
+                let name = match kind {
+                    ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                        normalize_object_name_checked(name)?
+                    }
+                    ast::SelectItemQualifiedWildcardKind::Expr(expr) => {
+                        return Err(SqlError::Unsupported {
+                            detail: format!("`{expr}.*` has no column list"),
+                        });
+                    }
+                };
+                let table = scope
+                    .table_by_ref(&name)
+                    .ok_or(SqlError::UnknownTable { name })?;
+                vec![table]
+            }
+            ast::SelectItem::UnnamedExpr(_)
+            | ast::SelectItem::ExprWithAlias { .. }
+            | ast::SelectItem::ExprWithAliases { .. } => {
+                expanded.push(item.clone());
+                continue;
+            }
+        };
+        for table in relations {
+            if table.info.open_schema {
+                return Err(SqlError::Unsupported {
+                    detail: format!(
+                        "INSERT ... SELECT over a join cannot expand `*` on open-schema \
+                         relation '{}'; name its columns explicitly",
+                        table.ref_name()
+                    ),
+                });
+            }
+            let qualifier = table.ref_name();
+            for col in &table.info.columns {
+                expanded.push(ast::SelectItem::UnnamedExpr(ast::Expr::CompoundIdentifier(
+                    vec![
+                        ast::Ident::with_quote('"', qualifier),
+                        ast::Ident::with_quote('"', col.name.as_str()),
+                    ],
+                )));
+            }
+        }
+    }
+
+    let mut new_source = source.clone();
+    let ast::SetExpr::Select(new_select) = new_source.body.as_mut() else {
+        return Ok(None);
+    };
+    new_select.projection = expanded;
+    let new_select_clone = (**new_select).clone();
+    Ok(Some((new_source, new_select_clone)))
+}
 
 /// The target column each SELECT-list item writes, in projection order.
 ///
