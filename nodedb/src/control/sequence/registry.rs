@@ -430,9 +430,10 @@ impl SequenceRegistry {
 
     /// Reset all sequences attached to a collection back to their start values.
     ///
-    /// Used by `TRUNCATE ... RESTART IDENTITY`. Finds all sequences whose names
-    /// match the implicit pattern `{collection}_{field}_seq` for the given
-    /// database and tenant, and resets each to its `start_value`.
+    /// Used by `TRUNCATE ... RESTART IDENTITY`. Resets each sequence that a
+    /// `SERIAL` column of the collection owns to its `start_value`. A sequence
+    /// is never picked by its name: `orders_archive_id_seq` can belong to
+    /// `orders_archive`.
     pub fn restart_sequences_for_collection(
         &self,
         database_id: u64,
@@ -440,22 +441,24 @@ impl SequenceRegistry {
         collection: &str,
     ) -> Result<(), SequenceError> {
         // A plan names a named database's collection by its qualified name. The
-        // implicit sequence's name holds the bare one.
+        // sequence's owner is the bare one.
         let collection = nodedb_types::CollectionKey::from_qualified_str(
             nodedb_types::DatabaseId::new(database_id),
             collection,
         )
         .map_or(collection, |key| key.name());
-        let prefix = format!("{database_id}:{tenant_id}:{collection}_");
-        let suffix = "_seq";
         // The lock never spans a propose, whose apply can take it for write.
         let matching: Vec<(String, i64)> = self
             .sequences
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .filter(|(key, handle)| key.starts_with(&prefix) && handle.def.name.ends_with(suffix))
-            .map(|(_, handle)| (handle.def.name.clone(), handle.def.start_value))
+            .values()
+            .filter(|handle| {
+                handle.def.database_id == database_id
+                    && handle.def.tenant_id == tenant_id
+                    && handle.def.owned_by_collection.as_deref() == Some(collection)
+            })
+            .map(|handle| (handle.def.name.clone(), handle.def.start_value))
             .collect();
         for (name, start) in matching {
             if !self.publish_state(database_id, tenant_id, &name, start, false)? {
