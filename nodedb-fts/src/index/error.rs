@@ -117,6 +117,10 @@ pub enum FtsIndexError<E: std::fmt::Display> {
         detail: String,
     },
 
+    /// A metadata blob (such as a synonym group record or index) failed to encode or decode.
+    #[error("FTS metadata '{subkey}' is corrupt: {detail}")]
+    CorruptMetadata { subkey: String, detail: String },
+
     /// Memory budget exhausted for the FTS engine.
     ///
     /// The operation requires more memory than the engine's remaining budget

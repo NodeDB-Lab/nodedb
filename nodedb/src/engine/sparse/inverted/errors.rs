@@ -38,7 +38,8 @@ pub(super) fn fts_index_err(e: nodedb_fts::FtsIndexError<crate::Error>) -> crate
         // does not decode.
         other @ (FtsIndexError::CorruptSegment { .. }
         | FtsIndexError::MissingSegment { .. }
-        | FtsIndexError::CorruptState { .. }) => crate::Error::SegmentCorrupted {
+        | FtsIndexError::CorruptState { .. }
+        | FtsIndexError::CorruptMetadata { .. }) => crate::Error::SegmentCorrupted {
             detail: other.to_string(),
         },
         other @ (FtsIndexError::SurrogateOutOfRange { .. }
