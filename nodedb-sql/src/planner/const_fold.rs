@@ -1077,20 +1077,20 @@ mod tests {
         let dur = fold_cast(SqlValue::String("1 hour".into()), "interval")
             .expect("interval cast must succeed")
             .expect("interval cast must fold");
-        assert!(matches!(dur, SqlValue::Duration(_)), "got {dur:?}");
+        assert!(matches!(dur, SqlValue::Duration(_)));
 
-        let uuid = fold_cast(
+        let id_val = fold_cast(
             SqlValue::String("00000000-0000-0000-0000-000000000001".into()),
             "uuid",
         )
         .expect("uuid cast must succeed")
         .expect("uuid cast must fold");
-        assert!(matches!(uuid, SqlValue::Uuid(_)), "got {uuid:?}");
+        assert!(matches!(id_val, SqlValue::Uuid(_)));
 
         let ts = fold_cast(SqlValue::String("2026-01-01 00:00:00".into()), "timestamp")
             .expect("timestamp cast must succeed")
             .expect("timestamp cast must fold");
-        assert!(matches!(ts, SqlValue::Timestamp(_)), "got {ts:?}");
+        assert!(matches!(ts, SqlValue::Timestamp(_)));
 
         assert!(fold_cast(SqlValue::String("not an interval".into()), "interval").is_err());
     }
