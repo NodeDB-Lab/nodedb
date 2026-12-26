@@ -97,10 +97,17 @@ impl Xorshift64 {
 }
 
 /// Ordered candidate for priority queues during search and construction.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct Candidate {
     pub dist: f32,
     pub id: u32,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        nodedb_types::numeric_cmp::cmp_f32(self.dist, other.dist) == std::cmp::Ordering::Equal
+            && self.id == other.id
+    }
 }
 
 impl Eq for Candidate {}
@@ -113,9 +120,39 @@ impl PartialOrd for Candidate {
 
 impl Ord for Candidate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.dist
-            .partial_cmp(&other.dist)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(self.id.cmp(&other.id))
+        nodedb_types::numeric_cmp::cmp_f32(self.dist, other.dist).then(self.id.cmp(&other.id))
+    }
+}
+
+#[cfg(test)]
+mod candidate_order_tests {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    use super::Candidate;
+
+    #[test]
+    fn candidate_heap_evicts_nan_first_and_pops_nan_last() {
+        let mut max_heap = BinaryHeap::new();
+        max_heap.push(Candidate { dist: 1.0, id: 1 });
+        max_heap.push(Candidate {
+            dist: f32::NAN,
+            id: 2,
+        });
+        max_heap.push(Candidate { dist: 5.0, id: 3 });
+        assert_eq!(max_heap.pop().unwrap().id, 2);
+        assert_eq!(max_heap.pop().unwrap().id, 3);
+        assert_eq!(max_heap.pop().unwrap().id, 1);
+
+        let mut min_heap = BinaryHeap::new();
+        min_heap.push(Reverse(Candidate {
+            dist: f32::NAN,
+            id: 2,
+        }));
+        min_heap.push(Reverse(Candidate { dist: 5.0, id: 3 }));
+        min_heap.push(Reverse(Candidate { dist: 1.0, id: 1 }));
+        assert_eq!(min_heap.pop().unwrap().0.id, 1);
+        assert_eq!(min_heap.pop().unwrap().0.id, 3);
+        assert_eq!(min_heap.pop().unwrap().0.id, 2);
     }
 }

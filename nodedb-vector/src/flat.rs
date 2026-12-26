@@ -221,17 +221,11 @@ impl FlatIndex {
             && candidates.len() > k
         {
             candidates.select_nth_unstable_by(k, |a, b| {
-                a.distance
-                    .partial_cmp(&b.distance)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance)
             });
             candidates.truncate(k);
         }
-        candidates.sort_by(|a, b| {
-            a.distance
-                .partial_cmp(&b.distance)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        candidates.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
         Ok(candidates)
     }
 

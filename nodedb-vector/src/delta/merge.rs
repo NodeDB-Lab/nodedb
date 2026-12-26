@@ -70,18 +70,12 @@ pub fn merge_results(
     // Partial sort to get top-k cheaply.
     if k < merged.len() {
         merged.select_nth_unstable_by(k, |a, b| {
-            a.distance
-                .partial_cmp(&b.distance)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance)
         });
         merged.truncate(k);
     }
 
-    merged.sort_unstable_by(|a, b| {
-        a.distance
-            .partial_cmp(&b.distance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    merged.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
 
     merged
 }

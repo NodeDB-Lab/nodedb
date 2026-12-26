@@ -287,24 +287,22 @@ fn matvec(r: &[f32], v: &[f32], dim: usize) -> Vec<f32> {
     out
 }
 
+fn cmp_f32_nan_last(a: f32, b: f32) -> std::cmp::Ordering {
+    a.partial_cmp(&b)
+        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
 fn pq_encode(v: &[f32], codebooks: &[Vec<Vec<f32>>], m: usize, sub_dim: usize) -> Vec<u8> {
-    let mut codes = Vec::with_capacity(m);
-    for (s, codebook) in codebooks.iter().enumerate().take(m) {
-        let offset = s * sub_dim;
-        let sub = &v[offset..offset + sub_dim];
-        let best = codebook
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                l2_sq(sub, a)
-                    .partial_cmp(&l2_sq(sub, b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        codes.push(best as u8);
-    }
-    codes
+    (0..m.min(codebooks.len()))
+        .map(|s| {
+            let sub = &v[s * sub_dim..(s + 1) * sub_dim];
+            codebooks[s]
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| cmp_f32_nan_last(l2_sq(sub, a), l2_sq(sub, b)))
+                .map_or(0, |(i, _)| i as u8)
+        })
+        .collect()
 }
 
 fn train_codebooks(
@@ -493,10 +491,10 @@ mod tests {
                 .iter()
                 .enumerate()
                 .min_by(|(_, a), (_, b)| {
-                    codec
-                        .exact_asymmetric_distance(&query, a)
-                        .partial_cmp(&codec.exact_asymmetric_distance(&query, b))
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    cmp_f32_nan_last(
+                        codec.exact_asymmetric_distance(&query, a),
+                        codec.exact_asymmetric_distance(&query, b),
+                    )
                 })
                 .map(|(idx, _)| idx)
                 .unwrap_or(usize::MAX);

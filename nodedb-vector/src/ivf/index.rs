@@ -360,16 +360,7 @@ impl IvfPqIndex {
 /// Index of the centroid in `centroids` nearest to `vector`. `0` when there
 /// are none.
 fn nearest(centroids: &[Vec<f32>], vector: &[f32], params: &IvfPqParams) -> usize {
-    let mut best = 0;
-    let mut best_dist = f32::MAX;
-    for (i, c) in centroids.iter().enumerate() {
-        let d = distance(vector, c, params.metric);
-        if d < best_dist {
-            best_dist = d;
-            best = i;
-        }
-    }
-    best
+    crate::distance::nearest_index(centroids.iter().map(|c| distance(vector, c, params.metric)))
 }
 
 /// `vector - centroid`, component-wise.

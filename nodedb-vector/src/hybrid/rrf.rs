@@ -62,9 +62,7 @@ pub fn rrf_fuse(
     // Collect and sort descending by score, then ascending by id for tie-breaking.
     let mut ranked: Vec<(u32, f32)> = scores.into_iter().collect();
     ranked.sort_unstable_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
+        nodedb_types::numeric_cmp::cmp_f32_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0))
     });
 
     if top_k > 0 {

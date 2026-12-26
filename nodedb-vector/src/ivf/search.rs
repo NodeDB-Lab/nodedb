@@ -103,7 +103,7 @@ impl IvfPqIndex {
                 });
             }
         }
-        results.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        results.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
         Ok(results)
     }
 
@@ -131,7 +131,7 @@ impl IvfPqIndex {
             .enumerate()
             .map(|(i, c)| (i, distance(query, c, self.params.metric)))
             .collect();
-        probe.sort_by(|a, b| a.1.total_cmp(&b.1));
+        probe.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
         probe.truncate(self.params.nprobe.max(1));
 
         let m = pq.m;
@@ -158,7 +158,9 @@ impl IvfPqIndex {
 
         let pool = rerank_pool(top_k, oversample);
         if candidates.len() > pool {
-            candidates.select_nth_unstable_by(pool, |a, b| a.pq_distance.total_cmp(&b.pq_distance));
+            candidates.select_nth_unstable_by(pool, |a, b| {
+                nodedb_types::numeric_cmp::cmp_f32(a.pq_distance, b.pq_distance)
+            });
             candidates.truncate(pool);
         }
 
@@ -174,7 +176,7 @@ impl IvfPqIndex {
                 }
             })
             .collect();
-        results.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        results.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
         results.truncate(top_k);
         Ok(results)
     }

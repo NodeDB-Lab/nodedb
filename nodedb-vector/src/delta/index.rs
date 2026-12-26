@@ -87,13 +87,11 @@ impl DeltaIndex {
 
         // Partial sort: cheapest path to top-k.
         if k < scored.len() {
-            scored.select_nth_unstable_by(k, |a, b| {
-                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
-            });
+            scored.select_nth_unstable_by(k, |a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
             scored.truncate(k);
         }
 
-        scored.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
 
         Ok(scored)
     }

@@ -101,11 +101,7 @@ where
             }
         }
 
-        scored.sort_unstable_by(|a, b| {
-            a.distance
-                .partial_cmp(&b.distance)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scored.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
         scored.truncate(k);
 
         // Suppress unused-closure warning — fetch_vector is not used in codec path.
@@ -158,11 +154,7 @@ where
         });
     }
 
-    scored.sort_unstable_by(|a, b| {
-        a.distance
-            .partial_cmp(&b.distance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    scored.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
     scored.truncate(k);
 
     Ok(scored)

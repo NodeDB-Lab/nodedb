@@ -426,16 +426,8 @@ impl PqCodec {
     }
 
     fn nearest_centroid(&self, subspace: usize, sub_vec: &[f32]) -> usize {
-        let mut best_idx = 0;
-        let mut best_dist = f32::MAX;
-        for (i, centroid) in self.codebooks[subspace].iter().enumerate() {
-            let d = l2_sub(sub_vec, centroid);
-            if d < best_dist {
-                best_dist = d;
-                best_idx = i;
-            }
-        }
-        best_idx
+        let book = self.codebooks[subspace].iter();
+        crate::distance::nearest_index(book.map(|centroid| l2_sub(sub_vec, centroid)))
     }
 }
 
@@ -640,7 +632,7 @@ mod tests {
             .enumerate()
             .map(|(i, c)| (i, codec.asymmetric_distance(&table, c)))
             .collect();
-        pq_dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        pq_dists.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
 
         // Find nearest via exact L2.
         let mut exact_dists: Vec<(usize, f32)> = vecs
@@ -648,7 +640,7 @@ mod tests {
             .enumerate()
             .map(|(i, v)| (i, l2_sub(query, v)))
             .collect();
-        exact_dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        exact_dists.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
 
         // Top-5 from PQ should have significant overlap with exact top-10.
         let pq_top: std::collections::HashSet<usize> = pq_dists[..5].iter().map(|x| x.0).collect();

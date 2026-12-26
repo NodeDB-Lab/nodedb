@@ -61,7 +61,7 @@ fn exact_rerank(
             distance: distance(query, &v, metric),
         });
     }
-    ranked.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
+    ranked.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
     ranked.truncate(top_k);
     Ok(ranked)
 }
@@ -119,7 +119,7 @@ fn code_stage(
     }
     let pool = breadth.rerank_pool(top_k);
     if scored.len() > pool {
-        scored.select_nth_unstable_by(pool, |a, b| a.1.total_cmp(&b.1));
+        scored.select_nth_unstable_by(pool, |a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
         scored.truncate(pool);
     }
     Ok(scored.into_iter().map(|(id, _)| id).collect())
@@ -252,10 +252,12 @@ pub(super) fn search_sealed_filtered(
         }
     }
     if top_k > 0 && scored.len() > top_k {
-        scored.select_nth_unstable_by(top_k - 1, |a, b| a.distance.total_cmp(&b.distance));
+        scored.select_nth_unstable_by(top_k - 1, |a, b| {
+            nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance)
+        });
         scored.truncate(top_k);
     }
-    scored.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
+    scored.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
     Ok(scored)
 }
 

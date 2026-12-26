@@ -122,7 +122,7 @@ impl HnswIndex {
                         .unwrap_or(f32::INFINITY),
                 })
                 .collect();
-            candidates.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist));
+            candidates.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.dist, b.dist));
             select_neighbors_heuristic(self, &candidates, m)
                 .iter()
                 .map(|c| c.id)

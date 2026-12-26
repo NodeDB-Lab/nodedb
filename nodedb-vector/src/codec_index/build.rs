@@ -14,11 +14,18 @@ use super::graph::{HnswCodecIndex, NodeC};
 use crate::error::{VectorError, check_dim};
 
 /// Ordered pair for priority queues (dist, node_idx in `nodes` vec).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Cand {
     dist: f32,
     /// Index into `HnswCodecIndex::nodes`.
     idx: u32,
+}
+
+impl PartialEq for Cand {
+    fn eq(&self, other: &Self) -> bool {
+        nodedb_types::numeric_cmp::cmp_f32(self.dist, other.dist) == std::cmp::Ordering::Equal
+            && self.idx == other.idx
+    }
 }
 
 impl Eq for Cand {}
@@ -31,10 +38,7 @@ impl PartialOrd for Cand {
 
 impl Ord for Cand {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.dist
-            .partial_cmp(&other.dist)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(self.idx.cmp(&other.idx))
+        nodedb_types::numeric_cmp::cmp_f32(self.dist, other.dist).then(self.idx.cmp(&other.idx))
     }
 }
 
@@ -144,7 +148,7 @@ impl<C: VectorCodec> HnswCodecIndex<C> {
                     continue;
                 }
                 let d = self.sym_dist(query_idx, nb);
-                if d < best_dist {
+                if nodedb_types::numeric_cmp::cmp_f32(d, best_dist).is_lt() {
                     best_dist = d;
                     best_idx = nb;
                     improved = true;
@@ -186,7 +190,9 @@ impl<C: VectorCodec> HnswCodecIndex<C> {
 
         while let Some(Reverse(cur)) = candidates.pop() {
             let worst = results.peek().map_or(f32::INFINITY, |w| w.dist);
-            if cur.dist > worst && results.len() >= ef {
+            if nodedb_types::numeric_cmp::cmp_f32(cur.dist, worst) == std::cmp::Ordering::Greater
+                && results.len() >= ef
+            {
                 break;
             }
 
@@ -196,7 +202,9 @@ impl<C: VectorCodec> HnswCodecIndex<C> {
                 }
                 let d = self.sym_dist(query_idx, nb);
                 let worst_now = results.peek().map_or(f32::INFINITY, |w| w.dist);
-                if d < worst_now || results.len() < ef {
+                if nodedb_types::numeric_cmp::cmp_f32(d, worst_now) == std::cmp::Ordering::Less
+                    || results.len() < ef
+                {
                     candidates.push(Reverse(Cand { dist: d, idx: nb }));
                 }
                 if !self.nodes[nb as usize].deleted {
@@ -209,7 +217,7 @@ impl<C: VectorCodec> HnswCodecIndex<C> {
         }
 
         let mut out: Vec<Cand> = results.into_vec();
-        out.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist));
+        out.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.dist, b.dist));
         out
     }
 
@@ -239,7 +247,7 @@ impl<C: VectorCodec> HnswCodecIndex<C> {
             .collect();
 
         // Keep the `max_nb` nearest.
-        scored.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        scored.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.0, b.0));
         scored.truncate(max_nb);
 
         self.nodes[nb_idx as usize].neighbors[layer] =
@@ -289,5 +297,90 @@ mod tests {
         }
         assert_eq!(idx.len(), 20);
         assert!(idx.entry_point.is_some());
+    }
+
+    struct RawF32Codec;
+    struct RawQ(f32);
+    impl AsRef<nodedb_codec::vector_quant::layout::UnifiedQuantizedVector> for RawQ {
+        fn as_ref(&self) -> &nodedb_codec::vector_quant::layout::UnifiedQuantizedVector {
+            unreachable!()
+        }
+    }
+    impl nodedb_codec::vector_quant::codec::VectorCodec for RawF32Codec {
+        type Quantized = RawQ;
+        type Query = f32;
+        fn encode(&self, v: &[f32]) -> Self::Quantized {
+            RawQ(v[0])
+        }
+        fn prepare_query(&self, q: &[f32]) -> Self::Query {
+            q[0]
+        }
+        fn fast_symmetric_distance(&self, q: &Self::Quantized, v: &Self::Quantized) -> f32 {
+            (q.0 - v.0).abs()
+        }
+        fn exact_asymmetric_distance(&self, q: &Self::Query, v: &Self::Quantized) -> f32 {
+            (q - v.0).abs()
+        }
+    }
+
+    #[test]
+    fn search_layer_build_nan_gates_explore_past_nan_and_break_on_nan_frontier() {
+        use crate::codec_index::NodeC;
+        let mk = |id: u32, x: f32, nbrs: Vec<u32>| NodeC {
+            id,
+            deleted: false,
+            layer: 0,
+            quantized: RawQ(x),
+            neighbors: vec![nbrs],
+        };
+
+        // Admission gate: query node 3 (0.0), entry 0 (NaN) -> 1 (10.0) -> 2 (0.5), ef = 1.
+        let mut idx = HnswCodecIndex::new(1, 4, 8, RawF32Codec, 1);
+        idx.nodes = vec![
+            mk(0, f32::NAN, vec![1]),
+            mk(1, 10.0, vec![2]),
+            mk(2, 0.5, vec![]),
+            mk(3, 0.0, vec![]),
+        ];
+        idx.entry_point = Some(0);
+        let out = idx.search_layer_build(3, 0, 1, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].idx, 2, "must explore past NaN root to reach node 2");
+
+        // Break gate: query node 4 (0.0), entry 0 (1.0) -> [1 (NaN) -> 3 (0.1), 2 (0.5)], ef = 2.
+        let mut idx2 = HnswCodecIndex::new(1, 4, 8, RawF32Codec, 1);
+        idx2.nodes = vec![
+            mk(0, 1.0, vec![1, 2]),
+            mk(1, f32::NAN, vec![3]),
+            mk(2, 0.5, vec![]),
+            mk(3, 0.1, vec![]),
+            mk(4, 0.0, vec![]),
+        ];
+        idx2.entry_point = Some(0);
+        let out2 = idx2.search_layer_build(4, 0, 2, 0);
+        let ids: Vec<u32> = out2.iter().map(|c| c.idx).collect();
+        assert_eq!(ids, vec![2, 0], "must break at NaN frontier before node 3");
+    }
+
+    /// The entry point has a NaN distance. The descent still walks to the
+    /// nearest node behind it.
+    #[test]
+    fn greedy_nearest_leaves_a_nan_entry_point() {
+        use crate::codec_index::NodeC;
+        let mk = |id: u32, x: f32, nbrs: Vec<u32>| NodeC {
+            id,
+            deleted: false,
+            layer: 0,
+            quantized: RawQ(x),
+            neighbors: vec![nbrs],
+        };
+        let mut idx = HnswCodecIndex::new(1, 4, 8, RawF32Codec, 1);
+        idx.nodes = vec![
+            mk(0, f32::NAN, vec![1]),
+            mk(1, 10.0, vec![2]),
+            mk(2, 0.5, vec![]),
+            mk(3, 0.0, vec![]),
+        ];
+        assert_eq!(idx.greedy_nearest(3, 0, 0), 2);
     }
 }

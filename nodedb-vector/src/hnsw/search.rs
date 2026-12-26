@@ -277,7 +277,8 @@ pub(crate) fn search_layer_with<A: Fn(u32, bool) -> bool>(
 
     while let Some(Reverse(current)) = candidates.pop() {
         if let Some(worst) = results.peek()
-            && current.dist > worst.dist
+            && nodedb_types::numeric_cmp::cmp_f32(current.dist, worst.dist)
+                == std::cmp::Ordering::Greater
             && results.len() >= ef
         {
             break;
@@ -309,7 +310,9 @@ pub(crate) fn search_layer_with<A: Fn(u32, bool) -> bool>(
             };
 
             let worst_dist = results.peek().map_or(f32::INFINITY, |w| w.dist);
-            let should_explore = neighbor.dist < worst_dist || results.len() < ef;
+            let should_explore = nodedb_types::numeric_cmp::cmp_f32(neighbor.dist, worst_dist)
+                == std::cmp::Ordering::Less
+                || results.len() < ef;
 
             if should_explore {
                 candidates.push(Reverse(neighbor));
@@ -331,7 +334,7 @@ pub(crate) fn search_layer_with<A: Fn(u32, bool) -> bool>(
     // arena.results stays empty — reset() will clear it on the next call.
     drop(arena);
 
-    result_vec.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist));
+    result_vec.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.dist, b.dist));
     result_vec
 }
 
@@ -428,7 +431,7 @@ mod tests {
                 (i, d)
             })
             .collect();
-        truth.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        truth.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
         let truth_top10: std::collections::HashSet<u32> = truth[..10].iter().map(|t| t.0).collect();
 
         let found: std::collections::HashSet<u32> = results.iter().map(|r| r.id).collect();
@@ -532,5 +535,47 @@ mod tests {
             matches!(result, Err(VectorError::InvalidFilterBitmap { .. })),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn search_layer_nan_gates_explore_past_nan_and_break_on_nan_frontier() {
+        use crate::hnsw::graph::{Node, NodeStorage, Probe};
+        let params = HnswParams {
+            metric: DistanceMetric::L2,
+            ..HnswParams::default()
+        };
+        let mk_node = |x: f32, nbrs: Vec<u32>| Node {
+            storage: NodeStorage::F32(vec![x, 0.0]),
+            neighbors: vec![nbrs],
+            deleted: false,
+        };
+
+        // Admission gate: entry 0 (NaN) -> 1 (10.0) -> 2 (0.5), ef = 1.
+        // Finite neighbor 1 must be explored despite NaN worst in results so node 2 is reached.
+        let mut idx = HnswIndex::new(2, params.clone());
+        idx.nodes = vec![
+            mk_node(f32::NAN, vec![1]),
+            mk_node(10.0, vec![2]),
+            mk_node(0.5, vec![]),
+        ];
+        idx.entry_point = Some(0);
+        let probe = Probe::F32(&[0.0, 0.0]);
+        let res = super::search_layer(&idx, &probe, 0, 1, 0, None, 0);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, 2, "must explore past NaN root to reach node 2");
+
+        // Break gate: entry 0 (1.0) -> [1 (NaN) -> 3 (0.1), 2 (0.5)], ef = 2.
+        // Once results holds {0, 2}, popping NaN node 1 must break without expanding to node 3.
+        let mut idx2 = HnswIndex::new(2, params);
+        idx2.nodes = vec![
+            mk_node(1.0, vec![1, 2]),
+            mk_node(f32::NAN, vec![3]),
+            mk_node(0.5, vec![]),
+            mk_node(0.1, vec![]),
+        ];
+        idx2.entry_point = Some(0);
+        let res2 = super::search_layer(&idx2, &probe, 0, 2, 0, None, 0);
+        let ids: Vec<u32> = res2.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![2, 0], "must break at NaN frontier before node 3");
     }
 }
