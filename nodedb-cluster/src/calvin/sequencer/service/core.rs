@@ -248,8 +248,9 @@ impl SequencerService {
                         );
                     }
                 }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    // A dropped sender also ends the loop.
+                    if changed.is_err() || *shutdown.borrow() {
                         info!(node_id = self.node_id, "sequencer service shutting down");
                         break;
                     }

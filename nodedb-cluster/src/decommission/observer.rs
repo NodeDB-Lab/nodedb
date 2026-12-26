@@ -98,7 +98,8 @@ impl DecommissionObserver {
             tokio::select! {
                 biased;
                 changed = cancel.changed() => {
-                    if changed.is_ok() && *cancel.borrow() {
+                    // A dropped sender also ends the loop.
+                    if changed.is_err() || *cancel.borrow() {
                         return;
                     }
                 }

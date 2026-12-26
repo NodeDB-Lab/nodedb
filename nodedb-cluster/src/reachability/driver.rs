@@ -82,7 +82,8 @@ impl ReachabilityDriver {
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
-                    if changed.is_ok() && *shutdown.borrow() {
+                    // A dropped sender also ends the loop.
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
