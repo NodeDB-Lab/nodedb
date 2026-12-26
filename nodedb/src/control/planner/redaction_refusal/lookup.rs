@@ -15,6 +15,38 @@ pub(super) fn redaction_refusal(tenant_id: u64, detail: String) -> crate::Error 
     }
 }
 
+/// Every column name `field` can stand for: each prefix of the path, each of
+/// them without its array index, the same after a table qualifier, and the
+/// last segment.
+pub(super) fn column_candidates(field: &str) -> Vec<&str> {
+    let field = field.strip_prefix("$.").unwrap_or(field);
+    let mut out = Vec::new();
+    push_prefixes(field, &mut out);
+    if let Some((_, rest)) = field.split_once('.') {
+        push_prefixes(rest, &mut out);
+    }
+    if let Some((_, column)) = field.rsplit_once('.') {
+        out.push(column);
+    }
+    out
+}
+
+fn push_prefixes<'a>(path: &'a str, out: &mut Vec<&'a str>) {
+    let ends = path.match_indices('.').map(|(at, _)| at);
+    for end in ends.chain([path.len()]) {
+        let prefix = &path[..end];
+        if prefix.is_empty() {
+            continue;
+        }
+        out.push(prefix);
+        if let Some((base, _)) = prefix.split_once('[')
+            && !base.is_empty()
+        {
+            out.push(base);
+        }
+    }
+}
+
 /// The inputs every refusal check keys on: the policy registry plus the
 /// requester's tenant and roles.
 ///
@@ -39,19 +71,12 @@ impl RefusalCtx<'_> {
     }
 
     /// True when one of the requester's roles has a redaction rule covering
-    /// `collection`.`field`.
-    ///
-    /// `field` is matched as written and, when it is qualified (`alias.col`),
-    /// also by its column part: an aggregate argument over a join carries the
-    /// side's qualifier, while a rule always names the stored field.
+    /// `collection`.`field`, its leading path segment, any dot-prefix (for
+    /// nested paths such as `profile.ssn` under a rule on `profile`), or its
+    /// unqualified column suffix when `field` carries a table qualifier
+    /// (`alias.col` or `alias.profile.ssn`).
     pub(super) fn field_is_redacted(&self, collection: &str, field: &str) -> bool {
-        if self
-            .store
-            .has_rule_for_field(self.tenant_id, collection, self.roles, field)
-        {
-            return true;
-        }
-        field.rsplit_once('.').is_some_and(|(_, column)| {
+        column_candidates(field).into_iter().any(|column| {
             self.store
                 .has_rule_for_field(self.tenant_id, collection, self.roles, column)
         })

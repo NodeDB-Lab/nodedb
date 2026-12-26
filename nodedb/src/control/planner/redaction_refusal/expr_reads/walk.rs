@@ -19,7 +19,7 @@
 //! own predicate can read a redacted column. It is the administrator's
 //! predicate, not the requester's, and it must not trigger the refusal.
 
-use nodedb_physical::physical_plan::PhysicalPlan;
+use nodedb_physical::physical_plan::{KvOp, PhysicalPlan};
 use nodedb_physical::physical_task::PhysicalTask;
 
 use crate::control::planner::plan_children::children;
@@ -29,7 +29,7 @@ use crate::control::security::redaction::RedactionStore;
 use crate::control::server::response_shape::redaction::plan_source_collections;
 use crate::types::TenantId;
 
-use super::super::lookup::RefusalCtx;
+use super::super::lookup::{RefusalCtx, column_candidates};
 use super::reads::{Clause, NodeReads};
 use super::{array, columnar, document, kv, query, search};
 
@@ -95,7 +95,14 @@ fn walk(
     if reads.is_empty() {
         return Ok(renamed);
     }
-    let sources = plan_source_collections(plan, ctx.database_id);
+    let mut sources = plan_source_collections(plan, ctx.database_id);
+    // A move also reports whether the destination key exists.
+    if let PhysicalPlan::Kv(KvOp::TransferItem {
+        dest_collection, ..
+    }) = plan
+    {
+        sources.push((String::new(), dest_collection.as_str().to_string()));
+    }
     if reads.key_lookup {
         refuse_key_clause(ctx, catalog, &sources, reads.kv_key_op, Clause::KeyLookup)?;
     }
@@ -158,10 +165,12 @@ fn walk(
     Ok(out)
 }
 
-/// Whether `field`, as written or by its column part, is one of `names`.
+/// Whether `field` stands for one of `names`.
 fn names_one_of(names: &[String], field: &str) -> bool {
-    let column = field.rsplit_once('.').map_or(field, |(_, column)| column);
-    names.iter().any(|name| name == field || name == column)
+    !names.is_empty()
+        && column_candidates(field)
+            .into_iter()
+            .any(|column| names.iter().any(|name| name == column))
 }
 
 fn refusal(ctx: &RefusalCtx<'_>, field: &str, origin: &str, clause: Clause) -> crate::Error {

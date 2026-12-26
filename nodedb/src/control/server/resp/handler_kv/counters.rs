@@ -18,8 +18,8 @@ use super::surrogate::resp_kv_surrogate;
 /// Refuse a counter command whose result a redaction rule covers.
 ///
 /// `INCR` / `DECR` / `INCRBY` / `DECRBY` / `INCRBYFLOAT` answer with the row's
-/// new stored value, which the KV engine holds as the single-value form — the
-/// column every SQL-side read of that row calls `value`. Masking the answer
+/// new stored value. The engine picks the counted column from the stored row,
+/// so a rule on any column of the collection refuses. Masking the answer
 /// will report a number the key does not hold, so the command is refused
 /// instead, on the same fail-closed principle the planner applies to an
 /// aggregate over a redacted column. The refusal happens BEFORE dispatch, so
@@ -31,7 +31,7 @@ fn refuse_if_counter_is_redacted(state: &SharedState, session: &RespSession) -> 
         Err(e) => return Some(RespValue::from_error(&e)),
     };
     redaction
-        .field_has_rule(&state.redaction, "value")
+        .has_any_rule(&state.redaction)
         .then(|| RespValue::err("ERR the counter value is redacted for this role"))
 }
 

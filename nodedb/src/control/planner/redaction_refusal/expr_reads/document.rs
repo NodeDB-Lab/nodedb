@@ -36,8 +36,12 @@ pub(super) fn reads(op: &DocumentOp, out: &mut NodeReads) -> crate::Result<()> {
             out.field(path, Clause::IndexProbe);
             out.filter_bytes(filters)?;
         }
-        // A read, update, or delete by key reports whether the key exists.
-        DocumentOp::PointGet { .. } | DocumentOp::PointDelete { .. } => out.key_lookup = true,
+        // A read, insert, upsert, update, or delete by key reports whether the
+        // key exists (directly, via duplicate-key conflict, or via on-conflict).
+        DocumentOp::PointGet { .. }
+        | DocumentOp::PointDelete { .. }
+        | DocumentOp::PointInsert { .. }
+        | DocumentOp::BatchInsert { .. } => out.key_lookup = true,
         DocumentOp::PointUpdate { updates, .. } => {
             out.key_lookup = true;
             out.updates(updates);
@@ -49,7 +53,10 @@ pub(super) fn reads(op: &DocumentOp, out: &mut NodeReads) -> crate::Result<()> {
         | DocumentOp::BatchUpsert {
             on_conflict_updates: updates,
             ..
-        } => out.updates(updates),
+        } => {
+            out.key_lookup = true;
+            out.updates(updates);
+        }
         DocumentOp::BulkUpdate {
             filters, updates, ..
         } => {
@@ -90,8 +97,6 @@ pub(super) fn reads(op: &DocumentOp, out: &mut NodeReads) -> crate::Result<()> {
         // Writes of a caller-supplied row, bulk loads, DDL, and maintenance
         // read no column in a predicate or an expression.
         DocumentOp::PointPut { .. }
-        | DocumentOp::PointInsert { .. }
-        | DocumentOp::BatchInsert { .. }
         | DocumentOp::Register { .. }
         | DocumentOp::RegisterBatch(_)
         | DocumentOp::DropIndex { .. }

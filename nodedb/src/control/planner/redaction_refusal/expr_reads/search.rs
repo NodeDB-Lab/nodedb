@@ -74,6 +74,22 @@ pub(super) fn vector_reads(op: &VectorOp, out: &mut NodeReads) -> crate::Result<
             target_reads(targets, out)?;
             out.updates(payload_patch);
         }
+        // As a document insert or upsert by key does, each reports whether the
+        // key exists.
+        VectorOp::DirectInsert { .. } | VectorOp::DirectInsertIfAbsent { .. } => {
+            out.key_lookup = true;
+        }
+        VectorOp::DirectUpsert {
+            on_conflict_updates,
+            ..
+        }
+        | VectorOp::DirectBatchWrite {
+            on_conflict_updates,
+            ..
+        } => {
+            out.key_lookup = true;
+            out.updates(on_conflict_updates);
+        }
         VectorOp::ResolveDirectWrite(inner) => vector_reads(inner, out)?,
         // Writes by surrogate, index DDL, and maintenance read no column in a
         // predicate or an expression.
@@ -91,10 +107,6 @@ pub(super) fn vector_reads(op: &VectorOp, out: &mut NodeReads) -> crate::Result<
         | VectorOp::SparseDelete { .. }
         | VectorOp::MultiVectorInsert { .. }
         | VectorOp::MultiVectorDelete { .. }
-        | VectorOp::DirectUpsert { .. }
-        | VectorOp::DirectInsert { .. }
-        | VectorOp::DirectInsertIfAbsent { .. }
-        | VectorOp::DirectBatchWrite { .. }
         | VectorOp::DirectTruncate { .. }
         | VectorOp::ResolvedDirectWrite { .. } => {}
     }
@@ -104,6 +116,15 @@ pub(super) fn vector_reads(op: &VectorOp, out: &mut NodeReads) -> crate::Result<
 fn target_reads(targets: &VectorWriteTargets, out: &mut NodeReads) -> crate::Result<()> {
     match targets {
         VectorWriteTargets::Predicate(filters) => out.filter_bytes(filters),
-        VectorWriteTargets::Surrogates(_) => Ok(()),
+        // The planner resolved the rows from primary-key equalities, and the
+        // affected count tells whether each key exists.
+        VectorWriteTargets::Surrogates(_) => {
+            out.key_lookup = true;
+            Ok(())
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod tests;
