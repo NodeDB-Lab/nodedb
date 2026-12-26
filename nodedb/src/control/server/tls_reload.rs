@@ -68,6 +68,10 @@ pub fn start_tls_reloader(
     let initial_config = load_server_config(tls)?;
     let (tx, rx) = watch::channel(Some(Arc::new(initial_config)));
 
+    if check_interval.is_zero() {
+        return Ok((rx, tx));
+    }
+
     let cert_path = tls.cert_path.clone();
     let key_path = tls.key_path.clone();
     let tls_settings = tls.clone();
@@ -130,6 +134,25 @@ pub fn acceptor_from_watch(rx: &TlsAcceptorWatch) -> Option<tokio_rustls::TlsAcc
     rx.borrow()
         .as_ref()
         .map(|config| tokio_rustls::TlsAcceptor::from(Arc::clone(config)))
+}
+
+/// The TLS acceptor for one new connection.
+///
+/// `Ok(None)` serves the connection in plaintext. A listener with a watch
+/// serves TLS only: an empty watch returns an error, and the caller refuses
+/// the connection.
+pub fn connection_acceptor(
+    watch: Option<&TlsAcceptorWatch>,
+    fallback: Option<&tokio_rustls::TlsAcceptor>,
+) -> crate::Result<Option<tokio_rustls::TlsAcceptor>> {
+    match watch {
+        Some(watch) => acceptor_from_watch(watch)
+            .map(Some)
+            .ok_or_else(|| crate::Error::Config {
+                detail: "TLS is enabled but no server certificate is loaded".into(),
+            }),
+        None => Ok(fallback.cloned()),
+    }
 }
 
 #[cfg(test)]

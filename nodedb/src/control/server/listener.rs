@@ -33,6 +33,7 @@ use crate::control::state::SharedState;
 pub struct Listener {
     tcp: TcpListener,
     addr: SocketAddr,
+    tls_watch: Option<super::tls_reload::TlsAcceptorWatch>,
 }
 
 /// Parameters for [`Listener::run`].
@@ -59,7 +60,14 @@ impl Listener {
         Ok(Self {
             tcp,
             addr: local_addr,
+            tls_watch: None,
         })
+    }
+
+    /// Attach a hot-reloading TLS watch channel read per accepted connection.
+    pub fn with_tls_watch(mut self, watch: super::tls_reload::TlsAcceptorWatch) -> Self {
+        self.tls_watch = Some(watch);
+        self
     }
 
     /// Returns the address the listener is bound to.
@@ -92,7 +100,7 @@ impl Listener {
         );
         let mut shutdown_handle = bus.handle();
 
-        let tls_label = if tls_acceptor.is_some() {
+        let tls_label = if self.tls_watch.is_some() || tls_acceptor.is_some() {
             "tls"
         } else {
             "plain"
@@ -124,6 +132,17 @@ impl Listener {
                 result = self.tcp.accept() => {
                     match result {
                         Ok((stream, peer_addr)) => {
+                            let current_acceptor = match super::tls_reload::connection_acceptor(
+                                self.tls_watch.as_ref(),
+                                tls_acceptor.as_ref(),
+                            ) {
+                                Ok(acceptor) => acceptor,
+                                Err(error) => {
+                                    state.connections_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    warn!(%peer_addr, %error, "native connection rejected: TLS unavailable");
+                                    continue;
+                                }
+                            };
                             let _ = stream.set_nodelay(true);
                             // Acquire connection permit. try_acquire is non-blocking:
                             // if no permits are available, drop the socket immediately
@@ -160,8 +179,7 @@ impl Listener {
                             let state_clone = Arc::clone(&state);
                             let mode = auth_mode.clone();
                             let admission_clone = Arc::clone(&admission);
-                            if let Some(ref acceptor) = tls_acceptor {
-                                let acceptor = acceptor.clone();
+                            if let Some(acceptor) = current_acceptor {
                                 connections.spawn(async move {
                                     let outcome = isolate_connection_future(connection_stream::scoped(request_stream, async move {
                                         let _permit = permit;

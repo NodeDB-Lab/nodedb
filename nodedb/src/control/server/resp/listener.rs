@@ -33,6 +33,7 @@ pub const DEFAULT_RESP_PORT: u16 = 6381;
 pub struct RespListener {
     tcp: TcpListener,
     addr: SocketAddr,
+    tls_watch: Option<crate::control::server::tls_reload::TlsAcceptorWatch>,
 }
 
 impl RespListener {
@@ -55,7 +56,17 @@ impl RespListener {
         Ok(Self {
             tcp,
             addr: local_addr,
+            tls_watch: None,
         })
+    }
+
+    /// Attach a hot-reloading TLS watch channel read per accepted connection.
+    pub fn with_tls_watch(
+        mut self,
+        watch: crate::control::server::tls_reload::TlsAcceptorWatch,
+    ) -> Self {
+        self.tls_watch = Some(watch);
+        self
     }
 
     /// Local address the listener is bound to.
@@ -80,7 +91,7 @@ impl RespListener {
         );
         let mut shutdown_handle = bus.handle();
 
-        let tls_label = if tls_acceptor.is_some() {
+        let tls_label = if self.tls_watch.is_some() || tls_acceptor.is_some() {
             "tls"
         } else {
             "plain"
@@ -101,6 +112,16 @@ impl RespListener {
                 result = self.tcp.accept() => {
                     match result {
                         Ok((stream, peer)) => {
+                            let current_acceptor = match crate::control::server::tls_reload::connection_acceptor(
+                                self.tls_watch.as_ref(),
+                                tls_acceptor.as_ref(),
+                            ) {
+                                Ok(acceptor) => acceptor,
+                                Err(error) => {
+                                    warn!(%peer, %error, "RESP connection rejected: TLS unavailable");
+                                    continue;
+                                }
+                            };
                             let permit = match conn_semaphore.clone().try_acquire_owned() {
                                 Ok(p) => p,
                                 Err(_) => {
@@ -121,8 +142,7 @@ impl RespListener {
                             let request_stream = RequestStream::client(state.node_id, connection_id);
                             let state = Arc::clone(&state);
 
-                            if let Some(ref acceptor) = tls_acceptor {
-                                let acceptor = acceptor.clone();
+                            if let Some(acceptor) = current_acceptor {
                                 connections.spawn(connection_stream::scoped(request_stream, async move {
                                     match tokio::time::timeout(
                                         std::time::Duration::from_secs(10),

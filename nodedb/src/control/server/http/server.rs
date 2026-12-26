@@ -250,6 +250,18 @@ pub async fn run(
     tls_settings: Option<&crate::config::server::TlsSettings>,
     bus: crate::control::shutdown::ShutdownBus,
 ) -> crate::Result<()> {
+    run_with_tls_watch(listener, shared, auth_mode, tls_settings, None, bus).await
+}
+
+/// Start the HTTP API server with an optional hot-reloading TLS watch channel.
+pub async fn run_with_tls_watch(
+    listener: tokio::net::TcpListener,
+    shared: Arc<SharedState>,
+    auth_mode: AuthMode,
+    tls_settings: Option<&crate::config::server::TlsSettings>,
+    tls_watch: Option<crate::control::server::tls_reload::TlsAcceptorWatch>,
+    bus: crate::control::shutdown::ShutdownBus,
+) -> crate::Result<()> {
     // HTTP graceful shutdown may retain active connections for up to five
     // seconds, so it must remain a barrier before later shutdown phases.
     let drain_guard = bus.register_critical_task(
@@ -272,15 +284,23 @@ pub async fn run(
     let router = build_router(state);
     let local_addr = listener.local_addr()?;
 
-    if let Some(tls) = tls_settings {
-        // HTTPS via axum-server + rustls, on the pre-bound socket.
-        let rustls_config =
-            axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.cert_path, &tls.key_path)
-                .await
-                .map_err(|e| crate::Error::Config {
-                    detail: format!("HTTP TLS config error: {e}"),
-                })?;
-
+    if let Some(acceptor) = match (tls_watch, tls_settings) {
+        (Some(watch), _) => Some(super::tls_accept::TransportCapturingAcceptor::new(
+            super::tls_accept::rustls_config_from_watch(watch)?,
+        )),
+        (None, Some(tls)) => {
+            let rustls_config =
+                axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.cert_path, &tls.key_path)
+                    .await
+                    .map_err(|e| crate::Error::Config {
+                        detail: format!("HTTP TLS config error: {e}"),
+                    })?;
+            Some(super::tls_accept::TransportCapturingAcceptor::new(
+                rustls_config,
+            ))
+        }
+        (None, None) => None,
+    } {
         info!(%local_addr, tls = true, "HTTPS API server listening");
 
         let handle = axum_server::Handle::new();
@@ -300,9 +320,7 @@ pub async fn run(
         // still reachable.
         axum_server::from_tcp(listener.into_std()?)
             .map_err(crate::Error::Io)?
-            .acceptor(super::tls_accept::TransportCapturingAcceptor::new(
-                rustls_config,
-            ))
+            .acceptor(acceptor)
             .handle(handle)
             .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await

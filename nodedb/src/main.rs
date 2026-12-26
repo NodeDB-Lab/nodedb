@@ -248,7 +248,8 @@ async fn server_main() -> anyhow::Result<()> {
         conn_semaphore,
         admission_registry,
         bound,
-        base_acceptor,
+        tls_watch,
+        _tls_tx,
         native_tls_enabled,
     } = listeners::setup(
         &shared,
@@ -268,17 +269,26 @@ async fn server_main() -> anyhow::Result<()> {
     // boot. Only `/healthz`, `/health/*` and `/metrics` answer until the
     // `Serving` phase below. Every other route returns 503, so no request can
     // bypass a quota before `replay_quotas` runs.
+    let http_tls_watch = config
+        .server
+        .tls
+        .as_ref()
+        .is_some_and(|t| t.http)
+        .then(|| tls_watch.clone())
+        .flatten();
     nodedb::bootstrap::listeners::spawn_http_listener(
         http_listener,
         Arc::clone(&shared),
         &config,
+        http_tls_watch,
         shutdown_bus.clone(),
     );
 
-    // Per-protocol TLS: returns the acceptor only if the protocol flag is true.
-    let tls_for = |enabled: bool| -> Option<tokio_rustls::TlsAcceptor> {
-        if enabled { base_acceptor.clone() } else { None }
-    };
+    // Per-protocol TLS watch: returns a clone only if the protocol flag is true.
+    let tls_watch_for =
+        |enabled: bool| -> Option<nodedb::control::server::tls_reload::TlsAcceptorWatch> {
+            if enabled { tls_watch.clone() } else { None }
+        };
 
     // Wait for raft readiness, run catalog sanity check, warm peer cache, fire gates.
     nodedb::bootstrap::cluster_ready::await_cluster_ready(
@@ -332,13 +342,16 @@ async fn server_main() -> anyhow::Result<()> {
             startup_gate: Arc::clone(&startup_gate),
             shutdown_bus: shutdown_bus.clone(),
         },
-        base_acceptor.clone(),
+        tls_watch.clone(),
         &cluster_handle,
     )
     .await;
 
-    // Native protocol TLS.
-    let native_tls = tls_for(native_tls_enabled);
+    // Native protocol TLS (hot-reloaded per connection via watch channel).
+    let listener = match tls_watch_for(native_tls_enabled) {
+        Some(watch) => listener.with_tls_watch(watch),
+        None => listener,
+    };
 
     // Run native listener on main task.
     let native_auth_mode = config.auth.mode.clone();
@@ -346,7 +359,7 @@ async fn server_main() -> anyhow::Result<()> {
         .run(nodedb::control::server::listener::ListenerRunParams {
             state: shared,
             auth_mode: native_auth_mode,
-            tls_acceptor: native_tls,
+            tls_acceptor: None,
             conn_semaphore,
             startup_gate: Arc::clone(&startup_gate),
             bus: shutdown_bus.clone(),

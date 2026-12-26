@@ -26,6 +26,7 @@ use super::factory::NodeDbPgHandlerFactory;
 pub struct PgListener {
     tcp: TcpListener,
     addr: SocketAddr,
+    tls_watch: Option<crate::control::server::tls_reload::TlsAcceptorWatch>,
 }
 
 fn forced_drain_cleanup_ids(
@@ -49,7 +50,17 @@ impl PgListener {
         Ok(Self {
             tcp,
             addr: local_addr,
+            tls_watch: None,
         })
+    }
+
+    /// Attach a hot-reloading TLS watch channel read per accepted connection.
+    pub fn with_tls_watch(
+        mut self,
+        watch: crate::control::server::tls_reload::TlsAcceptorWatch,
+    ) -> Self {
+        self.tls_watch = Some(watch);
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -92,7 +103,7 @@ impl PgListener {
         );
         let mut shutdown_handle = bus.handle();
 
-        let tls_label = if tls_acceptor.is_some() {
+        let tls_label = if self.tls_watch.is_some() || tls_acceptor.is_some() {
             "tls"
         } else {
             "plain"
@@ -130,6 +141,17 @@ impl PgListener {
                 result = self.tcp.accept() => {
                     match result {
                         Ok((stream, peer_addr)) => {
+                            let tls = match crate::control::server::tls_reload::connection_acceptor(
+                                self.tls_watch.as_ref(),
+                                tls_acceptor.as_ref(),
+                            ) {
+                                Ok(acceptor) => acceptor,
+                                Err(error) => {
+                                    conn_state.connections_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    warn!(%peer_addr, %error, "pgwire connection rejected: TLS unavailable");
+                                    continue;
+                                }
+                            };
                             let local_addr = match stream.local_addr() {
                                 Ok(addr) => addr,
                                 Err(error) => {
@@ -168,7 +190,6 @@ impl PgListener {
                             info!(%peer_addr, "new pgwire connection");
                             active_connections.insert(connection_id, context);
                             let factory = Arc::clone(&factory);
-                            let tls = tls_acceptor.clone();
                             let idle = idle_timeout_secs;
                             let absolute = absolute_timeout_secs;
                             connections.spawn(async move {

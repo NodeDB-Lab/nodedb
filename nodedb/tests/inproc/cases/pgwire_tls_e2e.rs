@@ -28,7 +28,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 
 use nodedb::bootstrap::tls::build_tls_acceptor;
 use nodedb::config::server::TlsSettings;
-use nodedb_test_support::pgwire_auth_helpers::make_state;
+use nodedb_test_support::pgwire_auth_helpers::{BootedState, make_state};
 
 // ── Certificate generation ────────────────────────────────────────────────
 
@@ -302,4 +302,142 @@ async fn pgwire_tls_ssl_request_and_select_1() {
         saw_ready_for_query,
         "query execution must conclude with ReadyForQuery ('Z')"
     );
+}
+
+// ── Hot rotation ──────────────────────────────────────────────────────────
+
+type ServerConfigWatch =
+    tokio::sync::watch::Sender<Option<Arc<tokio_rustls::rustls::ServerConfig>>>;
+
+/// A self-signed server config and the DER bytes of its certificate.
+fn self_signed_server_config() -> (Arc<tokio_rustls::rustls::ServerConfig>, Vec<u8>) {
+    let certified = generate_simple_self_signed(vec!["localhost".to_string()])
+        .expect("self-signed cert generation failed");
+    let cert_der = certified.cert.der().to_vec();
+    let key_der = tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(
+        certified.signing_key.serialize_der(),
+    )
+    .expect("private key der");
+    let config = tokio_rustls::rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                cert_der.clone(),
+            )],
+            key_der,
+        )
+        .expect("server config");
+    (Arc::new(config), cert_der)
+}
+
+/// Start a pgwire listener that reads its TLS config from a watch channel.
+async fn spawn_watch_listener(
+    initial: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+) -> (BootedState, u16, ServerConfigWatch) {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (tx, rx) = tokio::sync::watch::channel(initial);
+
+    let state = make_state();
+    state
+        .credentials
+        .bootstrap_trust_superuser("nodedb")
+        .expect("materialize configured trust superuser");
+    let pg_listener =
+        nodedb::control::server::pgwire::listener::PgListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap()
+            .with_tls_watch(rx);
+    let port = pg_listener.local_addr().port();
+
+    let (shutdown_bus, _) =
+        nodedb::control::shutdown::ShutdownBus::new(Arc::clone(&state.shutdown));
+    let shared_pg = Arc::clone(&*state);
+    let startup_gate = Arc::clone(&state.startup);
+    tokio::spawn(async move {
+        pg_listener
+            .run(
+                shared_pg,
+                nodedb::config::auth::AuthMode::Trust,
+                None,
+                Arc::new(tokio::sync::Semaphore::new(128)),
+                startup_gate,
+                shutdown_bus,
+            )
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    (state, port, tx)
+}
+
+/// Run SSLRequest and a TLS handshake, and return the server certificate.
+async fn handshake_peer_cert(port: u16) -> Vec<u8> {
+    let mut tcp = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .expect("TCP connect");
+    tcp.write_all(&ssl_request())
+        .await
+        .expect("send SSLRequest");
+    let mut ssl_response = [0u8; 1];
+    tcp.read_exact(&mut ssl_response)
+        .await
+        .expect("read SSL response");
+    assert_eq!(ssl_response[0], b'S');
+
+    let client_config = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerification))
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_config));
+    let server_name = ServerName::try_from("localhost").expect("valid server name");
+    let tls_stream = connector
+        .connect(server_name, tcp)
+        .await
+        .expect("TLS handshake failed");
+    tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|cert| cert.as_ref().to_vec())
+        .expect("server presents a certificate")
+}
+
+#[tokio::test]
+async fn pgwire_tls_new_handshake_sees_rotated_certificate() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (first, first_der) = self_signed_server_config();
+    let (second, second_der) = self_signed_server_config();
+    assert_ne!(first_der, second_der);
+
+    let (_state, port, tx) = spawn_watch_listener(Some(first)).await;
+    assert_eq!(handshake_peer_cert(port).await, first_der);
+
+    tx.send(Some(second)).expect("rotate certificate");
+    assert_eq!(
+        handshake_peer_cert(port).await,
+        second_der,
+        "a handshake after rotation must present the new certificate"
+    );
+}
+
+#[tokio::test]
+async fn pgwire_tls_empty_watch_refuses_instead_of_plaintext() {
+    let (_state, port, _tx) = spawn_watch_listener(None).await;
+
+    let mut tcp = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .expect("TCP connect");
+    let _ = tcp.write_all(&ssl_request()).await;
+    let mut reply = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut reply))
+        .await
+        .expect("listener answers or closes");
+    match read {
+        Ok(0) | Err(_) => {}
+        Ok(_) => panic!(
+            "a TLS listener with no certificate must close the connection, got reply {:?}",
+            reply[0] as char
+        ),
+    }
 }
