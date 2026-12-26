@@ -62,3 +62,16 @@ fn alter_reproposal_rejects_missing_wasm_payload_before_proposal() {
     assert_eq!(error.sqlstate, "55000");
     assert!(function.wasm_module.is_none());
 }
+
+#[test]
+fn set_list_reads_the_limit_before_a_semicolon() {
+    let limits = parse_set_list("(FUEL = 500, MEMORY = 65536);").expect("valid list");
+    assert_eq!(limits.memory, Some(65_536));
+}
+
+#[test]
+fn set_list_refuses_what_it_does_not_understand() {
+    for list in ["FUEL = 1", "(FUEL = x)", "(SPEED = 1)", "()"] {
+        assert!(parse_set_list(list).is_err(), "'{list}' must be refused");
+    }
+}

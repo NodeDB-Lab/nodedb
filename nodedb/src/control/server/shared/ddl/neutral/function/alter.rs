@@ -7,6 +7,7 @@
 //! protocol-neutral [`DdlResult`] / [`DdlError`].
 
 use crate::control::catalog_entry::CatalogEntry;
+use crate::control::planner::wasm::{WasmConfig, limits::WasmLimits, limits::parse_limits};
 use crate::control::security::catalog::{StoredFunction, SystemCatalog};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
@@ -100,6 +101,18 @@ pub async fn alter_function(
     Ok(status("ALTER FUNCTION"))
 }
 
+/// Read `(FUEL = n, MEMORY = n)`, with or without a closing semicolon.
+fn parse_set_list(text: &str) -> Result<WasmLimits, DdlError> {
+    let text = text.trim().trim_end_matches(';').trim_end();
+    let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return Err(DdlError::new(
+            "42601",
+            "syntax: ALTER FUNCTION <name> SET (FUEL=N, MEMORY=N)",
+        ));
+    };
+    parse_limits(inner, &WasmConfig::default()).map_err(|e| DdlError::new("42601", e.to_string()))
+}
+
 /// Handle `ALTER FUNCTION <name> SET (FUEL = N, MEMORY = N)`
 async fn alter_function_limits(
     state: &SharedState,
@@ -110,33 +123,16 @@ async fn alter_function_limits(
 ) -> Result<Vec<DdlResult>, DdlError> {
     let tenant_id = identity.tenant_id.as_u64();
 
+    let limits = parse_set_list(&parts[4..].join(" "))?;
     let func = rewrite_function(state, database_id, tenant_id, name, |func, catalog| {
-        // Parse SET (...) from remaining parts.
-        let rest = parts[4..].join(" ");
-        let rest = rest
-            .trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .trim_end_matches(';');
-        for part in rest.split(',') {
-            let kv: Vec<&str> = part.split('=').map(str::trim).collect();
-            if kv.len() != 2 {
-                continue;
-            }
-            match kv[0].to_uppercase().as_str() {
-                "FUEL" => {
-                    if let Ok(v) = kv[1].parse::<u64>() {
-                        func.wasm_fuel = v;
-                    }
-                }
-                "MEMORY" => {
-                    if let Ok(v) = kv[1].parse::<usize>() {
-                        func.wasm_memory = v;
-                    }
-                }
-                _ => {}
-            }
+        if func.language != crate::control::security::catalog::FunctionLanguage::Wasm {
+            return Err(DdlError::new(
+                "0A000",
+                format!("function '{name}' is not a WASM function: FUEL and MEMORY do not apply"),
+            ));
         }
+        func.wasm_fuel = limits.fuel.unwrap_or(func.wasm_fuel);
+        func.wasm_memory = limits.memory.unwrap_or(func.wasm_memory);
         attach_wasm_payload_for_reproposal(func, catalog)
     })
     .await?;
