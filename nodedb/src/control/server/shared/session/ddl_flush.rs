@@ -252,7 +252,7 @@ async fn reserve_buffered(
 
     for item in &buffered {
         if let Some((descriptor_id, prior_version)) =
-            crate::control::lease::descriptor_id_and_prior_version(&item.entry, state)
+            crate::control::lease::descriptor_id_and_prior_version(&item.entry, state)?
             && prior_version > 0
         {
             // Exclude the calling transaction's own statement-time lease

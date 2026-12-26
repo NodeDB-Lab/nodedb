@@ -164,7 +164,7 @@ pub fn move_source_descriptor(source_db_id: u64, tenant_id: u64, name: &str) -> 
 /// `(descriptor_id, prior_persisted_version)` so the proposer can
 /// decide whether to run drain. `prior_persisted_version` is `0`
 /// on create (no prior record) and causes `drain_for_ddl_async` to
-/// return immediately.
+/// return immediately. A failed catalog read is an error, never a create.
 ///
 /// Called from `metadata_proposer::propose_catalog_entry_async`
 /// BEFORE the raft propose path. Reads from `SystemCatalog` under
@@ -174,14 +174,12 @@ pub fn move_source_descriptor(source_db_id: u64, tenant_id: u64, name: &str) -> 
 pub fn descriptor_id_and_prior_version(
     entry: &CatalogEntry,
     shared: &SharedState,
-) -> Option<(DescriptorId, u64)> {
+) -> crate::Result<Option<(DescriptorId, u64)>> {
     let catalog = shared.credentials.catalog();
-    match entry {
+    Ok(match entry {
         CatalogEntry::PutCollection(stored) => {
             let prior = catalog
-                .get_collection(stored.database_id, stored.tenant_id, &stored.name)
-                .ok()
-                .flatten()
+                .get_collection(stored.database_id, stored.tenant_id, &stored.name)?
                 .map(|c| c.descriptor_version)
                 .unwrap_or(0);
             Some((
@@ -196,9 +194,7 @@ pub fn descriptor_id_and_prior_version(
         }
         CatalogEntry::PutCollectionIfAbsent(stored) => {
             let prior = catalog
-                .get_collection(stored.database_id, stored.tenant_id, &stored.name)
-                .ok()
-                .flatten()
+                .get_collection(stored.database_id, stored.tenant_id, &stored.name)?
                 .map(|c| c.descriptor_version)
                 .unwrap_or(0);
             Some((
@@ -213,9 +209,7 @@ pub fn descriptor_id_and_prior_version(
         }
         CatalogEntry::PutMaterializedView(stored) => {
             let prior = catalog
-                .get_materialized_view(stored.database_id, stored.tenant_id, &stored.name)
-                .ok()
-                .flatten()
+                .get_materialized_view(stored.database_id, stored.tenant_id, &stored.name)?
                 .map(|v| v.descriptor_version)
                 .unwrap_or(0);
             Some((
@@ -230,9 +224,7 @@ pub fn descriptor_id_and_prior_version(
         }
         CatalogEntry::PutFunction(stored) => {
             let prior = catalog
-                .get_function_in_database(stored.database_id, stored.tenant_id, &stored.name)
-                .ok()
-                .flatten()
+                .get_function_in_database(stored.database_id, stored.tenant_id, &stored.name)?
                 .map(|f| f.descriptor_version)
                 .unwrap_or(0);
             Some((
@@ -247,9 +239,7 @@ pub fn descriptor_id_and_prior_version(
         }
         CatalogEntry::PutProcedure(stored) => {
             let prior = catalog
-                .get_procedure_in_database(stored.database_id, stored.tenant_id, &stored.name)
-                .ok()
-                .flatten()
+                .get_procedure_in_database(stored.database_id, stored.tenant_id, &stored.name)?
                 .map(|p| p.descriptor_version)
                 .unwrap_or(0);
             Some((
@@ -264,9 +254,7 @@ pub fn descriptor_id_and_prior_version(
         }
         CatalogEntry::PutTrigger(stored) => {
             let prior = catalog
-                .get_trigger_in_database(stored.database_id, stored.tenant_id, &stored.name)
-                .ok()
-                .flatten()
+                .get_trigger_in_database(stored.database_id, stored.tenant_id, &stored.name)?
                 .map(|t| t.descriptor_version)
                 .unwrap_or(0);
             Some((
@@ -281,9 +269,7 @@ pub fn descriptor_id_and_prior_version(
         }
         CatalogEntry::PutSequence(stored) => {
             let prior = catalog
-                .get_sequence(stored.database_id, stored.tenant_id, &stored.name)
-                .ok()
-                .flatten()
+                .get_sequence(stored.database_id, stored.tenant_id, &stored.name)?
                 .map(|s| s.descriptor_version)
                 .unwrap_or(0);
             Some((
@@ -308,9 +294,7 @@ pub fn descriptor_id_and_prior_version(
         } => {
             let database_id = DatabaseId::new(*database_id);
             let prior = catalog
-                .get_collection(database_id, *tenant_id, name)
-                .ok()
-                .flatten()
+                .get_collection(database_id, *tenant_id, name)?
                 .map(|c| c.descriptor_version)
                 .unwrap_or(0);
             Some((
@@ -324,7 +308,7 @@ pub fn descriptor_id_and_prior_version(
             ))
         }
         _ => None,
-    }
+    })
 }
 
 #[cfg(test)]

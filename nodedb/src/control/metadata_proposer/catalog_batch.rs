@@ -260,7 +260,7 @@ async fn drain_batch(
 ) -> Result<(), Error> {
     for entry in entries {
         if let Some((descriptor_id, prior_version)) =
-            crate::control::lease::descriptor_id_and_prior_version(entry, shared)
+            crate::control::lease::descriptor_id_and_prior_version(entry, shared)?
             && prior_version > 0
         {
             drains.hold(descriptor_id.clone(), nodedb_cluster::DrainOwner::Ddl);
