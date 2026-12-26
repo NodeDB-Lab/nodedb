@@ -43,22 +43,53 @@ pub struct AuditWalSegment {
     syncs: AtomicU64,
 }
 
+/// The error of an audit WAL that does not open, with the next action.
+fn open_error(audit_dir: &Path, error: nodedb_wal::WalError) -> crate::Error {
+    use nodedb_wal::WalError;
+
+    let action = match error {
+        WalError::Io(_) | WalError::OutOfSpace { .. } => {
+            ". Check that this path is a directory the node can read and write, and that its \
+             disk has free space"
+        }
+        WalError::DirectIoUnsupported { .. } => {
+            ". Move the directory to a filesystem that supports O_DIRECT, or set \
+             `direct_io = false` under [tuning.wal]"
+        }
+        WalError::UnsupportedVersion { .. }
+        | WalError::SegmentFormatVersion { .. }
+        | WalError::UnknownRequiredRecordType { .. } => ". Start the NodeDB version that wrote it",
+        // The text of this error holds the action.
+        WalError::SegmentOverlapsPrevious { .. } => "",
+        _ => {
+            ". Restore this directory from a backup. With no backup, move the directory away: \
+             the node then starts with an empty audit WAL and loses the audit entries its \
+             catalog does not hold yet"
+        }
+    };
+    crate::Error::Storage {
+        engine: "audit_wal".into(),
+        detail: format!(
+            "open the audit WAL in {}: {error}{action}",
+            audit_dir.display()
+        ),
+    }
+}
+
 impl AuditWalSegment {
     /// Open or create the audit WAL in the given directory.
     ///
     /// The directory is created if it doesn't exist. Uses the same O_DIRECT
     /// configuration as the data WAL.
     pub fn open(audit_dir: &Path, use_direct_io: bool) -> crate::Result<Self> {
-        std::fs::create_dir_all(audit_dir).map_err(|e| crate::Error::Storage {
-            engine: "audit_wal".into(),
-            detail: format!("failed to create audit WAL directory: {e}"),
-        })?;
+        std::fs::create_dir_all(audit_dir)
+            .map_err(|e| open_error(audit_dir, nodedb_wal::WalError::Io(e)))?;
 
         let mut config = SegmentedWalConfig::new(PathBuf::from(audit_dir));
         config.segment_target_size = 256 * 1024 * 1024;
         config.writer_config.use_direct_io = use_direct_io;
 
-        let wal = SegmentedWal::open(config).map_err(crate::Error::Wal)?;
+        let wal = SegmentedWal::open(config).map_err(|e| open_error(audit_dir, e))?;
         // Every record that survived reopen is on disk.
         let durable_through = wal.next_lsn().saturating_sub(1);
 
