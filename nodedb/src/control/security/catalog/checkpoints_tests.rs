@@ -125,3 +125,25 @@ fn delete_for_collection_removes_only_that_collection() {
     assert!(catalog.list_checkpoints(doc(2), 0).unwrap().is_empty());
     assert_eq!(catalog.list_checkpoints(doc(3), 0).unwrap().len(), 1);
 }
+
+/// `a:b` with checkpoint `v1` and `a` with checkpoint `b:v1` are two rows.
+#[test]
+fn a_colon_in_a_name_never_reaches_the_row_of_another_document() {
+    let (_dir, catalog) = make_catalog();
+    let row = |doc_id: &str, name: &str, created_at| CheckpointRecord {
+        doc_id: doc_id.to_string(),
+        ..record(2, name, created_at)
+    };
+    let outer = CheckpointDoc::new(2, TENANT, COLLECTION, "a");
+    let inner = CheckpointDoc::new(2, TENANT, COLLECTION, "a:b");
+    catalog.put_checkpoint(&row("a:b", "v1", 1)).unwrap();
+
+    assert!(catalog.get_checkpoint(outer, "b:v1").unwrap().is_none());
+    assert!(!catalog.delete_checkpoint(outer, "b:v1").unwrap());
+
+    catalog.put_checkpoint(&row("a", "b:v1", 2)).unwrap();
+    let held = catalog.get_checkpoint(inner, "v1").unwrap().expect("kept");
+    assert_eq!(held.created_at, 1);
+    assert_eq!(catalog.list_checkpoints(outer, 0).unwrap().len(), 1);
+    assert_eq!(catalog.list_checkpoints(inner, 0).unwrap().len(), 1);
+}

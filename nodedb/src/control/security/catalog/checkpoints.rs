@@ -2,7 +2,7 @@
 
 //! Checkpoint metadata operations for the system catalog.
 
-use super::checkpoint::key_of;
+use super::checkpoint::{collection_prefix, collection_upper_bound, key_of};
 use super::types::{CHECKPOINTS, CheckpointRecord, SystemCatalog, catalog_err};
 use redb::{ReadableDatabase, ReadableTable};
 
@@ -279,8 +279,8 @@ impl SystemCatalog {
         tenant_id: u64,
         collection: &str,
     ) -> crate::Result<usize> {
-        let lower = format!("{source}:{tenant_id}:{collection}:");
-        let upper = format!("{source}:{tenant_id}:{collection};");
+        let lower = collection_prefix(source, tenant_id, collection);
+        let upper = collection_upper_bound(source, tenant_id, collection);
         let mut copied = Vec::new();
         {
             let read_txn = self
@@ -335,8 +335,8 @@ impl SystemCatalog {
         tenant_id: u64,
         collection: &str,
     ) -> crate::Result<usize> {
-        let lower = format!("{database_id}:{tenant_id}:{collection}:");
-        let upper = format!("{database_id}:{tenant_id}:{collection};");
+        let lower = collection_prefix(database_id, tenant_id, collection);
+        let upper = collection_upper_bound(database_id, tenant_id, collection);
         let write_txn = self
             .db
             .begin_write()
@@ -345,19 +345,13 @@ impl SystemCatalog {
             let mut table = write_txn
                 .open_table(CHECKPOINTS)
                 .map_err(|e| catalog_err("open checkpoints", e))?;
-            // A collection name can hold ':', so the range only yields
-            // candidates: the stored collection must match exactly.
             let mut keys = Vec::new();
             for entry in table
                 .range(lower.as_str()..upper.as_str())
                 .map_err(|e| catalog_err("range scan checkpoints", e))?
             {
-                let (key, value) = entry.map_err(|e| catalog_err("iterate checkpoints", e))?;
-                let record: CheckpointRecord = zerompk::from_msgpack(value.value())
-                    .map_err(|e| catalog_err("deserialize checkpoint", e))?;
-                if record.collection == collection {
-                    keys.push(key.value().to_string());
-                }
+                let (key, _value) = entry.map_err(|e| catalog_err("iterate checkpoints", e))?;
+                keys.push(key.value().to_string());
             }
             for key in &keys {
                 table
