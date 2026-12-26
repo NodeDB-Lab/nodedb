@@ -66,3 +66,21 @@ fn stop_nonexistent_task_is_noop() {
     mgr.stop_task(DatabaseId::new(7), 1, "nonexistent");
     assert_eq!(mgr.active_count(), 0);
 }
+
+#[test]
+fn a_stopped_stream_leaves_no_held_config() {
+    let (_tx, rx) = watch::channel(false);
+    let mgr = WebhookManager::new(rx);
+    let key = (DatabaseId::new(7), 1, "dropped".to_string());
+    mgr.configs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, super::super::types::WebhookConfig::default());
+    mgr.stop_task(DatabaseId::new(7), 1, "dropped");
+    assert!(
+        mgr.configs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    );
+}

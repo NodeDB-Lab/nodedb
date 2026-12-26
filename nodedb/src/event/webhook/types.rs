@@ -6,7 +6,7 @@
 ///
 /// When set on a stream, the Event Plane spawns a background task that
 /// POSTs each event to the configured URL with retry and DLQ.
-#[derive(Debug, Clone, zerompk::ToMessagePack, zerompk::FromMessagePack)]
+#[derive(Debug, Clone, PartialEq, Eq, zerompk::ToMessagePack, zerompk::FromMessagePack)]
 #[msgpack(map)]
 pub struct WebhookConfig {
     /// Target URL to POST events to.

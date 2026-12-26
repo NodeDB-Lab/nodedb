@@ -32,6 +32,8 @@ pub struct WebhookManager {
     /// keeps `SharedState`, its redb files, and its QUIC endpoint alive after
     /// shutdown.
     shared_state: OnceLock<Weak<SharedState>>,
+    /// The config each running task started with.
+    configs: Mutex<std::collections::HashMap<TaskKey, super::types::WebhookConfig>>,
 }
 
 impl WebhookManager {
@@ -40,6 +42,7 @@ impl WebhookManager {
             state: Mutex::new(SinkTasks::default()),
             shutdown_rx,
             shared_state: OnceLock::new(),
+            configs: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -83,12 +86,22 @@ impl WebhookManager {
             self.stop_task(database_id, tenant_id, &name);
         }
         for def in streams {
+            let key = (def.database_id, def.tenant_id, def.name.clone());
+            let changed = self
+                .configs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .is_some_and(|held| *held != def.webhook);
+            if changed {
+                self.stop_task(def.database_id, def.tenant_id, &def.name);
+            }
             let running = self
                 .state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .tasks
-                .contains_key(&(def.database_id, def.tenant_id, def.name.clone()));
+                .contains_key(&key);
             if !running {
                 self.start_task(
                     def.database_id,
@@ -129,6 +142,7 @@ impl WebhookManager {
             }
         };
 
+        let config_started = config.clone();
         let key = (database_id, tenant_id, stream_name.to_string());
         let mut manager = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if manager.draining || *self.shutdown_rx.borrow() {
@@ -154,6 +168,10 @@ impl WebhookManager {
             config,
             self.shutdown_rx.clone(),
         );
+        self.configs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.clone(), config_started);
         manager.tasks.insert(key, handle);
         info!(stream = stream_name, "webhook delivery task spawned");
         true
@@ -167,6 +185,10 @@ impl WebhookManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .tasks
+            .remove(&key);
+        self.configs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .remove(&key);
         if let Some(handle) = handle {
             handle.abort();

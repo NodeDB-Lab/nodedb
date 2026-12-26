@@ -8,6 +8,7 @@
 //! Only the lease holder of the stream's owning group publishes; see
 //! [`crate::event::cdc::sink_owner`].
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -31,6 +32,8 @@ pub struct KafkaManager {
     /// keeps `SharedState`, its redb files, and its QUIC endpoint alive after
     /// shutdown.
     shared_state: OnceLock<Weak<SharedState>>,
+    /// The config each running producer started with.
+    configs: Mutex<HashMap<TaskKey, KafkaDeliveryConfig>>,
 }
 
 impl KafkaManager {
@@ -39,6 +42,7 @@ impl KafkaManager {
             state: Mutex::new(SinkTasks::default()),
             shutdown_rx,
             shared_state: OnceLock::new(),
+            configs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -54,7 +58,8 @@ impl KafkaManager {
     }
 
     /// Start a producer for every registered stream with Kafka delivery, and
-    /// stop the producer of every stream no longer registered.
+    /// stop the producer of every stream no longer registered. A producer
+    /// whose config changed starts again with the new one.
     pub fn reconcile(&self) {
         let Some(state) = self.shared_state.get().and_then(Weak::upgrade) else {
             return;
@@ -84,12 +89,22 @@ impl KafkaManager {
             self.stop(database_id, tenant_id, &name);
         }
         for def in streams {
+            let key = (def.database_id, def.tenant_id, def.name.clone());
+            let changed = self
+                .configs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .is_some_and(|held| *held != def.kafka);
+            if changed {
+                self.stop(def.database_id, def.tenant_id, &def.name);
+            }
             let running = self
                 .state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .tasks
-                .contains_key(&(def.database_id, def.tenant_id, def.name.clone()));
+                .contains_key(&key);
             if !running {
                 self.start(def.database_id, def.tenant_id, &def.name, def.kafka.clone());
             }
@@ -136,6 +151,10 @@ impl KafkaManager {
             return false;
         }
 
+        self.configs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.clone(), config.clone());
         let handle = super::producer::spawn_kafka_task(
             database_id,
             stream_name.to_string(),
@@ -157,6 +176,10 @@ impl KafkaManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .tasks
+            .remove(&key);
+        self.configs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .remove(&key);
         if let Some(handle) = handle {
             handle.abort();
