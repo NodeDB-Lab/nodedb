@@ -7,8 +7,8 @@
 //! applied on this node before the next, and then a final entry that names
 //! their stream. A proposal that stops before its final entry applies
 //! proposes an abandon, so every replica drops the stream's chunks. A failed
-//! abandon proposal goes to the abandoner, which retries it while the stream
-//! is open (see [`super::abandon`]).
+//! abandon proposal goes to the abandoner, which retries it until it leaves
+//! the queue (see [`super::abandon`]).
 
 use crate::control::state::SharedState;
 use crate::control::wal_replication::encode::{
@@ -90,7 +90,7 @@ pub(super) async fn abandon(state: &SharedState, target: RedoEntryTarget, stream
         tracing::warn!(
             ?stream,
             %error,
-            "redo stream abandon did not apply; the abandoner retries it while the stream is open"
+            "redo stream abandon did not apply; the abandoner retries it"
         );
         state.redo_chunks.queue_abandon(stream, target);
     }

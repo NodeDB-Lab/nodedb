@@ -36,7 +36,12 @@ async fn a_queued_abandon_is_due_while_its_stream_is_open() {
     // A later term of the group closes the stream, and its abandon with it.
     store.end_terms_before(1, 4);
     assert!(store.due_abandons().is_empty());
-    assert!(store.lock().abandons.is_empty());
+    // The unopened stream stays queued for the abandoner to propose, and
+    // leaves once its abandon applies.
+    let queued: Vec<_> = store.queued_abandons().iter().map(|(s, _)| *s).collect();
+    assert_eq!(queued, vec![session(2)]);
+    store.settle_abandon(&session(2));
+    assert!(store.queued_abandons().is_empty());
     assert!(store.claim_abandoner());
     assert!(!store.claim_abandoner());
 }
