@@ -90,7 +90,8 @@ pub(crate) fn read_numeric(buf: &[u8], offset: usize) -> Option<crate::numeric_c
 /// or invalid UTF-8.
 pub fn read_str(buf: &[u8], offset: usize) -> Option<&str> {
     let (start, len) = str_bounds(buf, offset)?;
-    let bytes = buf.get(start..start + len)?;
+    let end = checked_advance_len(buf, start, 0, len)?;
+    let bytes = buf.get(start..end)?;
     str::from_utf8(bytes).ok()
 }
 
@@ -98,9 +99,10 @@ pub fn read_str(buf: &[u8], offset: usize) -> Option<&str> {
 /// Returns `None` for non-string types, invalid UTF-8, or truncated input.
 pub fn read_str_advance<'a>(buf: &'a [u8], off: &mut usize) -> Option<&'a str> {
     let (start, len) = str_bounds(buf, *off)?;
-    let bytes = buf.get(start..start + len)?;
+    let end = checked_advance_len(buf, start, 0, len)?;
+    let bytes = buf.get(start..end)?;
     let s = str::from_utf8(bytes).ok()?;
-    *off = start + len;
+    *off = end;
     Some(s)
 }
 
@@ -115,8 +117,8 @@ pub fn read_bin_advance<'a>(buf: &'a [u8], off: &mut usize) -> Option<&'a [u8]> 
         BIN32 => (read_u32_be(buf, *off + 1)? as usize, 5),
         _ => return None,
     };
+    let end = checked_advance_len(buf, *off, header, len)?;
     let start = *off + header;
-    let end = start + len;
     let data = buf.get(start..end)?;
     *off = end;
     Some(data)
@@ -152,28 +154,19 @@ pub fn read_u32_advance(buf: &[u8], off: &mut usize) -> Option<u32> {
 }
 
 /// Return `(data_start, byte_len)` for the string at `offset` without
-/// validating UTF-8. Used internally for key comparison.
+/// validating UTF-8, after verifying `offset + header + len <= buf.len()`
+/// with checked arithmetic. Used internally for key comparison.
 pub(crate) fn str_bounds(buf: &[u8], offset: usize) -> Option<(usize, usize)> {
     let tag = get(buf, offset)?;
-    match tag {
-        0xa0..=0xbf => {
-            let len = (tag & 0x1f) as usize;
-            Some((offset + 1, len))
-        }
-        STR8 => {
-            let len = get(buf, offset + 1)? as usize;
-            Some((offset + 2, len))
-        }
-        STR16 => {
-            let len = read_u16_be(buf, offset + 1)? as usize;
-            Some((offset + 3, len))
-        }
-        STR32 => {
-            let len = read_u32_be(buf, offset + 1)? as usize;
-            Some((offset + 5, len))
-        }
-        _ => None,
-    }
+    let (header, len) = match tag {
+        0xa0..=0xbf => (1, (tag & 0x1f) as usize),
+        STR8 => (2, get(buf, offset + 1)? as usize),
+        STR16 => (3, read_u16_be(buf, offset + 1)? as usize),
+        STR32 => (5, read_u32_be(buf, offset + 1)? as usize),
+        _ => return None,
+    };
+    let end = checked_advance_len(buf, offset, header, len)?;
+    Some((end - len, len))
 }
 
 /// Read a boolean from the value at `offset`.
