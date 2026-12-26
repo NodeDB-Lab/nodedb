@@ -77,12 +77,14 @@ impl AwsKmsProvider {
     }
 
     fn write_ciphertext_blob(&self, blob: &[u8]) -> Result<()> {
-        std::fs::write(&self.ciphertext_blob_path, blob).map_err(|e| crate::Error::Encryption {
-            detail: format!(
-                "failed to write KMS ciphertext blob to {}: {e}",
-                self.ciphertext_blob_path.display()
-            ),
-        })
+        crate::control::cluster::pem_io::replace_file(&self.ciphertext_blob_path, blob).map_err(
+            |e| crate::Error::Encryption {
+                detail: format!(
+                    "failed to write KMS ciphertext blob to {}: {e}",
+                    self.ciphertext_blob_path.display()
+                ),
+            },
+        )
     }
 }
 

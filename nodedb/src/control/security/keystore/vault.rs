@@ -106,13 +106,15 @@ impl VaultKeyProvider {
     }
 
     fn write_ciphertext_blob(&self, ciphertext: &str) -> Result<()> {
-        std::fs::write(&self.ciphertext_blob_path, ciphertext).map_err(|e| {
-            crate::Error::Encryption {
-                detail: format!(
-                    "failed to write Vault ciphertext blob to {}: {e}",
-                    self.ciphertext_blob_path.display()
-                ),
-            }
+        crate::control::cluster::pem_io::replace_file(
+            &self.ciphertext_blob_path,
+            ciphertext.as_bytes(),
+        )
+        .map_err(|e| crate::Error::Encryption {
+            detail: format!(
+                "failed to write Vault ciphertext blob to {}: {e}",
+                self.ciphertext_blob_path.display()
+            ),
         })
     }
 
