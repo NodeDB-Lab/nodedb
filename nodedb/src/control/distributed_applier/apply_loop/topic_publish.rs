@@ -64,10 +64,9 @@ async fn apply_topic_publish(
         },
     );
     let outcome = match outcome {
-        Ok(ReplicatedPublishOutcome::Appended(sequence)) => mark_applied(ctx, pos, entry)
-            .await
-            .map(|()| ReplicatedPublishOutcome::Appended(sequence)),
-        other => other,
+        // A re-delivery marks too: a crash can sit between append and marker.
+        Ok(applied) => mark_applied(ctx, pos, entry).await.map(|()| applied),
+        Err(error) => Err(error),
     };
     // A missing topic is every replica's verdict at this position, so it is
     // the entry's final outcome. A storage failure is retried on re-delivery.

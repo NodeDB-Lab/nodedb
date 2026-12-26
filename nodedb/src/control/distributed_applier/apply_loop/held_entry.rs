@@ -191,8 +191,8 @@ pub(super) fn keep_snapshot_owed(
 
 /// Release the entry that holds `lane` once an installed snapshot covers
 /// it. The install's index is read under the group's apply gate, as an
-/// entry's admission reads it. An entry still held keeps its group owing a
-/// snapshot.
+/// entry's admission reads it. While any entry is still held, its group owes
+/// a snapshot.
 pub(super) fn release_covered_hold(
     ctx: ApplyContext<'_>,
     lane: &mut Lane,
@@ -218,9 +218,12 @@ pub(super) fn release_covered_hold(
         // installed state holds the entry.
         EntryAdmission::CoveredByCut => (covered_through, None),
     };
-    match lane.cover_through(through) {
-        Some(proposal_key) => {
-            gate.note_covered(proposal_key);
+    let covered = lane.cover_through(through);
+    for proposal_key in covered {
+        gate.note_covered(proposal_key);
+    }
+    match lane.held_index() {
+        None => {
             debts.forget(group_id);
             tracing::info!(
                 group_id,
@@ -231,7 +234,9 @@ pub(super) fn release_covered_hold(
             );
             HoldCheck::Free
         }
-        None => {
+        // No install covers this one yet: an install below it settled the
+        // debt of the group, so the debt is kept again.
+        Some(held) => {
             keep_snapshot_owed(ctx.state, debts, group_id, held, installed_through);
             HoldCheck::Held
         }

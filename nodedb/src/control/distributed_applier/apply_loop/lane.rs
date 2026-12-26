@@ -134,7 +134,8 @@ impl QueuedEntry {
     /// seal records that every earlier entry of the group concluded. A tenant
     /// purge and a conversion act on every earlier entry's rows, and no later
     /// entry reaches a core before their WAL barrier is durable. A retention
-    /// drop flushes and removes every earlier entry's expired rows.
+    /// drop flushes and removes every earlier entry's expired rows. A
+    /// timeseries aggregate image installs over every earlier entry's rows.
     pub fn is_exclusive(&self) -> bool {
         self.decoded.as_ref().is_some_and(|e| {
             matches!(
@@ -151,6 +152,7 @@ impl QueuedEntry {
                     | ReplicatedWrite::TenantPurge { .. }
                     | ReplicatedWrite::CollectionConvert { .. }
                     | ReplicatedWrite::RetentionDrop { .. }
+                    | ReplicatedWrite::TimeseriesAggregateImage { .. }
             )
         })
     }
@@ -247,8 +249,8 @@ impl Lane {
         self.last_settled
     }
 
-    /// The entry that holds the lane, if any. No entry after it starts, so
-    /// it is the last started entry.
+    /// The first entry that holds the lane, if any. No entry starts after a
+    /// hold, but one that already ran beside it can hold too.
     pub fn held_index(&self) -> Option<u64> {
         self.slots.iter().find_map(|slot| match slot.state {
             SlotState::Held => Some(slot.log_index),
@@ -430,19 +432,24 @@ impl Lane {
 
     /// Count every entry of the group through `installed_through` durable.
     /// An installed snapshot holds their state, so a break at or below it
-    /// heals, and a held entry at or below it concludes. Returns the held
-    /// entry's proposal key when one concludes.
+    /// heals, and every held entry at or below it concludes. Returns their
+    /// proposal keys.
     ///
     /// The caller passes the index it read under the group's apply gate,
     /// before it admits an entry. Every entry above the index reaches the
     /// lane after the install, so none settles before this call.
-    pub fn cover_through(&mut self, installed_through: u64) -> Option<u64> {
+    pub fn cover_through(&mut self, installed_through: u64) -> Vec<u64> {
         self.prefix.cover_through(installed_through);
-        let slot = self.slots.iter_mut().find(|slot| {
-            slot.log_index <= installed_through && matches!(slot.state, SlotState::Held)
-        })?;
-        slot.state = SlotState::Concluded(PrefixStep::Record(true));
-        Some(slot.proposal_key)
+        self.slots
+            .iter_mut()
+            .filter(|slot| {
+                slot.log_index <= installed_through && matches!(slot.state, SlotState::Held)
+            })
+            .map(|slot| {
+                slot.state = SlotState::Concluded(PrefixStep::Record(true));
+                slot.proposal_key
+            })
+            .collect()
     }
 
     /// The durable floor to save, when it moved past the floor last saved,

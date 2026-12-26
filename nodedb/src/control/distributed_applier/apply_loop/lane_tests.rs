@@ -101,11 +101,15 @@ fn only_a_covering_snapshot_releases_a_held_entry() {
     lane.settle(&tracker, &marks);
     assert_eq!(lane.take_floor_to_save(), Some(1));
 
-    assert_eq!(lane.cover_through(1), None, "the install is below entry 2");
+    assert_eq!(
+        lane.cover_through(1),
+        Vec::<u64>::new(),
+        "the install is below entry 2"
+    );
     assert!(lane.is_held());
     assert_eq!(lane.settle(&tracker, &marks), 0);
 
-    assert_eq!(lane.cover_through(4), Some(77));
+    assert_eq!(lane.cover_through(4), vec![77]);
     assert!(!lane.is_held());
     assert_eq!(lane.settle(&tracker, &marks), 1);
     assert_eq!(lane.last_settled(), Some(2));
@@ -145,7 +149,7 @@ fn a_covering_snapshot_lets_the_floor_pass_a_broken_entry() {
     assert_eq!(lane.take_floor_to_save(), Some(1));
 
     // A snapshot at index 4 installs while entry 3 still runs.
-    assert_eq!(lane.cover_through(4), None);
+    assert_eq!(lane.cover_through(4), Vec::<u64>::new());
     assert_eq!(lane.take_floor_to_save(), Some(4));
 
     assert!(lane.conclude(3, false, |_| settles(false)));
@@ -163,7 +167,7 @@ fn a_broken_entry_above_the_snapshot_still_holds_the_floor() {
     let tracker = ProposeTracker::new();
     let marks = TenantMarks::default();
     let mut lane = Lane::new(1);
-    assert_eq!(lane.cover_through(4), None);
+    assert_eq!(lane.cover_through(4), Vec::<u64>::new());
     lane.push(slot(5, SlotState::Concluded(PrefixStep::Record(false))));
     lane.push(slot(6, SlotState::Concluded(PrefixStep::Record(true))));
     lane.settle(&tracker, &marks);
@@ -329,4 +333,25 @@ fn only_a_calvin_slice_that_changes_a_row_carries_a_write_stamp() {
     assert_eq!(calvin_redo_entry(false).write_stamp(), None);
     assert!(calvin_redo_entry(true).plan_writes_user_data());
     assert!(!calvin_redo_entry(false).plan_writes_user_data());
+}
+
+/// Two entries that ran together can both hold. A snapshot between them
+/// releases the first one only.
+#[test]
+fn a_snapshot_below_a_second_held_entry_leaves_the_lane_held() {
+    let mut lane = Lane::new(1);
+    let held = |log_index| Slot {
+        proposal_key: log_index * 10,
+        ..slot(log_index, SlotState::Running)
+    };
+    lane.push(held(5));
+    lane.push(held(6));
+    assert!(lane.conclude(5, true, |_| holds()));
+    assert!(lane.conclude(6, true, |_| holds()));
+    assert_eq!(lane.held_index(), Some(5));
+
+    assert_eq!(lane.cover_through(5), [50]);
+    assert_eq!(lane.held_index(), Some(6));
+    assert_eq!(lane.cover_through(6), [60]);
+    assert!(!lane.is_held());
 }

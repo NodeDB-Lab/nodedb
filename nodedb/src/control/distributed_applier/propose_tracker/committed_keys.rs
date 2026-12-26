@@ -26,12 +26,12 @@ struct GroupKeys {
     keys: VecDeque<CommittedKey>,
     /// First index this process received. Keys below it were never seen here.
     first_noted: u64,
-    /// Highest index whose key the count bound dropped.
-    cap_dropped_through: u64,
+    /// Highest index whose key the count bound or the window dropped.
+    dropped_through: u64,
 }
 
 /// The keys a snapshot carries, and the lowest index from which they are
-/// complete. `complete_from` is `0` when every key in the window is present.
+/// complete. `complete_from` is `0` when every key of the group is present.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CarriedKeys {
     pub keys: Vec<(u64, u64)>,
@@ -42,7 +42,7 @@ pub struct CarriedKeys {
 ///
 /// Bounded by age (the waiter window) and by count per group. The count bound
 /// is the proposal ledger's capacity. A key older than the window serves no
-/// waiter. A key the count bound drops leaves a gap, which
+/// waiter. A key that either bound drops leaves a gap, which
 /// [`CarriedKeys::complete_from`] reports.
 #[derive(Debug)]
 pub(super) struct CommittedKeys {
@@ -82,11 +82,14 @@ impl CommittedKeys {
             .front()
             .is_some_and(|oldest| now.saturating_duration_since(oldest.at) > self.window)
         {
-            group.keys.pop_front();
+            if let Some(dropped) = group.keys.pop_front() {
+                // An index whose key left the window is no longer known.
+                group.dropped_through = group.dropped_through.max(dropped.log_index);
+            }
         }
         while group.keys.len() > PROPOSAL_LEDGER_CAPACITY {
             if let Some(dropped) = group.keys.pop_front() {
-                group.cap_dropped_through = group.cap_dropped_through.max(dropped.log_index);
+                group.dropped_through = group.dropped_through.max(dropped.log_index);
             }
         }
     }
@@ -120,9 +123,14 @@ impl CommittedKeys {
             })
             .map(|entry| (entry.log_index, entry.key))
             .collect();
-        let from = group
-            .first_noted
-            .max(group.cap_dropped_through.saturating_add(1));
+        // A key past the window is absent from `keys`, evicted or not.
+        let dropped_through = group
+            .keys
+            .iter()
+            .filter(|entry| now.saturating_duration_since(entry.at) > self.window)
+            .map(|entry| entry.log_index)
+            .fold(group.dropped_through, u64::max);
+        let from = group.first_noted.max(dropped_through.saturating_add(1));
         // Complete from the group's first index is complete.
         let complete_from = if from <= 1 { 0 } else { from };
         CarriedKeys {

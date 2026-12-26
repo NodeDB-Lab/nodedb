@@ -62,3 +62,16 @@ fn keys_past_the_window_are_evicted_on_the_next_note() {
     keys.note(1, 2, 0xb, start + window * 2);
     assert_eq!(keys.groups.get(&1).map(|group| group.keys.len()), Some(1));
 }
+
+/// A group idle past the window reports the gap before its next note evicts
+/// the keys.
+#[test]
+fn an_expired_key_is_a_gap_before_its_eviction() {
+    let window = Duration::from_secs(30);
+    let start = Instant::now();
+    let mut keys = CommittedKeys::new(window);
+    keys.note(1, 1, 0xa, start);
+    keys.note(1, 2, 0xb, start);
+    assert_eq!(keys.through(1, 2, start).complete_from, 0);
+    assert_eq!(keys.through(1, 2, start + window * 2).complete_from, 3);
+}
