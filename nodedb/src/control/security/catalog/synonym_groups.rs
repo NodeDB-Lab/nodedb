@@ -71,7 +71,11 @@ impl SystemCatalog {
         let opt = table
             .get(key.as_str())
             .map_err(|e| catalog_err("get synonym group", e))?;
-        Ok(opt.and_then(|v| zerompk::from_msgpack::<StoredSynonymGroup>(v.value()).ok()))
+        opt.map(|v| {
+            zerompk::from_msgpack::<StoredSynonymGroup>(v.value())
+                .map_err(|e| catalog_err("deserialize synonym group", e))
+        })
+        .transpose()
     }
 
     /// Delete a synonym group. Returns `true` if it existed.
@@ -141,10 +145,11 @@ impl SystemCatalog {
         let mut range = table
             .range(..)
             .map_err(|e| catalog_err("range synonym_groups", e))?;
-        while let Some(Ok((_key, value))) = range.next() {
-            if let Ok(def) = zerompk::from_msgpack::<StoredSynonymGroup>(value.value()) {
-                groups.push(def);
-            }
+        for entry in &mut range {
+            let (_key, value) = entry.map_err(|e| catalog_err("read synonym group", e))?;
+            let def = zerompk::from_msgpack::<StoredSynonymGroup>(value.value())
+                .map_err(|e| catalog_err("deserialize synonym group", e))?;
+            groups.push(def);
         }
         Ok(groups)
     }

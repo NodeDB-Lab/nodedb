@@ -42,9 +42,9 @@ pub(super) struct CatalogRegistries<'a> {
 }
 
 impl CatalogRegistries<'_> {
-    /// Load every registry from `catalog`. The security stores, the RLS store,
-    /// the topic registry, and the sequence registry fail boot on a read error.
-    /// Every other registry logs it and starts empty.
+    /// Load every registry from `catalog`. A read error fails boot, except in
+    /// the trigger, stream, group, schedule, view and redaction registries:
+    /// each of those logs it and starts without the rows.
     pub(super) fn load(&self, catalog: &SystemCatalog) -> crate::Result<()> {
         self.api_keys.load_from(catalog)?;
         self.roles.load_from(catalog)?;
@@ -57,16 +57,11 @@ impl CatalogRegistries<'_> {
             crate::event::cdc::sink_owner::register_sink_groups(self.group_registry, &stream);
         }
         self.schedule_registry.load_from_catalog(catalog);
-        if let Err(e) = self.synonym_registry.reload_from_catalog(catalog) {
-            tracing::warn!(error = %e, "boot: failed to load synonym groups from catalog");
-        }
-        if let Err(e) = self.custom_type_registry.reload_from_catalog(catalog) {
-            tracing::warn!(error = %e, "boot: failed to load custom types from catalog");
-        }
-        if let Ok(rp_defs) = catalog.load_all_retention_policies() {
-            self.retention_policy_registry.load(rp_defs);
-        }
-        self.alert_registry.load_from_catalog(catalog);
+        self.synonym_registry.reload_from_catalog(catalog)?;
+        self.custom_type_registry.reload_from_catalog(catalog)?;
+        self.retention_policy_registry
+            .load(catalog.load_all_retention_policies()?);
+        self.alert_registry.load_from_catalog(catalog)?;
         self.ep_topic_registry.load_from_catalog(catalog)?;
         self.mv_registry.load_from_catalog(catalog);
         self.sequence_registry.load_from_catalog(catalog)?;
@@ -162,7 +157,7 @@ impl SharedState {
             redaction_store: &self.redaction,
         }
         .load(catalog)?;
-        load_catalog_caches(self, catalog);
+        load_catalog_caches(self, catalog)?;
         self.mirror.load_from_catalog(catalog)?;
         crate::control::array_catalog::persist::register_loaded(
             &mut self
@@ -186,12 +181,14 @@ impl SharedState {
 }
 
 /// Populate the per-database DML audit cache, the collection-to-database
-/// map, and the idle-timeout cache from `catalog`. A read error logs and
-/// leaves that cache empty.
-pub(super) fn load_catalog_caches(state: &SharedState, catalog: &SystemCatalog) {
-    if let Err(e) = state.audit_dml_cache.load_from_catalog(catalog) {
-        tracing::warn!(error = %e, "boot: failed to populate audit_dml_cache from catalog");
-    }
+/// map, and the idle-timeout cache from `catalog`. A read error of the audit
+/// cache fails boot. The other two log it and stay empty.
+pub(super) fn load_catalog_caches(
+    state: &SharedState,
+    catalog: &SystemCatalog,
+) -> crate::Result<()> {
+    // An empty audit cache stops DML audit for every audited database.
+    state.audit_dml_cache.load_from_catalog(catalog)?;
     if let Err(e) = state.collection_to_database.load_from_catalog(catalog) {
         tracing::warn!(
             error = %e,
@@ -204,6 +201,7 @@ pub(super) fn load_catalog_caches(state: &SharedState, catalog: &SystemCatalog) 
             "boot: failed to populate idle_timeout_cache from catalog"
         );
     }
+    Ok(())
 }
 
 #[cfg(test)]

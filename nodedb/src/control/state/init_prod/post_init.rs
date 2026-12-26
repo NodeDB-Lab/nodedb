@@ -20,7 +20,7 @@ use super::super::SharedState;
 pub(super) fn hydrate_caches(state: &Arc<SharedState>) -> crate::Result<()> {
     SharedState::wire_session_handle_audit(state);
     let catalog = state.credentials.catalog();
-    super::catalog_registries::load_catalog_caches(state, catalog);
+    super::catalog_registries::load_catalog_caches(state, catalog)?;
     state.mirror.load_from_catalog(catalog)
 }
 

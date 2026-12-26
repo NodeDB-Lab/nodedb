@@ -142,10 +142,11 @@ impl SystemCatalog {
         let mut range = table
             .range(..)
             .map_err(|e| catalog_err("range sequences", e))?;
-        while let Some(Ok((_key, value))) = range.next() {
-            if let Ok(seq) = zerompk::from_msgpack::<StoredSequence>(value.value()) {
-                sequences.push(seq);
-            }
+        for entry in &mut range {
+            let (_key, value) = entry.map_err(|e| catalog_err("read sequence", e))?;
+            let seq = zerompk::from_msgpack::<StoredSequence>(value.value())
+                .map_err(|e| catalog_err("deserialize sequence", e))?;
+            sequences.push(seq);
         }
         Ok(sequences)
     }

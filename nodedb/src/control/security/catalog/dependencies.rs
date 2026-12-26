@@ -113,10 +113,8 @@ impl SystemCatalog {
                 continue;
             }
 
-            let list: DependencyList = match zerompk::from_msgpack(value.value()) {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
+            let list: DependencyList = zerompk::from_msgpack(value.value())
+                .map_err(|e| catalog_err("deserialize dep list", e))?;
             let source = (source_type.to_string(), source_name.to_string());
             lists.insert(source, list);
         }
