@@ -35,13 +35,11 @@ pub fn eval_aggregation(
         if matches!(op, AggOp::Topk | AggOp::Bottomk) {
             let k = param.unwrap_or(1.0) as usize;
             let mut sorted_group: Vec<&InstantSample> = group.clone();
-            sorted_group.sort_by(|a, b| {
-                b.value
-                    .partial_cmp(&a.value)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            if matches!(op, AggOp::Bottomk) {
-                sorted_group.reverse();
+            if matches!(op, AggOp::Topk) {
+                sorted_group
+                    .sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f64_desc(a.value, b.value));
+            } else {
+                sorted_group.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f64(a.value, b.value));
             }
             for s in sorted_group.into_iter().take(k) {
                 result.push(InstantSample {
@@ -98,8 +96,11 @@ fn compute_agg(op: AggOp, vals: &[f64], param: Option<f64>) -> f64 {
             if q > 1.0 {
                 return f64::INFINITY;
             }
-            let mut sorted = vals.to_vec();
-            sorted.sort_unstable_by(f64::total_cmp);
+            let mut sorted: Vec<f64> = vals.iter().copied().filter(|v| !v.is_nan()).collect();
+            if sorted.is_empty() {
+                return f64::NAN;
+            }
+            sorted.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f64(*a, *b));
             let max_idx = sorted.len() - 1;
             let rank = q * max_idx as f64;
             let lo = (rank.floor() as usize).min(max_idx);

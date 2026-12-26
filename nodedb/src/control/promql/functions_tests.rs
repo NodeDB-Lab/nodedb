@@ -93,6 +93,24 @@ fn test_count_over_time() {
 fn test_quantile_over_time() {
     let s = samples(&[(0, 1.0), (1000, 2.0), (2000, 3.0), (3000, 4.0), (4000, 5.0)]);
     assert!((quantile_over_time(0.5, &s).unwrap() - 3.0).abs() < 1e-9);
+    assert!(quantile_over_time(f64::NAN, &s).unwrap().is_nan());
+    assert_eq!(quantile_over_time(-0.5, &s), Some(f64::NEG_INFINITY));
+    assert_eq!(quantile_over_time(1.5, &s), Some(f64::INFINITY));
+
+    let with_nan = samples(&[
+        (0, 1.0),
+        (1000, f64::NAN),
+        (2000, 3.0),
+        (3000, -f64::NAN),
+        (4000, 2.0),
+    ]);
+    let q0 = quantile_over_time(0.0, &with_nan).unwrap();
+    assert!((q0 - 1.0).abs() < 1e-9);
+    let q50 = quantile_over_time(0.5, &with_nan).unwrap();
+    assert!((q50 - 2.0).abs() < 1e-9);
+
+    let all_nan = samples(&[(0, f64::NAN), (1000, -f64::NAN)]);
+    assert!(quantile_over_time(0.5, &all_nan).unwrap().is_nan());
 }
 
 #[test]

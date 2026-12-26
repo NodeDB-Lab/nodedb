@@ -154,18 +154,37 @@ pub fn quantile_over_time(q: f64, samples: &[Sample]) -> Option<f64> {
     if samples.is_empty() {
         return None;
     }
-    let q = q.clamp(0.0, 1.0);
-    let mut vals: Vec<f64> = samples.iter().map(|s| s.value).collect();
-    vals.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if q.is_nan() {
+        return Some(f64::NAN);
+    }
+    if q < 0.0 {
+        return Some(f64::NEG_INFINITY);
+    }
+    if q > 1.0 {
+        return Some(f64::INFINITY);
+    }
+    let mut vals: Vec<f64> = samples
+        .iter()
+        .map(|s| s.value)
+        .filter(|v| !v.is_nan())
+        .collect();
+    if vals.is_empty() {
+        return Some(f64::NAN);
+    }
+    vals.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f64(*a, *b));
     let n = vals.len();
     if n == 1 {
         return Some(vals[0]);
     }
     let rank = q * (n - 1) as f64;
-    let lo = rank.floor() as usize;
+    let lo = (rank.floor() as usize).min(n - 1);
     let hi = (lo + 1).min(n - 1);
     let frac = rank - lo as f64;
-    Some(vals[lo] * (1.0 - frac) + vals[hi] * frac)
+    if lo == hi || frac == 0.0 {
+        Some(vals[lo])
+    } else {
+        Some(vals[lo] * (1.0 - frac) + vals[hi] * frac)
+    }
 }
 
 // ── Range-vector functions ────────────────────────────────────────────
