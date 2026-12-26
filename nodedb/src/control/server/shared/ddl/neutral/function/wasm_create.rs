@@ -6,7 +6,7 @@
 //! carries it in the replicated function proposal, and registers the function
 //! through the catalog-entry path.
 
-use crate::control::planner::wasm;
+use crate::control::planner::wasm::{self, limits::WasmLimits, limits::parse_limits};
 use crate::control::security::catalog::{
     FunctionLanguage, FunctionParam, FunctionSecurity, FunctionVolatility, StoredFunction,
 };
@@ -44,6 +44,20 @@ pub async fn create_wasm_function(
     let config = wasm::WasmConfig::default();
     let hash = wasm::store::validate_wasm_binary(&wasm_bytes, config.max_binary_size)
         .map_err(|e| DdlError::new("42601", e.to_string()))?;
+
+    let contract = wasm::validate::ModuleContract {
+        function: parsed.name.clone(),
+        parameter_types: parsed
+            .parameters
+            .iter()
+            .map(|p| p.data_type.clone())
+            .collect(),
+        return_type: parsed.return_type.clone(),
+        aggregate: false,
+    };
+    wasm::validate::check_module(wasm_bytes.clone(), contract)
+        .await
+        .map_err(|e| DdlError::from_error(&e))?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -122,7 +136,7 @@ fn parse_wasm_create(sql: &str) -> Result<ParsedWasmCreate, DdlError> {
     let after_wasm = after_lang.get("WASM".len()..).unwrap_or_default().trim();
 
     // Optional WITH (FUEL = N, MEMORY = N)
-    let (fuel, memory, after_with) = parse_wasm_with(after_wasm)?;
+    let (limits, after_with) = parse_wasm_with(after_wasm)?;
 
     // AS '<base64>'
     if !after_with
@@ -154,43 +168,28 @@ fn parse_wasm_create(sql: &str) -> Result<ParsedWasmCreate, DdlError> {
         parameters: header.parameters,
         return_type: header.return_type,
         base64_body,
-        fuel,
-        memory,
+        fuel: limits.fuel,
+        memory: limits.memory,
     })
 }
 
-fn parse_wasm_with(s: &str) -> Result<(Option<u64>, Option<usize>, &str), DdlError> {
+pub(super) fn parse_wasm_with(s: &str) -> Result<(WasmLimits, &str), DdlError> {
     if !s
         .get(.."WITH".len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("WITH"))
     {
-        return Ok((None, None, s));
+        return Ok((WasmLimits::default(), s));
     }
     let after = s.get("WITH".len()..).unwrap_or_default().trim_start();
-    if !after.starts_with('(') {
-        return Ok((None, None, s));
-    }
-    let close = after
-        .find(')')
-        .ok_or_else(|| DdlError::new("42601", "unmatched '(' in WITH"))?;
-    let inner = after.get(1..close).unwrap_or_default();
-    let rest = after.get(close + 1..).unwrap_or_default().trim();
-
-    let mut fuel = None;
-    let mut memory = None;
-    for part in inner.split(',') {
-        let kv: Vec<&str> = part.split('=').map(str::trim).collect();
-        if kv.len() != 2 {
-            continue;
-        }
-        match kv[0].to_uppercase().as_str() {
-            "FUEL" => fuel = kv[1].parse().ok(),
-            "MEMORY" => memory = kv[1].parse().ok(),
-            _ => {}
-        }
-    }
-
-    Ok((fuel, memory, rest))
+    let Some(body) = after.strip_prefix('(') else {
+        return Err(DdlError::new("42601", "expected '(' after WITH"));
+    };
+    let Some((inner, rest)) = body.split_once(')') else {
+        return Err(DdlError::new("42601", "unmatched '(' in WITH"));
+    };
+    let limits = parse_limits(inner, &wasm::WasmConfig::default())
+        .map_err(|e| DdlError::new("42601", e.to_string()))?;
+    Ok((limits, rest.trim()))
 }
 
 #[cfg(test)]

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! WASM module blob store: per-tenant, content-addressed by SHA-256.
+//! Shared WASM module blob store, content-addressed by SHA-256.
 //!
 //! Stores raw `.wasm` binaries in the system catalog (redb) under
-//! `wasm_module:{sha256_hex}`. Metadata (function name → hash mapping)
-//! is stored separately in the function catalog.
+//! `wasm_module:{sha256_hex}` with no tenant segment, so identical binaries
+//! deduplicate globally across tenants. Tenant isolation is enforced on the
+//! function metadata catalog (which maps `(tenant_id, function_name)` to
+//! `hash`). Do not delete a hash while any tenant's function references it.
 
 use super::runtime::sha256_hex;
 
@@ -32,9 +34,12 @@ pub fn validate_wasm_binary(wasm_bytes: &[u8], max_size: usize) -> crate::Result
 }
 
 /// Store a WASM binary in the system catalog, returning its content hash.
+/// Test setup only: the catalog apply path installs modules with their
+/// metadata in one transaction.
 ///
 /// Content-addressed: if the same binary is uploaded twice, it's stored once.
 /// The hash is used as the key for deduplication and cache lookup.
+#[cfg(test)]
 pub fn store_wasm_binary(
     catalog: &crate::control::security::catalog::types::SystemCatalog,
     wasm_bytes: &[u8],
@@ -98,17 +103,4 @@ pub fn load_verified_wasm_binary(
         });
     }
     Ok(bytes)
-}
-
-/// Delete a WASM binary from the catalog by its content hash.
-pub fn delete_wasm_binary(
-    catalog: &crate::control::security::catalog::types::SystemCatalog,
-    hash: &str,
-) -> crate::Result<()> {
-    let key = format!("wasm_module:{hash}");
-    catalog
-        .delete_raw(key.as_bytes())
-        .map_err(|e| crate::Error::Internal {
-            detail: format!("failed to delete WASM binary: {e}"),
-        })
 }

@@ -110,6 +110,20 @@ pub async fn upload_wasm(
         }
     };
 
+    let contract = wasm::validate::ModuleContract {
+        function: name.clone(),
+        parameter_types: func
+            .parameters
+            .iter()
+            .map(|p| p.data_type.clone())
+            .collect(),
+        return_type: func.return_type.clone(),
+        aggregate: func.body_sql == wasm::wit::AGGREGATE_BODY,
+    };
+    if let Err(e) = wasm::validate::check_module(body.to_vec(), contract).await {
+        return Ok((StatusCode::BAD_REQUEST, format!("invalid WASM module: {e}")).into_response());
+    }
+
     // The new module goes onto the record read under the lock, so a
     // concurrent ALTER FUNCTION stays.
     let replace_module = propose_rewrite(
@@ -142,6 +156,11 @@ pub async fn upload_wasm(
         )
             .into_response());
     }
+
+    crate::control::server::shared::ddl::neutral::function::create::emit_function_put(
+        &state.shared,
+        &func,
+    );
 
     state.shared.audit_record_with_db(
         crate::control::security::audit::AuditEvent::AdminAction,

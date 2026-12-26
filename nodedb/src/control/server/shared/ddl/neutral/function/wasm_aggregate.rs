@@ -5,7 +5,7 @@
 //! The WASM aggregate-export validation is retained while the function
 //! definition is committed through the replicated catalog-entry path.
 
-use crate::control::planner::wasm;
+use crate::control::planner::wasm::{self, limits::WasmLimits};
 use crate::control::security::catalog::FunctionParam;
 use crate::control::security::catalog::function_types::*;
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
@@ -17,6 +17,7 @@ use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
 use super::create::{emit_function_put, function_exists, function_taken, propose_function};
 use super::parse::{find_matching_paren, parse_parameters, validate_identifier};
+use super::wasm_create::parse_wasm_with;
 
 /// Handle `CREATE [OR REPLACE] AGGREGATE FUNCTION <name>(<input_type>)
 ///         RETURNS <type> LANGUAGE WASM AS '<base64>'`
@@ -46,29 +47,32 @@ pub async fn create_wasm_aggregate(
     let hash = wasm::store::validate_wasm_binary(&wasm_bytes, config.max_binary_size)
         .map_err(|e| DdlError::new("42601", e.to_string()))?;
 
-    // Validate aggregate exports (init, accumulate, merge, finalize).
-    let runtime = wasm::runtime::WasmRuntime::new().map_err(|e| DdlError::from_error(&e))?;
-    let module = runtime
-        .get_or_compile(&wasm_bytes)
+    let contract = wasm::validate::ModuleContract {
+        function: parsed.name.clone(),
+        parameter_types: parsed
+            .parameters
+            .iter()
+            .map(|p| p.data_type.clone())
+            .collect(),
+        return_type: parsed.return_type.clone(),
+        aggregate: true,
+    };
+    wasm::validate::check_module(wasm_bytes.clone(), contract)
+        .await
         .map_err(|e| DdlError::from_error(&e))?;
-    wasm::wit::validate_aggregate_exports(&module)
-        .map_err(|e| DdlError::new("42601", e.to_string()))?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| DdlError::internal("system clock"))?
         .as_secs();
 
-    // Store as a function with language=WASM. The "aggregate" nature is
-    // indicated by the name prefix "agg_" in the WASM exports and by
-    // the fact that it will be registered as AggregateUDF, not ScalarUDF.
     let stored = StoredFunction {
         tenant_id,
         database_id,
         name: parsed.name.clone(),
         parameters: parsed.parameters,
         return_type: parsed.return_type,
-        body_sql: "AGGREGATE".into(), // Marker for aggregate functions
+        body_sql: wasm::wit::AGGREGATE_BODY.into(),
         compiled_body_sql: None,
         volatility: FunctionVolatility::Volatile,
         security: FunctionSecurity::Invoker,
@@ -76,8 +80,8 @@ pub async fn create_wasm_aggregate(
         wasm_hash: Some(hash),
         wasm_module: Some(wasm_bytes),
         dependencies: vec![],
-        wasm_fuel: config.default_fuel,
-        wasm_memory: config.default_memory_bytes,
+        wasm_fuel: parsed.limits.fuel.unwrap_or(config.default_fuel),
+        wasm_memory: parsed.limits.memory.unwrap_or(config.default_memory_bytes),
         owner: identity.username.clone(),
         created_at: now,
         descriptor_version: 0,
@@ -103,6 +107,7 @@ struct ParsedAggregateCreate {
     parameters: Vec<FunctionParam>,
     return_type: String,
     base64_body: String,
+    limits: WasmLimits,
 }
 
 fn parse_aggregate_create(sql: &str) -> Result<ParsedAggregateCreate, DdlError> {
@@ -176,6 +181,7 @@ fn parse_aggregate_create(sql: &str) -> Result<ParsedAggregateCreate, DdlError> 
         return Err(DdlError::new("42601", "expected LANGUAGE WASM"));
     }
     let after_wasm = after_lang.get("WASM".len()..).unwrap_or_default().trim();
+    let (limits, after_wasm) = parse_wasm_with(after_wasm)?;
 
     if !after_wasm
         .get(.."AS".len())
@@ -198,6 +204,7 @@ fn parse_aggregate_create(sql: &str) -> Result<ParsedAggregateCreate, DdlError> 
         parameters,
         return_type,
         base64_body,
+        limits,
     })
 }
 

@@ -11,10 +11,12 @@
 mod config;
 pub mod enforcement;
 pub mod fuel;
+pub mod limits;
 pub mod pool;
 pub mod runtime;
 pub mod store;
 pub mod types;
+pub mod validate;
 pub mod wit;
 
 pub use config::WasmConfig;

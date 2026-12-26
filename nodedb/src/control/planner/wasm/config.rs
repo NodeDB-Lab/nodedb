@@ -6,24 +6,28 @@
 pub struct WasmConfig {
     /// Default fuel budget per invocation (default 1_000_000).
     pub default_fuel: u64,
-    /// Default linear memory limit in bytes (default 16 MB).
+    /// Largest fuel budget a function can ask for (default 1_000_000_000).
+    pub max_fuel: u64,
+    /// Default linear memory limit in bytes applied when creating WASM
+    /// functions and aggregates (default 16 MB).
     pub default_memory_bytes: usize,
+    /// Smallest memory limit a function can ask for (one 64 KiB page).
+    pub min_memory_bytes: usize,
+    /// Largest memory limit a function can ask for (default 256 MB).
+    pub max_memory_bytes: usize,
     /// Maximum `.wasm` binary size in bytes (default 10 MB).
     pub max_binary_size: usize,
-    /// Number of pre-warmed instances per function (default 4).
-    pub pool_size: usize,
-    /// Wall-clock timeout per invocation in seconds (default 30).
-    pub timeout_secs: u64,
 }
 
 impl Default for WasmConfig {
     fn default() -> Self {
         Self {
             default_fuel: 1_000_000,
+            max_fuel: 1_000_000_000,
             default_memory_bytes: 16 * 1024 * 1024,
+            min_memory_bytes: 64 * 1024,
+            max_memory_bytes: 256 * 1024 * 1024,
             max_binary_size: 10 * 1024 * 1024,
-            pool_size: 4,
-            timeout_secs: 30,
         }
     }
 }
