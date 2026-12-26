@@ -2,19 +2,17 @@
 
 //! Per-tenant WASM quota enforcement.
 //!
-//! Separates the enforcement lifecycle into two steps that bracket execution:
+//! [`WasmQuotaEnforcer::reserve`] runs before a call. It takes one invocation
+//! and the call's whole fuel budget from the tenant's quota under one lock, so
+//! concurrent calls cannot pass the same remaining quota.
+//! [`WasmQuotaEnforcer::settle`] runs after it and returns the unused fuel.
 //!
-//! 1. [`WasmQuotaEnforcer::check`] — pre-flight before WASM runs. Rejects if the
-//!    tenant has hit their invocation count or fuel quota.
-//! 2. [`WasmQuotaEnforcer::record`] — post-execution after wasmtime returns. Records
-//!    actual fuel consumed and rejects if the cumulative fuel quota is exceeded.
-//!
-//! Per-invocation fuel limits (hard execution caps) are handled separately by
-//! wasmtime's fuel metering in [`super::fuel`]. This enforcer tracks accumulated
-//! usage across invocations for tenant-level quota enforcement.
+//! Per-call fuel is a hard cap that wasmtime enforces, see [`super::fuel`].
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+
+use crate::types::{DatabaseId, TenantId};
 
 /// Quota limits applied per tenant.
 ///
@@ -27,137 +25,165 @@ pub struct QuotaLimits {
     pub max_fuel: Option<u64>,
 }
 
-/// Per-function usage counters.
-#[derive(Debug, Clone, Default)]
+/// Usage counters.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct FunctionUsage {
-    /// Total committed invocations.
+    /// Total invocations.
     pub invocations: u64,
-    /// Total fuel consumed across all committed invocations.
+    /// Total fuel consumed, with the budget of each running call included.
     pub fuel_consumed: u64,
 }
 
+/// Quota taken for one call. Give it back to [`WasmQuotaEnforcer::settle`]. A
+/// dropped reservation keeps the whole budget charged.
+#[derive(Debug)]
+#[must_use]
+pub struct QuotaReservation {
+    tenant_id: TenantId,
+    database_id: DatabaseId,
+    function: String,
+    fuel_budget: u64,
+    /// The [`Usage::window`] the budget was charged to.
+    window: u64,
+}
+
+#[derive(Default)]
+struct Usage {
+    /// Counts the resets. A reservation of an earlier window has nothing to
+    /// return: its charge went with the reset.
+    window: u64,
+    by_tenant: HashMap<TenantId, FunctionUsage>,
+    by_function: HashMap<(TenantId, DatabaseId, String), FunctionUsage>,
+}
+
 /// Per-tenant WASM quota enforcer.
-///
-/// Thread-safe. Shared across all DataFusion UDF invocations on the Control Plane.
+#[derive(Default)]
 pub struct WasmQuotaEnforcer {
-    /// (tenant_id, function_name) → accumulated usage.
-    usage: Mutex<HashMap<(u64, String), FunctionUsage>>,
+    usage: Mutex<Usage>,
     /// Default limits when no per-tenant override is set.
     default_limits: QuotaLimits,
     /// Per-tenant limit overrides (set via admin DDL or config).
-    tenant_limits: Mutex<HashMap<u64, QuotaLimits>>,
+    tenant_limits: Mutex<HashMap<TenantId, QuotaLimits>>,
 }
 
 impl WasmQuotaEnforcer {
     pub fn new(default_limits: QuotaLimits) -> Self {
         Self {
-            usage: Mutex::new(HashMap::new()),
             default_limits,
-            tenant_limits: Mutex::new(HashMap::new()),
+            ..Self::default()
         }
     }
 
     /// Override the quota limits for a specific tenant.
-    pub fn set_tenant_limits(&self, tenant_id: u64, limits: QuotaLimits) {
+    pub fn set_tenant_limits(&self, tenant_id: TenantId, limits: QuotaLimits) {
         self.tenant_limits
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(tenant_id, limits);
     }
 
-    /// Pre-flight check — call this **before** executing WASM.
-    ///
-    /// Rejects if the tenant has reached their maximum invocation count or
-    /// fuel quota. Does not modify any counters.
-    pub fn check(&self, tenant_id: u64, function_name: &str) -> crate::Result<()> {
-        let limits = self.limits_for(tenant_id);
-        if limits.max_invocations.is_none() && limits.max_fuel.is_none() {
-            return Ok(());
-        }
-
-        let map = self.usage.lock().unwrap_or_else(|p| p.into_inner());
-        let current = map
-            .get(&(tenant_id, function_name.to_string()))
-            .cloned()
-            .unwrap_or_default();
-
-        if let Some(max_inv) = limits.max_invocations
-            && current.invocations >= max_inv
-        {
-            return Err(crate::Error::ExecutionLimitExceeded {
-                detail: format!(
-                    "WASM UDF '{function_name}' invocation quota ({max_inv}) exceeded for tenant {tenant_id}"
-                ),
-            });
-        }
-        if let Some(max_fuel) = limits.max_fuel
-            && current.fuel_consumed >= max_fuel
-        {
-            return Err(crate::Error::ExecutionLimitExceeded {
-                detail: format!(
-                    "WASM UDF '{function_name}' fuel quota ({max_fuel}) exceeded for tenant {tenant_id}"
-                ),
-            });
-        }
-        Ok(())
-    }
-
-    /// Post-execution recording — call this **after** WASM returns successfully.
-    ///
-    /// Records the invocation and fuel consumed. Rejects if the cumulative fuel
-    /// quota is exceeded, returning an error that the caller should surface to
-    /// the client (the invocation already happened and its usage is recorded).
-    pub fn record(
+    /// Take one invocation and `fuel_budget` from the tenant's quota, or refuse.
+    pub fn reserve(
         &self,
-        tenant_id: u64,
-        function_name: &str,
-        fuel_consumed: u64,
-    ) -> crate::Result<()> {
+        tenant_id: TenantId,
+        database_id: DatabaseId,
+        function: &str,
+        fuel_budget: u64,
+    ) -> crate::Result<QuotaReservation> {
         let limits = self.limits_for(tenant_id);
+        let mut guard = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        // One reborrow, so the two maps borrow as separate fields.
+        let usage = &mut *guard;
+        let held = usage.by_tenant.get(&tenant_id).copied().unwrap_or_default();
 
-        let mut map = self.usage.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = map
-            .entry((tenant_id, function_name.to_string()))
-            .or_default();
-
-        entry.invocations = entry.invocations.saturating_add(1);
-        entry.fuel_consumed = entry.fuel_consumed.saturating_add(fuel_consumed);
-
-        if let Some(max_fuel) = limits.max_fuel
-            && entry.fuel_consumed > max_fuel
+        if let Some(max) = limits.max_invocations
+            && held.invocations >= max
         {
-            return Err(crate::Error::ExecutionLimitExceeded {
-                detail: format!(
-                    "WASM UDF '{function_name}' fuel quota ({max_fuel}) exceeded for tenant {tenant_id}"
-                ),
-            });
+            return Err(exceeded(function, "invocation", max, tenant_id));
         }
-        Ok(())
+        if let Some(max) = limits.max_fuel
+            && held
+                .fuel_consumed
+                .checked_add(fuel_budget)
+                .is_none_or(|total| total > max)
+        {
+            return Err(exceeded(function, "fuel", max, tenant_id));
+        }
+
+        let key = (tenant_id, database_id, function.to_string());
+        for entry in [
+            usage.by_tenant.entry(tenant_id).or_default(),
+            usage.by_function.entry(key).or_default(),
+        ] {
+            entry.invocations = entry.invocations.saturating_add(1);
+            entry.fuel_consumed = entry.fuel_consumed.saturating_add(fuel_budget);
+        }
+        Ok(QuotaReservation {
+            tenant_id,
+            database_id,
+            function: function.to_string(),
+            fuel_budget,
+            window: usage.window,
+        })
     }
 
-    /// Get usage for a specific (tenant, function) pair.
-    pub fn get_usage(&self, tenant_id: u64, function_name: &str) -> FunctionUsage {
-        let map = self.usage.lock().unwrap_or_else(|p| p.into_inner());
-        map.get(&(tenant_id, function_name.to_string()))
-            .cloned()
+    /// Return the fuel a call did not use.
+    pub fn settle(&self, reservation: QuotaReservation, fuel_used: u64) {
+        let unused = reservation.fuel_budget.saturating_sub(fuel_used);
+        let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        if reservation.window != usage.window {
+            return;
+        }
+        if let Some(entry) = usage.by_tenant.get_mut(&reservation.tenant_id) {
+            entry.fuel_consumed = entry.fuel_consumed.saturating_sub(unused);
+        }
+        let key = (
+            reservation.tenant_id,
+            reservation.database_id,
+            reservation.function,
+        );
+        if let Some(entry) = usage.by_function.get_mut(&key) {
+            entry.fuel_consumed = entry.fuel_consumed.saturating_sub(unused);
+        }
+    }
+
+    /// Usage of one function.
+    pub fn get_usage(
+        &self,
+        tenant_id: TenantId,
+        database_id: DatabaseId,
+        function: &str,
+    ) -> FunctionUsage {
+        self.usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_function
+            .get(&(tenant_id, database_id, function.to_string()))
+            .copied()
             .unwrap_or_default()
     }
 
-    /// Get all usage entries for a tenant.
-    pub fn get_tenant_usage(&self, tenant_id: u64) -> Vec<(String, FunctionUsage)> {
-        let map = self.usage.lock().unwrap_or_else(|p| p.into_inner());
-        map.iter()
-            .filter(|((tid, _), _)| *tid == tenant_id)
-            .map(|((_, name), usage)| (name.clone(), usage.clone()))
-            .collect()
+    /// Usage of a tenant across all its functions.
+    pub fn get_tenant_usage(&self, tenant_id: TenantId) -> FunctionUsage {
+        self.usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_tenant
+            .get(&tenant_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Reset all usage counters (for periodic window reset or testing).
     pub fn clear(&self) {
-        self.usage.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        *usage = Usage {
+            window: usage.window.wrapping_add(1),
+            ..Usage::default()
+        };
     }
 
-    fn limits_for(&self, tenant_id: u64) -> QuotaLimits {
+    fn limits_for(&self, tenant_id: TenantId) -> QuotaLimits {
         self.tenant_limits
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -167,9 +193,12 @@ impl WasmQuotaEnforcer {
     }
 }
 
-impl Default for WasmQuotaEnforcer {
-    fn default() -> Self {
-        Self::new(QuotaLimits::default())
+fn exceeded(function: &str, what: &str, max: u64, tenant_id: TenantId) -> crate::Error {
+    crate::Error::ExecutionLimitExceeded {
+        detail: format!(
+            "WASM UDF '{function}' {what} quota ({max}) exceeded for tenant {}",
+            tenant_id.as_u64()
+        ),
     }
 }
 
