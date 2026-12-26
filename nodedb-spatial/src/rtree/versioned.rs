@@ -68,6 +68,12 @@ impl RTree {
         self.insert_at(RTreeEntry { id, bbox }, sys_from);
     }
 
+    /// The newest ordinal at which an entry `id` with `bbox` ended, `None`
+    /// when the history keeps no such end.
+    pub fn newest_end(&self, id: EntryId, bbox: &BoundingBox) -> Option<i64> {
+        self.history.newest_end(id, bbox)
+    }
+
     /// The candidates a read at ordinal `at` sees whose bbox meets `query`:
     /// the live entries inserted at or below `at`, then the ended entries
     /// whose interval holds `at`.

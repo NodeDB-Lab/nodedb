@@ -86,9 +86,10 @@ impl CoreLoop {
             entry_id,
             prior_entry,
         } = undo;
+        let doc_map_key = (key.0, key.1, key.2.clone(), key.3.clone(), entry_id);
         // The ordinal of the version the write appended: the forward write
         // ended the prior R-tree entry there.
-        let written_at = self
+        let appended_at = self
             .sparse
             .versioned_latest_sys_from(key.0.as_u64(), key.1.as_u64(), &key.2, &row.key)
             .map_err(|e| {
@@ -98,8 +99,19 @@ impl CoreLoop {
                     e,
                 )
             })?
-            .filter(|sys| row.floor.is_none_or(|floor| *sys > floor))
-            .unwrap_or(nodedb_spatial::rtree::UNVERSIONED);
+            .filter(|sys| row.floor.is_none_or(|floor| *sys > floor));
+        let written_at = match (appended_at, &prior_entry) {
+            (Some(written_at), _) => written_at,
+            // A delete of a second field finds the row already removed. It
+            // appends no version, but it ends the field's entry.
+            (None, Some((bbox, _, _))) if !self.spatial_doc_map.contains_key(&doc_map_key) => self
+                .spatial_indexes
+                .get(&key)
+                .and_then(|rtree| rtree.newest_end(entry_id, bbox))
+                .unwrap_or(nodedb_spatial::rtree::UNVERSIONED),
+            // The write touched neither the row nor its entry.
+            (None, _) => return Ok(()),
+        };
         self.remove_written_row_versions(
             WrittenRows {
                 entry_index,
@@ -113,7 +125,6 @@ impl CoreLoop {
         if let Some(rtree) = self.spatial_indexes.get_mut(&key) {
             rtree.forget(entry_id);
         }
-        let doc_map_key = (key.0, key.1, key.2.clone(), key.3.clone(), entry_id);
         match prior_entry {
             Some((bbox, document_id, srid)) => {
                 let memory = nodedb_mem::ScopedMemory::new(

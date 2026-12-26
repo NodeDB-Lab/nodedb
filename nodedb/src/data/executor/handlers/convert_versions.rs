@@ -143,9 +143,10 @@ impl CoreLoop {
                 collection,
                 &c.record,
             )?;
-            txn.commit().map_err(|e| ErrorCode::Internal {
-                detail: format!("convert commit: {e}"),
-            })?;
+            self.commit_or_stop(txn, "convert::record_commit")
+                .map_err(|e| ErrorCode::Internal {
+                    detail: format!("convert commit: {e}"),
+                })?;
             return Ok(live.len() as u64);
         }
 
@@ -239,9 +240,10 @@ impl CoreLoop {
                 current_bodies.push((version.doc_id, version.system_from, stored));
             }
         }
-        txn.commit().map_err(|e| ErrorCode::Internal {
-            detail: format!("convert commit: {e}"),
-        })?;
+        self.commit_or_stop(txn, "convert::commit")
+            .map_err(|e| ErrorCode::Internal {
+                detail: format!("convert commit: {e}"),
+            })?;
         // Write-through: a point-get after this statement sees the converted
         // current version, never a cache entry from before the conversion.
         for (doc_id, sys_from, body) in &current_bodies {

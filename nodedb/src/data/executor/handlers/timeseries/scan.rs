@@ -233,6 +233,7 @@ impl CoreLoop {
                     bucket_interval_ms,
                     filter_predicates: &row_predicates,
                     time_key: &time_key,
+                    time_key_kind,
                     // A transaction snapshot keeps only the spans exact at
                     // the snapshot (`exact_tier_split_at`).
                     temporal: system_time.is_historical() || valid_at_ms.is_some(),

@@ -40,6 +40,9 @@ impl CoreLoop {
         database_id: DatabaseId,
         tenant_id: TenantId,
     ) -> crate::Result<()> {
+        crate::fail_point_err!("document_history::recharge", |detail| {
+            crate::Error::Internal { detail }
+        });
         let entries = self
             .sparse
             .document_history_entries_for_tenant(database_id.as_u64(), tenant_id.as_u64())?;

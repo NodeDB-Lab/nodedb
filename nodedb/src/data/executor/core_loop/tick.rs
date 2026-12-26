@@ -149,8 +149,9 @@ impl CoreLoop {
         processed += self.sweep_fence_waiters();
         while !self.task_queue.is_empty() {
             // A fail-stopped core serves nothing, including the rest of the
-            // queue behind the request that stopped it.
-            if self.fail_stop.is_stopped() {
+            // queue behind the request that stopped it. An edge commit outside
+            // a task, such as a purge pass, stops it here.
+            if self.stop_on_edge_commit_fault() || self.fail_stop.is_stopped() {
                 processed += self.refuse_queued_while_stopped();
                 break;
             }

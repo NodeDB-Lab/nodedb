@@ -16,6 +16,7 @@ mod edges;
 mod engines;
 mod index_images;
 mod keys;
+mod last_values;
 mod node_labels;
 mod tenant_snapshot;
 mod text;

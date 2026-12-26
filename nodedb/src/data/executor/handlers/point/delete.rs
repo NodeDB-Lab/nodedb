@@ -162,7 +162,7 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
-        if let Err(e) = txn.commit() {
+        if let Err(e) = self.commit_or_stop(txn, "point_delete::commit") {
             let e = abandon_write(
                 self,
                 AbandonedWrite::row(database_id, tid, collection, &storage_key)

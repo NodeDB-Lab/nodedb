@@ -27,6 +27,16 @@ impl CoreLoop {
     ) -> Response {
         debug!(core = self.core_id, %collection, dim, count = vectors.len(), "vector batch insert");
         let database_id = task.request.database_id.as_u64();
+        // A zero width would define the index, and every later vector would
+        // fail against it.
+        if dim == 0 {
+            return self.response_error(
+                task,
+                ErrorCode::DataException {
+                    detail: "vector dimension must be greater than zero".into(),
+                },
+            );
+        }
         // Every vector is checked before any is inserted, so a dimension
         // refusal applies nothing.
         if let Some(bad) = vectors.iter().find(|vector| vector.len() != dim) {
@@ -128,7 +138,18 @@ impl CoreLoop {
         let Some(index_key) = resolved_key else {
             return self.response_error(task, ErrorCode::NotFound);
         };
+        self.execute_vector_delete_at_key(task, tid, collection, index_key, vector_id)
+    }
 
+    /// Delete `vector_id` from the resolved vector `index_key`.
+    pub(in crate::data::executor) fn execute_vector_delete_at_key(
+        &mut self,
+        task: &ExecutionTask,
+        tid: u64,
+        collection: &str,
+        index_key: (DatabaseId, TenantId, String),
+        vector_id: u32,
+    ) -> Response {
         // Capture the surrogate before deletion so we can fetch the
         // payload row from the sparse store and update the bitmap. The
         // bitmap stores node-id -> field-value membership; without the

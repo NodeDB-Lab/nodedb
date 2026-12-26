@@ -399,18 +399,13 @@ impl CoreLoop {
                 );
             }
 
-            // The install replaced the rows every enabled last-value cache
-            // of the tenant was built from.
-            if let Err(e) = self.rebuild_last_value_caches_of(
-                task.request.database_id,
-                crate::types::TenantId::new(tenant_id),
+            if let Err(e) = self.rebuild_installed_last_value_caches(
+                task,
+                tenant_id,
+                &snap,
+                collections_to_clear,
             ) {
-                return self.response_error(
-                    task,
-                    ErrorCode::Internal {
-                        detail: format!("restore: last-value cache rebuild failed: {e}"),
-                    },
-                );
+                return self.response_error(task, e);
             }
 
             // Restore plain-columnar engines.

@@ -220,7 +220,9 @@ impl<'a> ClassifySink<'a> {
         Ok(identity)
     }
 
-    fn record_update_for_expand(
+    /// Record a classified `UpdateFromJoin` row in expand mode without
+    /// borrowing `CoreLoop`.
+    pub(super) fn record_update_for_expand(
         &mut self,
         key: StorageKey,
         body: &[u8],
@@ -243,6 +245,29 @@ impl<'a> ClassifySink<'a> {
         )
     }
 
+    /// Record a classified `MERGE` target action in expand mode without
+    /// borrowing `CoreLoop`.
+    pub(super) fn record_merge_target_expand(
+        &mut self,
+        action: MergeTargetAction,
+    ) -> crate::Result<()> {
+        match action {
+            MergeTargetAction::Update(u) => self.recorder.push_update(
+                &u.key.to_string(),
+                u.key.surrogate().as_u32(),
+                &u.body,
+                &u.old_body,
+                u.ordinal,
+            ),
+            MergeTargetAction::Delete(d) => self.recorder.push_delete(
+                &d.key.to_string(),
+                d.key.surrogate().as_u32(),
+                &d.body,
+                d.ordinal,
+            ),
+        }
+    }
+
     pub(super) fn record_merge_target(
         &mut self,
         core: &mut CoreLoop,
@@ -250,21 +275,7 @@ impl<'a> ClassifySink<'a> {
         raw_old_stored: &[u8],
     ) -> crate::Result<()> {
         if !self.stage_direct {
-            return match action {
-                MergeTargetAction::Update(u) => self.recorder.push_update(
-                    &u.key.to_string(),
-                    u.key.surrogate().as_u32(),
-                    &u.body,
-                    &u.old_body,
-                    u.ordinal,
-                ),
-                MergeTargetAction::Delete(d) => self.recorder.push_delete(
-                    &d.key.to_string(),
-                    d.key.surrogate().as_u32(),
-                    &d.body,
-                    d.ordinal,
-                ),
-            };
+            return self.record_merge_target_expand(action);
         }
         let op = self.validate_merge_target_direct(core, action, raw_old_stored)?;
         self.direct_affected = self.direct_affected.saturating_add(1);

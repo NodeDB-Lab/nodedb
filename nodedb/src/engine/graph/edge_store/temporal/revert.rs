@@ -190,9 +190,7 @@ impl EdgeStore {
                 restored.map_err(|e| redb_err("restore node surrogate", e))?;
             }
         }
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit edge version removal", e))?;
+        self.commit_txn(write_txn, "commit edge version removal")?;
         Ok(())
     }
 }

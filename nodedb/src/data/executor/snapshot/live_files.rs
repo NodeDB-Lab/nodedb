@@ -275,6 +275,30 @@ impl CoreLoop {
                 collect_tree(&self.data_dir, &rel, SnapshotComponent::Timeseries, out)?;
             }
         }
+
+        // Capture each owned series catalog from memory so restored nodes keep
+        // series id collision history even before new partitions flush.
+        let mut catalogs: Vec<_> = self.ts_series_catalogs.iter().collect();
+        catalogs.sort_by(|(a, _), (b, _)| {
+            (a.0.as_u64(), a.1.as_u64(), &a.2).cmp(&(b.0.as_u64(), b.1.as_u64(), &b.2))
+        });
+        for ((db, tid, collection), catalog) in catalogs {
+            if !self.owns_collection(*db, collection)? {
+                continue;
+            }
+            let rel = crate::data::executor::handlers::timeseries::paths::ts_collection_dir(
+                Path::new(""),
+                db.as_u64(),
+                tid.as_u64(),
+                collection,
+            )
+            .join(crate::data::executor::timeseries_checkpoint::series_catalog::TS_SERIES_CATALOG_FILE);
+            out.push(SnapshotFile {
+                component: SnapshotComponent::Timeseries,
+                path: crate::storage::snapshot_files::rel_path_string(&rel)?,
+                bytes: crate::data::executor::timeseries_checkpoint::series_catalog::encode_ts_series_catalog(catalog)?,
+            });
+        }
         Ok(())
     }
 

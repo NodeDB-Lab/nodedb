@@ -250,6 +250,48 @@ fn a_row_outside_the_policy_refuses_the_whole_resolve() {
     assert_eq!(stored_owner(&h, Surrogate::new(2)).as_deref(), Some("bob"));
 }
 
+/// A batch that fails part way still finishes the rows it already
+/// changed, so their pages are flushed and their versions recorded.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_batch_failing_midway_finishes_the_rows_it_touched() {
+    let mut h = make_core();
+    seed(&mut h, Surrogate::new(1), &[1.0, 0.0], "alice");
+    seed(&mut h, Surrogate::new(2), &[0.0, 1.0], "alice");
+    let mut outcome = decode(&resolve(&h, &delete_everything(owner_policy("alice"))));
+    outcome.mutations.sort_by_key(|m| m.surrogate().as_u32());
+    let _fail = nodedb_types::fail_point::FailGuard::fail(
+        "vector_resolved::before_row::2",
+        "injected failure on the second row",
+    );
+    let dirty_before = h.core.checkpoint_coordinator.total_dirty_pages();
+
+    let t = task();
+    let resp = h
+        .core
+        .execute_vector_resolved_direct_write(VectorResolvedApplyParams {
+            task: &t,
+            tid: TID,
+            index: VectorResolvedIndexSpec {
+                collection: COLLECTION,
+                field: FIELD,
+                quantization: nodedb_types::VectorQuantization::None,
+                storage_dtype: nodedb_types::VectorStorageDtype::F32,
+                payload_indexes: &[],
+            },
+            mutations: &outcome.mutations,
+            response_payload: &outcome.response_payload,
+            rls_write_check: &owner_policy("alice"),
+        });
+
+    assert_eq!(resp.status, Status::Error);
+    assert_eq!(stored_owner(&h, Surrogate::new(1)), None);
+    assert!(
+        h.core.checkpoint_coordinator.total_dirty_pages() > dirty_before,
+        "the deleted row was never marked dirty"
+    );
+}
+
 #[test]
 fn drifted_pre_image_retries_and_mutates_nothing() {
     let mut h = make_core();

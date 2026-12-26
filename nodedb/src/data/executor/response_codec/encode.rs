@@ -207,11 +207,11 @@ pub fn decode_payload<T: DeserializeOwned + Default>(payload: &[u8]) -> crate::R
 /// to JSON text via streaming transcoder (no intermediate `serde_json::Value`).
 /// If already JSON (starts with `[` or `{`), returns as-is.
 pub fn decode_payload_to_json(payload: &[u8]) -> String {
-    let Some(&first) = payload.first() else {
+    if payload.is_empty() {
         return String::new();
-    };
+    }
 
-    if looks_like_json(first) {
+    if looks_like_json(payload) {
         return String::from_utf8_lossy(payload).into_owned();
     }
 
@@ -228,11 +228,11 @@ pub fn decode_payload_to_json(payload: &[u8]) -> String {
 /// `Value::DateTime` / `Value::NaiveDateTime`). An empty payload is
 /// `Value::Null`. A non-empty payload that decodes as neither is an error.
 pub fn decode_payload_value(payload: &[u8]) -> crate::Result<nodedb_types::Value> {
-    let Some(&first) = payload.first() else {
+    if payload.is_empty() {
         return Ok(nodedb_types::Value::Null);
-    };
+    }
 
-    if looks_like_json(first) {
+    if looks_like_json(payload) {
         return sonic_rs::from_slice::<serde_json::Value>(payload)
             .map(nodedb_types::Value::from)
             .map_err(|e| crate::Error::Codec {
@@ -245,10 +245,16 @@ pub fn decode_payload_value(payload: &[u8]) -> crate::Result<nodedb_types::Value
     })
 }
 
-/// True when `first` can open JSON text: an array, object, string, number or
-/// one of the `true` / `false` / `null` literals. No msgpack marker for a map
-/// or array shares these bytes.
-pub(super) fn looks_like_json(first: u8) -> bool {
+/// True when `payload` can open JSON text: an array, object, string, number
+/// or one of the `true` / `false` / `null` literals. A single byte is left
+/// to MessagePack so positive fixints (`0x00..=0x7f`) never decode as JSON.
+pub(super) fn looks_like_json(payload: &[u8]) -> bool {
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    if payload.len() == 1 {
+        return false;
+    }
     first == b'['
         || first == b'{'
         || first == b'"'
@@ -332,6 +338,19 @@ mod tests {
         assert_eq!(decode_payload_value(&[]).unwrap(), Value::Null);
         assert!(decode_payload_value(&[0xC1]).is_err());
         assert!(decode_payload_value(b"true-ish").is_err());
+    }
+
+    #[test]
+    fn single_byte_positive_fixints_decode_as_msgpack() {
+        use nodedb_types::Value;
+        for byte in *b"09\"[{tfn" {
+            let expected = i64::from(byte);
+            assert_eq!(decode_payload_to_json(&[byte]), expected.to_string());
+            assert_eq!(
+                decode_payload_value(&[byte]).unwrap(),
+                Value::Integer(expected)
+            );
+        }
     }
 
     /// `TOPK` / `RANGE` rows — `encode_json_vec_as_msgpack`.

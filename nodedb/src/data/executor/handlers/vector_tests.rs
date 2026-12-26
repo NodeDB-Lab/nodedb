@@ -358,3 +358,61 @@ fn vector_budget_and_producer_zero_errors_leave_seq_unconsumed() {
         Some(ErrorCode::DataException { .. })
     ));
 }
+
+#[test]
+fn delete_by_surrogate_targets_requested_field_index() {
+    let mut h = make_core();
+    let task = make_task_with_lsn(12);
+    let surrogate = Surrogate::new(77);
+
+    for (field, vec) in [("emb_a", [1.0, 0.0, 0.0]), ("emb_b", [0.0, 1.0, 0.0])] {
+        let resp = h.core.execute_vector_insert(VectorInsertParams {
+            task: &task,
+            tid: 1,
+            collection: "docs",
+            vector: &vec,
+            dim: 3,
+            field_name: field,
+            surrogate,
+            provenance: None,
+        });
+        assert_eq!(resp.status, crate::bridge::envelope::Status::Ok);
+    }
+
+    let del =
+        h.core
+            .execute_vector_delete_by_surrogate(&task, 1, "docs", Some(surrogate), "emb_b", None);
+    assert_eq!(del.status, crate::bridge::envelope::Status::Ok);
+
+    let key_a = CoreLoop::vector_index_key(DatabaseId::DEFAULT.as_u64(), 1, "docs", "emb_a");
+    let key_b = CoreLoop::vector_index_key(DatabaseId::DEFAULT.as_u64(), 1, "docs", "emb_b");
+    assert_eq!(
+        h.core.vector_collections[&key_a].vector_for_surrogate(surrogate),
+        Some(vec![1.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        h.core.vector_collections[&key_b].vector_for_surrogate(surrogate),
+        None
+    );
+}
+
+#[test]
+fn non_sync_insert_rejects_zero_dimension() {
+    let mut h = make_core();
+    let task = make_task_with_lsn(13);
+    let resp = h.core.execute_vector_insert(VectorInsertParams {
+        task: &task,
+        tid: 1,
+        collection: "docs",
+        vector: &[],
+        dim: 0,
+        field_name: "",
+        surrogate: Surrogate::new(50),
+        provenance: None,
+    });
+    assert!(matches!(
+        resp.error_code.as_deref(),
+        Some(ErrorCode::DataException { detail }) if detail.contains("greater than zero")
+    ));
+    assert!(h.core.vector_collections.is_empty());
+}

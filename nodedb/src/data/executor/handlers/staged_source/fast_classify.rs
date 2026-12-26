@@ -16,7 +16,6 @@ use crate::data::executor::handlers::merge_orchestrated::plan::{
     MergeRowCtx, classify_merge_insert_row,
 };
 use crate::data::executor::handlers::update_from_join_collect::UpdateFromJoinRowCtx;
-use crate::data::executor::handlers::update_from_join_types::ResolvedUpdateRow;
 
 use super::direct_buffer::{DirectOverlayBuffer, direct_buffer_spill_path};
 use super::stage_direct::ClassifySink;
@@ -83,7 +82,6 @@ impl CoreLoop {
                 self.spill_quota.lease(TenantId::new(sink.tid), true),
             )
         });
-        let mut staged_rows = Vec::new();
         let scan_res = self.for_each_target_row(
             sink.txn_id,
             sink.database_id,
@@ -124,7 +122,12 @@ impl CoreLoop {
                     if let Some(buf) = direct_buf.as_mut() {
                         sink.buffer_update_from_join(self, resolved, valid, buf)?;
                     } else {
-                        staged_rows.push((resolved.key, resolved.body, resolved.old_body));
+                        sink.record_update_for_expand(
+                            resolved.key,
+                            &resolved.body,
+                            &resolved.old_body,
+                            resolved.key.surrogate().as_u32() as u64,
+                        )?;
                     }
                 }
                 Ok(())
@@ -139,19 +142,6 @@ impl CoreLoop {
         if let Some(buf) = direct_buf {
             let coll_key = sink.coll_key.clone();
             buf.apply_into_overlay(self, sink.txn_id, &coll_key)?;
-        } else {
-            for (key, body, old_body) in staged_rows {
-                sink.record_update_from_join(
-                    self,
-                    ResolvedUpdateRow {
-                        key,
-                        body,
-                        old_body,
-                        doc: serde_json::Value::Null,
-                    },
-                    ValidTimeBounds::ALL_TIME,
-                )?;
-            }
         }
         Ok(())
     }
@@ -191,7 +181,6 @@ impl CoreLoop {
                 self.spill_quota.lease(TenantId::new(sink.tid), true),
             )
         });
-        let mut expand_actions = Vec::new();
         let scan_res = self.for_each_target_row(
             sink.txn_id,
             sink.database_id,
@@ -224,7 +213,7 @@ impl CoreLoop {
                     if let Some(buf) = direct_buf.as_mut() {
                         sink.buffer_merge_target(self, act, body, buf)?;
                     } else {
-                        expand_actions.push(act);
+                        sink.record_merge_target_expand(act)?;
                     }
                 }
                 Ok(())
@@ -239,10 +228,6 @@ impl CoreLoop {
         if let Some(buf) = direct_buf {
             let coll_key = sink.coll_key.clone();
             buf.apply_into_overlay(self, sink.txn_id, &coll_key)?;
-        } else {
-            for act in expand_actions {
-                sink.record_merge_target(self, act, &[])?;
-            }
         }
         if has_not_matched_insert {
             for src_row in source_map.rows() {

@@ -220,50 +220,8 @@ impl CoreLoop {
             schema,
         } = target;
 
-        let text_fields = self
-            .declared_text_fields(database_id, tid, collection)
-            .to_vec();
-        let fts_active = !text_fields.is_empty()
-            || self
-                .inverted
-                .has_open_rebuild(database_id, TenantId::new(tid), collection);
-        if fts_active {
-            if let Some(log) = undo.as_deref_mut() {
-                log.extend(self.capture_fts_doc_undo(
-                    DatabaseId::new(database_id),
-                    tid,
-                    collection,
-                    surrogate,
-                    None,
-                    None,
-                )?);
-            }
-            let doc_scope = IndexDocScope {
-                database_id,
-                tid: TenantId::new(tid),
-                collection,
-                surrogate,
-                ordinal: row.sys_from,
-            };
-            let txn = self.sparse.begin_write()?;
-            if text_fields.is_empty() {
-                self.inverted.remove_document_in_txn(&txn, doc_scope)?;
-            } else {
-                let doc_text = extract_columnar_fts_text(schema, &row.values, &text_fields);
-                self.inverted
-                    .index_document_in_txn(&txn, doc_scope, &doc_text)?;
-            }
-            txn.commit().map_err(|e| crate::Error::Storage {
-                engine: "inverted".into(),
-                detail: format!("columnar fts commit ({collection}): {e}"),
-            })?;
-        }
-
         let vector_fields =
             self.columnar_registered_vector_fields(database_id, tid, collection, schema);
-        if vector_fields.is_empty() {
-            return Ok(());
-        }
         let mut inserted_keys: Vec<VectorIndexKey> = Vec::new();
         let mut local_undo: Vec<UndoEntry> = Vec::new();
         for (params_key, field_name, col_dim) in &vector_fields {
@@ -280,11 +238,68 @@ impl CoreLoop {
                 Err(e) => {
                     if let Some(log) = undo.as_deref_mut() {
                         log.extend(local_undo);
-                    } else {
-                        let _ = self.undo_memory_effects(database_id, tid, local_undo);
+                        return Err(e);
                     }
+                    let rollback = self.undo_memory_effects(database_id, tid, local_undo);
+                    return Err(
+                        crate::data::executor::handlers::transaction::undo::memory::abort_error(
+                            e, rollback,
+                        ),
+                    );
+                }
+            }
+        }
+
+        let text_fields = self
+            .declared_text_fields(database_id, tid, collection)
+            .to_vec();
+        let fts_active = !text_fields.is_empty()
+            || self
+                .inverted
+                .has_open_rebuild(database_id, TenantId::new(tid), collection);
+        if fts_active {
+            let fts_result: crate::Result<()> = (|| {
+                if let Some(log) = undo.as_deref_mut() {
+                    log.extend(self.capture_fts_doc_undo(
+                        DatabaseId::new(database_id),
+                        tid,
+                        collection,
+                        surrogate,
+                        None,
+                        None,
+                    )?);
+                }
+                let doc_scope = IndexDocScope {
+                    database_id,
+                    tid: TenantId::new(tid),
+                    collection,
+                    surrogate,
+                    ordinal: row.sys_from,
+                };
+                let txn = self.sparse.begin_write()?;
+                if text_fields.is_empty() {
+                    self.inverted.remove_document_in_txn(&txn, doc_scope)?;
+                } else {
+                    let doc_text = extract_columnar_fts_text(schema, &row.values, &text_fields);
+                    self.inverted
+                        .index_document_in_txn(&txn, doc_scope, &doc_text)?;
+                }
+                txn.commit().map_err(|e| crate::Error::Storage {
+                    engine: "inverted".into(),
+                    detail: format!("columnar fts commit ({collection}): {e}"),
+                })
+            })();
+            if let Err(e) = fts_result {
+                if let Some(log) = undo.as_deref_mut() {
+                    log.extend(local_undo);
                     return Err(e);
                 }
+                let rollback = self.undo_memory_effects(database_id, tid, local_undo);
+                return Err(
+                    crate::data::executor::handlers::transaction::undo::memory::abort_error(
+                        e, rollback,
+                    ),
+                );
             }
         }
 
@@ -412,3 +427,7 @@ impl CoreLoop {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "search_index_tests.rs"]
+mod tests;

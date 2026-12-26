@@ -254,6 +254,7 @@ impl CoreLoop {
         let Some(engine) = self.columnar_engines.get(&key) else {
             return Ok(Vec::new());
         };
+        let mut seen = std::collections::HashSet::with_capacity(pks.len());
         let mut present = Vec::with_capacity(pks.len());
         for pk in pks {
             let bytes = engine.encode_key(pk).map_err(|source| KeyShapeError {
@@ -261,7 +262,7 @@ impl CoreLoop {
                 key: Box::new(pk.clone()),
                 source: Box::new(source),
             })?;
-            if engine.pk_index().get(&bytes).is_some() {
+            if engine.pk_index().get(&bytes).is_some() && seen.insert(bytes) {
                 present.push(pk.clone());
             }
         }

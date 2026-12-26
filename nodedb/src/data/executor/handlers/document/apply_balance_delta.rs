@@ -133,7 +133,7 @@ impl CoreLoop {
             }
         };
 
-        if let Err(e) = txn.commit() {
+        if let Err(e) = self.commit_or_stop(txn, "balance_delta::commit") {
             self.doc_cache
                 .invalidate(database_id, tid, collection, &row_key);
             return self.response_error(

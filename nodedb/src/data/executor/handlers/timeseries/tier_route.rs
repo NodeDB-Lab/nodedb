@@ -107,6 +107,7 @@ pub(super) fn refuse_unmergeable(
         bucket_interval_ms,
         filter_predicates,
         time_key,
+        time_key_kind,
         temporal,
     } = shape;
     let resolution = span.tier.resolution_ms;
@@ -114,7 +115,7 @@ pub(super) fn refuse_unmergeable(
         Some("tier buckets carry no GROUP BY columns".to_string())
     } else if let Some(filter) = filter_predicates
         .iter()
-        .find(|f| !narrows_time_range(f, time_key))
+        .find(|f| !narrows_time_range(f, time_key, time_key_kind))
     {
         Some(format!(
             "the predicate on '{}' cannot be applied to downsampled buckets",
@@ -154,17 +155,28 @@ pub(super) fn refuse_unmergeable(
     }
 }
 
-/// Whether `filter` only bounds the time key, so the scan's time range
-/// already applies it.
-fn narrows_time_range(filter: &ScanFilter, time_key: &str) -> bool {
+/// Whether `filter` only bounds the time key with a whole-millisecond literal
+/// that `time_range::narrow_time_range` lowers, so the scan's time range
+/// already applies it exactly.
+fn narrows_time_range(
+    filter: &ScanFilter,
+    time_key: &str,
+    time_key_kind: crate::engine::timeseries::columnar_memtable::TimeKind,
+) -> bool {
     use crate::bridge::scan_filter::FilterOp;
-    filter.op == FilterOp::MatchAll
-        || (filter.field == time_key
-            && filter.clauses.is_empty()
-            && matches!(
-                filter.op,
-                FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte
-            ))
+    if !filter.clauses.is_empty() || filter.expr.is_some() {
+        return false;
+    }
+    if filter.op == FilterOp::MatchAll {
+        return true;
+    }
+    filter.field.eq_ignore_ascii_case(time_key)
+        && matches!(
+            filter.op,
+            FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte
+        )
+        && time_key_kind.literal_ms(&filter.value).is_some()
+        && super::time_range::is_whole_ms(&filter.value)
 }
 
 /// Whether a span edge falls on a tier bucket boundary, so the buckets the
@@ -181,6 +193,7 @@ pub(super) struct TierMergeShape<'a> {
     pub bucket_interval_ms: i64,
     pub filter_predicates: &'a [ScanFilter],
     pub time_key: &'a str,
+    pub time_key_kind: crate::engine::timeseries::columnar_memtable::TimeKind,
     pub temporal: bool,
 }
 

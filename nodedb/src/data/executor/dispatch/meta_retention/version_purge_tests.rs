@@ -56,6 +56,24 @@ fn run_pass(core: &mut CoreLoop, horizon: i64, retained: &[RetainedHistory]) -> 
     panic!("the pass did not finish in 64 requests");
 }
 
+/// The purge is committed before the history recharge, so a recharge
+/// error leaves the pass successful.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_history_recharge_keeps_the_purge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+    for ordinal in [10, 20, 30] {
+        put(&core, "a", ordinal);
+    }
+    let _fail = crate::fail_point::FailGuard::fail("document_history::recharge", "injected");
+
+    run_pass(&mut core, 25, &[]);
+
+    assert_eq!(read_at(&core, "a", 15), None);
+    assert_eq!(read_at(&core, "a", 25), Some(20));
+}
+
 /// One store per request: the pass takes one request per store, and
 /// every collection keeps the version a read at the horizon sees.
 #[test]

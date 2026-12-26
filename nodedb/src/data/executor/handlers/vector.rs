@@ -259,6 +259,11 @@ impl CoreLoop {
             field_name,
             surrogate,
         } = args;
+        if dim == 0 {
+            return Err(ErrorCode::DataException {
+                detail: "vector dimension must be greater than zero".into(),
+            });
+        }
         if vector.len() != dim {
             return Err(dimension_mismatch(dim, vector.len()));
         }
@@ -401,7 +406,7 @@ impl CoreLoop {
 
         match node_id {
             Some(vid) => {
-                let response = self.execute_vector_delete(task, tid, collection, vid);
+                let response = self.execute_vector_delete_at_key(task, tid, collection, key, vid);
                 if response.status == crate::bridge::envelope::Status::Ok {
                     // Record this write's version keyed by the cross-engine
                     // surrogate (a superset of `execute_vector_delete`'s

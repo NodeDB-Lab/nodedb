@@ -105,6 +105,8 @@ impl CoreLoop {
             self.fail_stop_core(FailStopCause::ReplayRecordUnapplied, &e.to_string());
             return Err(e);
         }
+        // A label version the replay could not commit halts the boot too.
+        self.stop_on_edge_commit_fault();
         // A committed record an arm cannot apply halts every arm there.
         if let Some(e) = self.replay_halt_error() {
             return Err(e);

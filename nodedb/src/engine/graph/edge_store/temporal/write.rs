@@ -204,7 +204,7 @@ impl EdgeStore {
                 }
             }
         }
-        write_txn.commit().map_err(|e| redb_err("commit", e))?;
+        self.commit_txn(write_txn, "commit")?;
         Ok(written)
     }
 
@@ -326,9 +326,7 @@ impl EdgeStore {
             .begin_write()
             .map_err(|e| redb_err("begin_write", e))?;
         let written = write_version_in(&write_txn, edge, stamp, sentinel, account_stats)?;
-        write_txn
-            .commit()
-            .map_err(|e| redb_err("commit sentinel", e))?;
+        self.commit_txn(write_txn, "commit sentinel")?;
         Ok(written)
     }
 }

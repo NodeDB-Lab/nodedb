@@ -105,15 +105,34 @@ impl CoreLoop {
         self.aggregate_cache.retain(|(_, t, _), _| *t != tid_key);
 
         // Stored CRDT dead-letter entries: a tenant recreated under the same
-        // id must not restore them.
-        if let Err(e) = self.sparse.delete_crdt_dead_letters_for_tenant(tenant_id) {
-            warn!(tenant_id, error = %e, "sparse crdt dead-letter purge failed");
-            return self.response_error(
-                task,
-                ErrorCode::Internal {
-                    detail: format!("sparse crdt dead-letter purge: {e}"),
-                },
-            );
+        // id must not restore them. Scope deletions to this database.
+        let db = database_id.as_u64();
+        let dead_letter_collections: BTreeSet<String> =
+            match self.sparse.load_crdt_dead_letters(db, tenant_id) {
+                Ok(entries) => entries.into_iter().map(|entry| entry.collection).collect(),
+                Err(e) => {
+                    warn!(tenant_id, error = %e, "sparse crdt dead-letter load failed");
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!("sparse crdt dead-letter purge: {e}"),
+                        },
+                    );
+                }
+            };
+        for collection in dead_letter_collections {
+            if let Err(e) =
+                self.sparse
+                    .delete_crdt_dead_letters_for_collection(db, tenant_id, &collection)
+            {
+                warn!(tenant_id, error = %e, "sparse crdt dead-letter purge failed");
+                return self.response_error(
+                    task,
+                    ErrorCode::Internal {
+                        detail: format!("sparse crdt dead-letter purge: {e}"),
+                    },
+                );
+            }
         }
 
         // The purged collections' row-version history releases its charge.

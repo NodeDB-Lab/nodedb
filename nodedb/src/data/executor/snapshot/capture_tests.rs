@@ -625,3 +625,37 @@ fn unregistered_timeseries_partitions_are_not_captured() {
         "{captured:?}"
     );
 }
+
+/// Physical core snapshot includes each owned collection's `series.catalog`
+/// so a restored node preserves rehashed series id collision history.
+#[test]
+fn timeseries_series_catalog_is_captured() {
+    use nodedb_types::timeseries::{SeriesCatalog, SeriesKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open_core(dir.path());
+    let mut catalog = SeriesCatalog::new();
+    let key = SeriesKey::new("metrics", vec![("host".into(), "a".into())]);
+    let blocker = SeriesKey::new("blocker", Vec::new());
+    catalog.install(key.to_series_id(0), blocker, 0);
+    let rehashed_id = catalog.resolve(&key);
+    core.ts_series_catalogs
+        .insert((DB, tid(), "metrics".to_string()), catalog.clone());
+    settle(&mut core, 751);
+
+    let snapshot = core.capture_core_snapshot().unwrap();
+    let entry = snapshot
+        .files
+        .iter()
+        .find(|f| f.path == "ts/0/1/metrics/series.catalog")
+        .expect("series.catalog must be captured");
+    let decoded =
+        crate::data::executor::timeseries_checkpoint::series_catalog::decode_ts_series_catalog(
+            &entry.bytes,
+            std::path::Path::new(&entry.path),
+        )
+        .expect("decode series.catalog");
+    assert_eq!(decoded, catalog);
+    let mut restored = decoded;
+    assert_eq!(restored.resolve(&key), rehashed_id);
+}

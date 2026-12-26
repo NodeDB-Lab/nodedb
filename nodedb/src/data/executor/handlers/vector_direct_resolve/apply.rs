@@ -94,24 +94,27 @@ impl CoreLoop {
         ) {
             return self.response_error(task, e);
         }
-        let touched = match self.apply_vector_resolved_mutations(
+        let mut touched = Vec::with_capacity(mutations.len());
+        let apply_result = self.apply_vector_resolved_mutations_into(
             task,
             tid,
             index,
             mutations,
             rls_write_check,
-        ) {
-            Ok(touched) => touched,
-            Err(e) => return self.response_error(task, e),
-        };
-        if !touched.is_empty() {
+            &mut touched,
+        );
+        let finish_result = if touched.is_empty() {
+            Ok(())
+        } else {
             let index_key =
                 CoreLoop::vector_index_key(database_id, tid, index.collection, index.field);
-            if let Err(e) =
-                self.finish_vector_direct_write(task, &index_key, tid, index.collection, &touched)
-            {
-                return self.response_error(task, e);
-            }
+            self.finish_vector_direct_write(task, &index_key, tid, index.collection, &touched)
+        };
+        if let Err(e) = apply_result {
+            return self.response_error(task, e);
+        }
+        if let Err(e) = finish_result {
+            return self.response_error(task, e);
         }
         self.response_with_payload(task, response_payload.to_vec())
     }
@@ -215,11 +218,39 @@ impl CoreLoop {
         mutations: &[VectorResolvedMutation],
         rls_write_check: &RlsWriteCheck,
     ) -> Result<Vec<Surrogate>, ErrorCode> {
+        let mut touched = Vec::with_capacity(mutations.len());
+        self.apply_vector_resolved_mutations_into(
+            task,
+            tid,
+            index,
+            mutations,
+            rls_write_check,
+            &mut touched,
+        )?;
+        Ok(touched)
+    }
+
+    fn apply_vector_resolved_mutations_into(
+        &mut self,
+        task: &ExecutionTask,
+        tid: u64,
+        index: VectorResolvedIndexSpec<'_>,
+        mutations: &[VectorResolvedMutation],
+        rls_write_check: &RlsWriteCheck,
+        touched: &mut Vec<Surrogate>,
+    ) -> Result<(), ErrorCode> {
         let database_id = task.request.database_id.as_u64();
         let collection = index.collection;
         let probe_key = CoreLoop::vector_index_key(database_id, tid, collection, index.field);
-        let mut touched: Vec<Surrogate> = Vec::with_capacity(mutations.len());
         for mutation in mutations {
+            crate::fail_point_err!(
+                self.fail_scope,
+                &format!(
+                    "vector_resolved::before_row::{}",
+                    mutation.surrogate().as_u32()
+                ),
+                |detail| ErrorCode::Internal { detail }
+            );
             match mutation {
                 VectorResolvedMutation::Delete { surrogate, .. } => {
                     if self
@@ -295,7 +326,7 @@ impl CoreLoop {
                 }
             }
         }
-        Ok(touched)
+        Ok(())
     }
 }
 
