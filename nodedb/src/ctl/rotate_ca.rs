@@ -49,13 +49,27 @@ pub fn stage(data_dir: &Path) -> Result<(), String> {
     write_pem(&path, ca_der.as_ref())
         .map_err(|e| format!("write staged CA {}: {e}", path.display()))?;
 
+    // Node certificates under this CA need its key. It stays out of `ca.d`,
+    // which the operator copies to every peer.
+    let key_name = format!("staged-ca-{fp_hex}.key");
+    crate::control::cluster::pem_io::write_pem_private_key(
+        &tls_dir,
+        &key_name,
+        &ca.key_pair_pkcs8_der(),
+    )
+    .map_err(|e| format!("write staged CA key {key_name}: {e}"))?;
+
     println!("staged new CA:");
     println!("  fingerprint (first 8 bytes, hex): {fp_hex}");
     println!("  path: {}", path.display());
+    println!(
+        "  private key: {} (keep it on this node; do not copy it to a peer)",
+        tls_dir.join(&key_name).display()
+    );
     println!();
     println!("next steps:");
     println!(
-        "  1. copy this file to every peer's {}/tls/ca.d/ (same fingerprint filename)",
+        "  1. copy the .crt file to every peer's {}/tls/ca.d/ (same fingerprint filename)",
         data_dir.display()
     );
     println!(
