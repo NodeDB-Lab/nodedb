@@ -241,8 +241,8 @@ pub enum VectorOp {
         field_name: String,
         /// Query sparse vector entries.
         query_entries: Vec<(u32, f32)>,
-        /// Maximum results to return.
-        top_k: usize,
+        /// Maximum results to return. `None` returns all matching documents.
+        top_k: Option<usize>,
         /// The statement's residual `WHERE` (serialized `Vec<ScanFilter>`).
         /// Empty when none applies. With a filter the Data Plane widens the
         /// candidate window and attaches each body. The Control Plane keeps

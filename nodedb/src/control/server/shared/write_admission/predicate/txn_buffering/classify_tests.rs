@@ -505,7 +505,7 @@ fn vector_variants_match_oracle() {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             field_name: String::new(),
             query_entries: Vec::new(),
-            top_k: 0,
+            top_k: Some(0),
             filters: Vec::new(),
             rls_filters: Vec::new(),
             system_time: nodedb_types::SystemTimeScope::Current,

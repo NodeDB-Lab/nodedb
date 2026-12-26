@@ -302,12 +302,14 @@ pub enum SqlPlan {
     /// parsed into `(dimension, weight)` entries at plan time. The convert
     /// layer lowers this to `VectorOp::SparseSearch`, which returns the
     /// `top_k` documents with the highest dot-product score — matching the
-    /// `DESC` (similarity) ordering the SQL author wrote.
+    /// `DESC` (similarity) ordering the SQL author wrote. `None` returns all
+    /// matching documents (bounded downstream by the response memory budget).
     SparseSearch {
         collection: String,
         field: String,
         query_entries: Vec<(u32, f32)>,
-        top_k: usize,
+        /// Maximum hits requested. `None` returns all matching documents.
+        top_k: Option<usize>,
         /// The statement's residual `WHERE`. It narrows the candidates
         /// before the `top_k` cut.
         filters: Vec<Filter>,

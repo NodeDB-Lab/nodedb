@@ -63,26 +63,30 @@ pub(in crate::planner::select) fn apply_order_by(
         score_alias.as_deref(),
         scope.single_table(),
     )? {
-        Some(SortSearch::Ranked(search_plan)) => {
-            if matches!(
-                search_plan,
-                SqlPlan::HybridSearch(_) | SqlPlan::HybridSearchTriple(_)
-            ) {
-                let ascending = sort_ascending(&first.options)?;
-                let _ = sort_nulls_first(&first.options)?;
-                if !ascending && exprs.len() == 1 {
-                    return Ok(search_plan);
+        Some(SortSearch::Ranked(mut search_plan)) => {
+            let (fast_ascending, default_col, clear_top_k) = match search_plan {
+                SqlPlan::HybridSearch(_) | SqlPlan::HybridSearchTriple(_) => {
+                    (false, "rrf_score", false)
                 }
-                let score_col = score_alias.unwrap_or_else(|| "rrf_score".to_string());
-                return post_process_score_order(
-                    search_plan,
-                    score_col,
-                    exprs,
-                    select_items,
-                    scope,
-                );
+                SqlPlan::VectorSearch { .. } => (true, "distance", true),
+                SqlPlan::SparseSearch { .. } => (false, "distance", true),
+                _ => return Ok(search_plan),
+            };
+            let ascending = sort_ascending(&first.options)?;
+            let _ = sort_nulls_first(&first.options)?;
+            if ascending == fast_ascending && exprs.len() == 1 {
+                return Ok(search_plan);
             }
-            return Ok(search_plan);
+            if clear_top_k {
+                match &mut search_plan {
+                    SqlPlan::VectorSearch { top_k, .. } | SqlPlan::SparseSearch { top_k, .. } => {
+                        *top_k = None
+                    }
+                    _ => {}
+                }
+            }
+            let score_col = score_alias.unwrap_or_else(|| default_col.to_string());
+            return post_process_score_order(search_plan, score_col, exprs, select_items, scope);
         }
         // The leading key sorts by the score column the plan carries. The
         // rest convert as plain sort keys.

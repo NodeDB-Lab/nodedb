@@ -105,7 +105,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_sparse_search(
             collection: qualified_collection,
             field_name: p.field.to_string(),
             query_entries: p.query_entries.to_vec(),
-            top_k: *p.top_k,
+            top_k: p.top_k,
             filters: serialize_filters(p.filters)?,
             rls_filters: Vec::new(),
             system_time: p.system_time,

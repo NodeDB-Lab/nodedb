@@ -115,7 +115,7 @@ macro_rules! impl_scan_search_arms_for_convert_visitor {
             collection: &str,
             field: &str,
             query_entries: &[(u32, f32)],
-            top_k: usize,
+            top_k: Option<usize>,
             filters: &[nodedb_sql::types::Filter],
             temporal: &nodedb_sql::TemporalScope,
         ) -> crate::Result<Vec<nodedb_physical::physical_task::PhysicalTask>> {
@@ -126,7 +126,7 @@ macro_rules! impl_scan_search_arms_for_convert_visitor {
                     collection,
                     field,
                     query_entries,
-                    top_k: &top_k,
+                    top_k,
                     filters,
                     tenant_id: self.tenant_id,
                     database_id: self.ctx.database_id,

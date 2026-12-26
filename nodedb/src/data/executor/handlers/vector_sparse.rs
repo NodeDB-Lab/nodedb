@@ -16,7 +16,7 @@ pub(in crate::data::executor) struct SparseSearchParams<'a> {
     pub collection: &'a str,
     pub field_name: &'a str,
     pub query_entries: &'a [(u32, f32)],
-    pub top_k: usize,
+    pub top_k: Option<usize>,
     /// Serialized `Vec<ScanFilter>`: the statement's residual `WHERE`.
     /// Empty when none applies.
     pub filters: &'a [u8],
@@ -140,12 +140,13 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
         let has_filters = !filters.is_empty() || !rls_filters.is_empty();
+        let effective_top_k = top_k.unwrap_or(usize::MAX);
         debug!(
             core = self.core_id,
             %collection,
             %field_name,
             query_nnz = query_entries.len(),
-            top_k,
+            ?top_k,
             filtered = has_filters,
             "sparse search"
         );
@@ -202,7 +203,7 @@ impl CoreLoop {
         let mut hits = match self.sparse_vector_indexes.get(&key) {
             None => Vec::new(),
             Some(index) => match super::vector_sparse_window::rank_sparse_window(
-                top_k,
+                effective_top_k,
                 &rls,
                 &residual,
                 &self.crs_context(),
@@ -228,7 +229,7 @@ impl CoreLoop {
         let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
         if let Some(txn_id) = overlay_txn {
             let truncate_to = if rls.is_empty() && residual.is_empty() {
-                top_k
+                effective_top_k
             } else {
                 usize::MAX
             };
@@ -252,7 +253,7 @@ impl CoreLoop {
                 &rls,
                 &residual,
                 &self.crs_context(),
-                Some(top_k),
+                top_k,
             )
         {
             return self.response_error(task, e);

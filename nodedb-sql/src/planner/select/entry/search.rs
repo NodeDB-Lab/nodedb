@@ -681,7 +681,7 @@ mod tests {
         };
         assert_eq!(collection, "embeddings");
         assert_eq!(field, "terms");
-        assert_eq!(top_k, 5);
+        assert_eq!(top_k, Some(5));
         assert_eq!(query_entries, vec![(3, 1.0), (7, 0.5)]);
     }
 
@@ -1511,7 +1511,7 @@ mod tests {
         let SqlPlan::SparseSearch { filters, top_k, .. } = &plan else {
             panic!("expected SparseSearch, got {plan:?}");
         };
-        assert_eq!((filters.len(), *top_k), (1, 2));
+        assert_eq!((filters.len(), *top_k), (1, Some(2)));
 
         let plan = plan_select_sql(
             "SELECT id FROM embeddings ORDER BY sparse_score(terms, '{3: 1.0}') DESC LIMIT 2",
@@ -1758,7 +1758,10 @@ mod tests {
         };
         assert_eq!(limit, Some(2));
         assert_eq!(offset, 2);
-        assert!(matches!(*input, SqlPlan::SparseSearch { top_k: 4, .. }));
+        assert!(matches!(
+            *input,
+            SqlPlan::SparseSearch { top_k: Some(4), .. }
+        ));
     }
 
     #[test]
@@ -1788,5 +1791,123 @@ mod tests {
             matches!(err, SqlError::UnknownTable { ref name } if name == "other"),
             "expected UnknownTable for mismatched qualifier, got {err:?}"
         );
+    }
+
+    #[test]
+    fn sparse_score_without_limit_is_unbounded() {
+        let plan = plan_select_sql(
+            "SELECT id FROM embeddings ORDER BY sparse_score(terms, '{1: 1.0}') DESC",
+        );
+        assert!(
+            matches!(plan, SqlPlan::SparseSearch { top_k: None, .. }),
+            "expected unbounded SparseSearch, got {plan:?}"
+        );
+
+        let offset_plan = plan_select_sql(
+            "SELECT id FROM embeddings ORDER BY sparse_score(terms, '{1: 1.0}') DESC OFFSET 5",
+        );
+        match offset_plan {
+            SqlPlan::Subquery {
+                input,
+                offset,
+                limit,
+                ..
+            } => {
+                assert_eq!(offset, 5);
+                assert_eq!(limit, None);
+                assert!(matches!(*input, SqlPlan::SparseSearch { top_k: None, .. }));
+            }
+            other => panic!("expected Subquery wrapping unbounded SparseSearch, got {other:?}"),
+        }
+
+        let zero_plan = plan_select_sql(
+            "SELECT id FROM embeddings ORDER BY sparse_score(terms, '{1: 1.0}') DESC LIMIT 0",
+        );
+        assert!(
+            matches!(zero_plan, SqlPlan::SparseSearch { top_k: Some(0), .. }),
+            "expected top_k: Some(0), got {zero_plan:?}"
+        );
+    }
+
+    #[test]
+    fn vector_distance_desc_and_sparse_score_asc_post_process_unbounded() {
+        let vec_desc = plan_select_sql(
+            "SELECT id FROM embeddings ORDER BY vector_distance(embedding, [0.0, 0.0]) DESC LIMIT 2",
+        );
+        match vec_desc {
+            SqlPlan::Subquery {
+                input,
+                sort_keys,
+                limit,
+                ..
+            } => {
+                assert_eq!(limit, Some(2));
+                assert_eq!(sort_keys.len(), 1);
+                assert!(!sort_keys[0].ascending);
+                assert!(matches!(
+                    &sort_keys[0].expr,
+                    SqlExpr::Column { table: None, name } if name == "distance"
+                ));
+                assert!(matches!(*input, SqlPlan::VectorSearch { top_k: None, .. }));
+            }
+            other => panic!("expected Subquery over unbounded VectorSearch, got {other:?}"),
+        }
+
+        let sparse_asc = plan_select_sql(
+            "SELECT id, sparse_score(terms, '{1: 1.0}') AS sc FROM embeddings ORDER BY sc ASC LIMIT 2",
+        );
+        match sparse_asc {
+            SqlPlan::Subquery {
+                input,
+                sort_keys,
+                limit,
+                ..
+            } => {
+                assert_eq!(limit, Some(2));
+                assert_eq!(sort_keys.len(), 1);
+                assert!(sort_keys[0].ascending);
+                assert!(matches!(
+                    &sort_keys[0].expr,
+                    SqlExpr::Column { table: None, name } if name == "sc"
+                ));
+                // `lift_search_computed_with_calls` wraps a projected score alias
+                // in an inner `Subquery` reading `"distance"` from `SparseSearch`.
+                let leaf = match input.as_ref() {
+                    SqlPlan::Subquery { input: inner, .. } => inner.as_ref(),
+                    other => other,
+                };
+                assert!(
+                    matches!(leaf, SqlPlan::SparseSearch { top_k: None, .. }),
+                    "expected unbounded SparseSearch leaf, got {leaf:?}"
+                );
+            }
+            other => panic!("expected Subquery over unbounded SparseSearch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn distinct_with_vector_or_sparse_sort_is_refused_unless_subquery() {
+        let sparse_err = try_plan_select_sql(
+            "SELECT DISTINCT category FROM embeddings ORDER BY sparse_score(terms, '{1: 1.0}') DESC",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(sparse_err, SqlError::Unsupported { ref detail } if detail.contains("DISTINCT")),
+            "expected Unsupported mentioning DISTINCT, got {sparse_err:?}"
+        );
+
+        let vec_err = try_plan_select_sql(
+            "SELECT DISTINCT category FROM embeddings ORDER BY vector_distance(embedding, [0.0, 0.0]) LIMIT 2",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(vec_err, SqlError::Unsupported { ref detail } if detail.contains("DISTINCT")),
+            "expected Unsupported mentioning DISTINCT, got {vec_err:?}"
+        );
+
+        let sub = try_plan_select_sql(
+            "SELECT DISTINCT category FROM (SELECT category FROM embeddings ORDER BY sparse_score(terms, '{1: 1.0}') DESC LIMIT 5) sub",
+        );
+        assert!(sub.is_ok(), "subquery workaround must plan: {sub:?}");
     }
 }

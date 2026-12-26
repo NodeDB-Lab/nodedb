@@ -75,7 +75,7 @@ mod tests {
                 collection: "c".into(),
                 field: "t".into(),
                 query_entries: vec![(3, 1.0)],
-                top_k: 1,
+                top_k: Some(1),
                 filters: Vec::new(),
                 projection: Vec::new(),
                 temporal: crate::temporal::TemporalScope::default(),

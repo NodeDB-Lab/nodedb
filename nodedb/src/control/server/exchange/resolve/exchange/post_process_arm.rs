@@ -120,20 +120,18 @@ fn vector_hit_cut(plan: &PhysicalPlan) -> Option<(Vec<u8>, Vec<u8>, Option<usize
             top_k,
             ..
         }) => Some((rls_filters.clone(), filters.clone(), *top_k)),
-        PhysicalPlan::Vector(
-            VectorOp::MultiSearch {
-                rls_filters,
-                filters,
-                top_k,
-                ..
-            }
-            | VectorOp::SparseSearch {
-                rls_filters,
-                filters,
-                top_k,
-                ..
-            },
-        ) => Some((rls_filters.clone(), filters.clone(), Some(*top_k))),
+        PhysicalPlan::Vector(VectorOp::MultiSearch {
+            rls_filters,
+            filters,
+            top_k,
+            ..
+        }) => Some((rls_filters.clone(), filters.clone(), Some(*top_k))),
+        PhysicalPlan::Vector(VectorOp::SparseSearch {
+            rls_filters,
+            filters,
+            top_k,
+            ..
+        }) => Some((rls_filters.clone(), filters.clone(), *top_k)),
         _ => None,
     }
 }

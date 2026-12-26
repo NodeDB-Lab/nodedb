@@ -112,7 +112,7 @@ pub(super) struct SparseSearchParams<'a> {
     pub field: &'a str,
     /// Query sparse vector as `(dimension, weight)` entries, parsed at plan time.
     pub query_entries: &'a [(u32, f32)],
-    pub top_k: &'a usize,
+    pub top_k: Option<usize>,
     /// The statement's residual `WHERE`, lowered to
     /// `VectorOp::SparseSearch::filters`.
     pub filters: &'a [Filter],
