@@ -41,6 +41,13 @@ pub(crate) fn with_reported_results(
     use crate::engine::timeseries::install_counts::{
         TsInstallCounts, add_plain_count, merge_count_payloads,
     };
+    if fold == ReplyFold::InstallCounts {
+        let local_plain = applied.and_then(|res| res.plain);
+        return Ok(super::commit_answer::install_counts(
+            local_plain,
+            ack_results,
+        ));
+    }
     let CalvinApplyResult {
         plain: local_plain,
         returning: local_rows,
@@ -171,6 +178,9 @@ pub(crate) enum ReplyFold {
     /// counts only the edges it owns, so the sum of every home's count is
     /// the statement's count, each edge counted once.
     SumOwnedEdges,
+    /// A COMMIT flush. Its statements answered when they ran, so the answer
+    /// holds the install counts alone.
+    InstallCounts,
 }
 
 impl ReplyFold {
@@ -193,6 +203,9 @@ impl ReplyFold {
     /// split into parts reads its manifest; a single-entry class checks its
     /// decoded plans directly.
     pub(crate) fn of_prepared(tx_class: &TxClass, plans: &[PhysicalPlan]) -> Self {
+        if tx_class.answer_counts_only {
+            return Self::InstallCounts;
+        }
         if let Some(manifest) = &tx_class.multi_part {
             return if manifest.edge_write && !manifest.user_write {
                 Self::SumOwnedEdges

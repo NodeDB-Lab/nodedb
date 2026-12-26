@@ -126,6 +126,10 @@ pub struct TxClass {
     /// role-guarded state transition against the same set. Empty for a
     /// transaction no user wrote.
     pub user_roles: Vec<String>,
+    /// The transaction is the COMMIT flush of a block. Each statement
+    /// answered when it ran, so the coordinator answers with the install
+    /// counts alone.
+    pub answer_counts_only: bool,
     /// The response contract of the transaction's `RETURNING` write. Every
     /// participant that evaluates the response reads the same inputs from it.
     /// `None` for a transaction with no `RETURNING`.
@@ -290,6 +294,7 @@ impl TxClass {
             multi_part: None,
             restore_id: 0,
             user_roles: Vec::new(),
+            answer_counts_only: false,
             returning: None,
             config_pins: WireBytes::default(),
             participating_vshards: Vec::new(),
