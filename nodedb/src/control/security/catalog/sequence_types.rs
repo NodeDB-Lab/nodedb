@@ -46,7 +46,9 @@ pub struct StoredSequence {
     /// HLC stamped by the metadata applier at commit time.
     pub modification_hlc: nodedb_types::Hlc,
     /// The collection whose `SERIAL` / `BIGSERIAL` column this sequence feeds.
-    /// `None` for a sequence `CREATE SEQUENCE` made.
+    /// `None` for a sequence `CREATE SEQUENCE` made, and for a row stored
+    /// before this field.
+    #[msgpack(default)]
     pub owned_by_collection: Option<String>,
 }
 

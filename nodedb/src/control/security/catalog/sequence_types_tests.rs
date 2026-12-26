@@ -28,3 +28,52 @@ fn validate_start_out_of_range() {
     seq.min_value = 1;
     assert!(seq.validate().is_err());
 }
+
+#[test]
+fn a_row_with_no_owner_collection_field_decodes() {
+    #[derive(zerompk::ToMessagePack)]
+    #[msgpack(map)]
+    struct RowWithoutOwnerCollection {
+        database_id: u64,
+        tenant_id: u64,
+        name: String,
+        owner: String,
+        start_value: i64,
+        increment: i64,
+        min_value: i64,
+        max_value: i64,
+        cycle: bool,
+        cache_size: i64,
+        epoch: u64,
+        created_at: u64,
+        format_template: Option<Vec<crate::control::sequence::FormatToken>>,
+        reset_scope: crate::control::sequence::ResetScope,
+        gap_free: bool,
+        descriptor_version: u64,
+        modification_hlc: nodedb_types::Hlc,
+    }
+
+    let bytes = zerompk::to_msgpack_vec(&RowWithoutOwnerCollection {
+        database_id: 4,
+        tenant_id: 1,
+        name: "users_id_seq".into(),
+        owner: "o".into(),
+        start_value: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: i64::MAX,
+        cycle: false,
+        cache_size: 1,
+        epoch: 1,
+        created_at: 0,
+        format_template: None,
+        reset_scope: crate::control::sequence::ResetScope::Never,
+        gap_free: false,
+        descriptor_version: 0,
+        modification_hlc: nodedb_types::Hlc::ZERO,
+    })
+    .expect("encode");
+
+    let row: StoredSequence = zerompk::from_msgpack(&bytes).expect("decode");
+    assert_eq!(row.owned_by_collection, None);
+}

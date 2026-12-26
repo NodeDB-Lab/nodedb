@@ -154,3 +154,30 @@ async fn a_redefined_sequence_keeps_its_counter() {
     assert!(shown.format_template.is_some());
     assert_eq!(registry.nextval(4, 1, "inv_seq").unwrap(), 3);
 }
+
+/// A restart follows ownership, not the sequence's name.
+#[test]
+fn a_restart_touches_only_the_sequences_the_collection_owns() {
+    let registry = SequenceRegistry::new();
+    let owned = |name: &str, collection: &str| {
+        let mut def = StoredSequence::new(0, 1, name.into(), "alice".into());
+        def.owned_by_collection = Some(collection.into());
+        def
+    };
+    registry
+        .create(owned("orders_archive_id_seq", "orders"))
+        .unwrap();
+    registry
+        .create(owned("orders_archive_no_seq", "orders_archive"))
+        .unwrap();
+    for name in ["orders_archive_id_seq", "orders_archive_no_seq"] {
+        registry.nextval(0, 1, name).unwrap();
+    }
+
+    registry
+        .restart_sequences_for_collection(0, 1, "orders")
+        .unwrap();
+
+    assert_eq!(registry.nextval(0, 1, "orders_archive_id_seq").unwrap(), 1);
+    assert_eq!(registry.nextval(0, 1, "orders_archive_no_seq").unwrap(), 2);
+}
