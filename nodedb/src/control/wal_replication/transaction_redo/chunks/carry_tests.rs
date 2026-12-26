@@ -9,6 +9,35 @@ fn limits() -> RedoChunkLimits {
     }
 }
 
+/// A snapshot can cut a stream between two of its chunks. The follower holds
+/// the part, and the chunks after the cut complete it.
+#[tokio::test]
+async fn a_stream_that_still_arrives_is_carried_and_completed() {
+    let leader_dir = tempfile::tempdir().expect("tempdir");
+    let leader = RedoChunkStore::new(wal(&leader_dir), limits());
+    leader
+        .apply_chunk(chunk(session(1), 0, 5, b"abc"))
+        .await
+        .expect("chunk");
+    let carried = leader.capture_group(1).await.expect("capture");
+
+    let follower_dir = tempfile::tempdir().expect("tempdir");
+    let follower_wal = wal(&follower_dir);
+    let follower = RedoChunkStore::new(std::sync::Arc::clone(&follower_wal), limits());
+    follower.install_group(1, carried).await.expect("install");
+    follower
+        .apply_chunk(chunk(session(1), 1, 5, b"de"))
+        .await
+        .expect("chunk after the cut");
+    let open = follower
+        .take_for_final(&session(1))
+        .expect("carried stream");
+    assert_eq!(
+        read_back(&follower_wal, &open, 2, 5).expect("whole"),
+        b"abcde".to_vec()
+    );
+}
+
 #[tokio::test]
 async fn a_carried_stream_replaces_the_followers_streams_and_survives_a_rebuild() {
     let leader_dir = tempfile::tempdir().expect("tempdir");

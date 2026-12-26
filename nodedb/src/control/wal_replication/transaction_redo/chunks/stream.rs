@@ -66,6 +66,15 @@ impl OpenStream {
         }
     }
 
+    /// [`Self::reference`] with the length of the chunks held so far. A
+    /// stream that still arrives holds less than its chunks declare.
+    pub(super) fn held_reference(&self) -> RedoStreamRef {
+        RedoStreamRef {
+            len: self.held,
+            ..self.reference()
+        }
+    }
+
     /// The floor guard, once no reader needs the records.
     pub(super) fn into_hold(self) -> WalFloorHold {
         self.hold
