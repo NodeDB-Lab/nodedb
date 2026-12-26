@@ -53,6 +53,8 @@ impl SubsystemHandle {
         };
 
         let timeout = deadline.saturating_duration_since(Instant::now());
+        // A timed-out `JoinHandle` only detaches its task, so abort explicitly.
+        let abort = task.abort_handle();
         match tokio::time::timeout(timeout, task).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(join_err)) if join_err.is_panic() => {
@@ -62,7 +64,10 @@ impl SubsystemHandle {
                 // Task was cancelled — treat as clean stop.
                 Ok(())
             }
-            Err(_elapsed) => Err(ShutdownError::DeadlineExceeded { name: self.name }),
+            Err(_elapsed) => {
+                abort.abort();
+                Err(ShutdownError::DeadlineExceeded { name: self.name })
+            }
         }
     }
 }

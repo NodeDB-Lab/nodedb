@@ -129,8 +129,9 @@ pub(crate) async fn handle_connection<H: RaftRpcHandler, S: PeerIdentityStore + 
     let agreed_version = {
         let accepted = tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                // A dropped sender also ends the connection.
+                if changed.is_err() || *shutdown.borrow() {
                     return Ok(());
                 }
                 // Spurious change — retry the accept.
@@ -194,8 +195,9 @@ pub(crate) async fn handle_connection<H: RaftRpcHandler, S: PeerIdentityStore + 
     loop {
         let accepted = tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                // A dropped sender also ends the connection.
+                if changed.is_err() || *shutdown.borrow() {
                     return Ok(());
                 }
                 continue;

@@ -87,6 +87,8 @@ impl<A: CommitApplier, P: PlanExecutor> RaftLoop<A, P> {
                 }
                 _ = self.reconcile_notify.notified() => {
                     if *shutdown.borrow() {
+                        debug!("raft loop shutting down");
+                        self.begin_shutdown();
                         break;
                     }
                     self.reconcile_placement();

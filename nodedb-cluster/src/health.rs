@@ -123,8 +123,9 @@ impl HealthMonitor {
                     self.ping_all_peers().await;
                     self.loop_metrics.observe(started.elapsed());
                 }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    // A dropped sender also ends the loop.
+                    if changed.is_err() || *shutdown.borrow() {
                         debug!("health monitor shutting down");
                         break;
                     }
@@ -676,5 +677,27 @@ mod tests {
             "10.0.0.1:9501".parse().ok()
         );
         assert!(t.version() > 5);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_shutdown_sender_ends_the_monitor() {
+        let transport = Arc::new(
+            NexarTransport::new(
+                1,
+                "127.0.0.1:0".parse().unwrap(),
+                crate::transport::credentials::TransportCredentials::Insecure,
+            )
+            .unwrap(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(ClusterCatalog::open(&dir.path().join("cluster.redb")).unwrap());
+        let topo = Arc::new(RwLock::new(ClusterTopology::new()));
+        let monitor = HealthMonitor::new(1, transport, topo, catalog, HealthConfig::default());
+
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(5), monitor.run(receiver))
+            .await
+            .expect("the monitor ends with its owner");
     }
 }
