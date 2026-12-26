@@ -114,73 +114,90 @@ pub fn stamp(
             CatalogEntry::PutCollectionIfAbsent(stored)
         }
         CatalogEntry::PutMaterializedView(mut stored) => {
-            let prior = catalog
-                .get_committed_materialized_view(
-                    stored.database_id,
-                    stored.tenant_id,
-                    &stored.name,
-                )?
-                .map(|v| v.descriptor_version)
-                .unwrap_or(0);
+            let prior_row = catalog.get_committed_materialized_view(
+                stored.database_id,
+                stored.tenant_id,
+                &stored.name,
+            )?;
+            let prior = prior_row.as_ref().map_or(0, |row| row.descriptor_version);
             stored.descriptor_version = prior.saturating_add(1);
-            stored.modification_hlc = hlc;
+            stored.modification_hlc = super::incarnation::stamp::after(
+                prior_row.map(|row| row.modification_hlc),
+                clock,
+                hlc,
+            );
             CatalogEntry::PutMaterializedView(stored)
         }
         CatalogEntry::PutFunction(mut stored) => {
-            let prior = catalog
-                .get_committed_function_in_database(
-                    stored.database_id,
-                    stored.tenant_id,
-                    &stored.name,
-                )?
-                .map(|f| f.descriptor_version)
-                .unwrap_or(0);
+            let prior_row = catalog.get_committed_function_in_database(
+                stored.database_id,
+                stored.tenant_id,
+                &stored.name,
+            )?;
+            let prior = prior_row.as_ref().map_or(0, |row| row.descriptor_version);
             stored.descriptor_version = prior.saturating_add(1);
-            stored.modification_hlc = hlc;
+            stored.modification_hlc = super::incarnation::stamp::after(
+                prior_row.map(|row| row.modification_hlc),
+                clock,
+                hlc,
+            );
             CatalogEntry::PutFunction(stored)
         }
         CatalogEntry::PutProcedure(mut stored) => {
-            let prior = catalog
-                .get_committed_procedure_in_database(
-                    stored.database_id,
-                    stored.tenant_id,
-                    &stored.name,
-                )?
-                .map(|p| p.descriptor_version)
-                .unwrap_or(0);
+            let prior_row = catalog.get_committed_procedure_in_database(
+                stored.database_id,
+                stored.tenant_id,
+                &stored.name,
+            )?;
+            let prior = prior_row.as_ref().map_or(0, |row| row.descriptor_version);
             stored.descriptor_version = prior.saturating_add(1);
-            stored.modification_hlc = hlc;
+            stored.modification_hlc = super::incarnation::stamp::after(
+                prior_row.map(|row| row.modification_hlc),
+                clock,
+                hlc,
+            );
             CatalogEntry::PutProcedure(stored)
         }
         CatalogEntry::PutTrigger(mut stored) => {
-            let prior = catalog
-                .get_committed_trigger_in_database(
-                    stored.database_id,
-                    stored.tenant_id,
-                    &stored.name,
-                )?
-                .map(|t| t.descriptor_version)
-                .unwrap_or(0);
+            let prior_row = catalog.get_committed_trigger_in_database(
+                stored.database_id,
+                stored.tenant_id,
+                &stored.name,
+            )?;
+            let prior = prior_row.as_ref().map_or(0, |row| row.descriptor_version);
             stored.descriptor_version = prior.saturating_add(1);
-            stored.modification_hlc = hlc;
+            stored.modification_hlc = super::incarnation::stamp::after(
+                prior_row.map(|row| row.modification_hlc),
+                clock,
+                hlc,
+            );
             CatalogEntry::PutTrigger(stored)
         }
         CatalogEntry::PutSequence(mut stored) => {
-            let prior = catalog
-                .get_sequence(stored.database_id, stored.tenant_id, &stored.name)?
-                .map(|s| s.descriptor_version)
-                .unwrap_or(0);
+            let prior_row =
+                catalog.get_sequence(stored.database_id, stored.tenant_id, &stored.name)?;
+            let prior = prior_row.as_ref().map_or(0, |row| row.descriptor_version);
             stored.descriptor_version = prior.saturating_add(1);
-            stored.modification_hlc = hlc;
+            stored.modification_hlc = super::incarnation::stamp::after(
+                prior_row.map(|row| row.modification_hlc),
+                clock,
+                hlc,
+            );
             CatalogEntry::PutSequence(stored)
         }
         CatalogEntry::PutContinuousAggregate(mut stored) => {
-            let prior = catalog
-                .get_continuous_aggregate(stored.database_id, stored.tenant_id, &stored.name)?
-                .map(|c| c.descriptor_version)
-                .unwrap_or(0);
+            let prior_row = catalog.get_continuous_aggregate(
+                stored.database_id,
+                stored.tenant_id,
+                &stored.name,
+            )?;
+            let prior = prior_row.as_ref().map_or(0, |row| row.descriptor_version);
             stored.descriptor_version = prior.saturating_add(1);
-            stored.modification_hlc = hlc;
+            stored.modification_hlc = super::incarnation::stamp::after(
+                prior_row.map(|row| row.modification_hlc),
+                clock,
+                hlc,
+            );
             CatalogEntry::PutContinuousAggregate(stored)
         }
         CatalogEntry::DeactivateCollection {

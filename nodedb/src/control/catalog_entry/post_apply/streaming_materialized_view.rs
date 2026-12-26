@@ -25,6 +25,10 @@ pub fn put(definition: StreamingMvDef, shared: Arc<SharedState>) {
 pub fn delete(database_id: u64, tenant_id: u64, name: String, shared: Arc<SharedState>) {
     let database_id = DatabaseId::new(database_id);
     shared.mv_registry.unregister(database_id, tenant_id, &name);
+    // A recreated view of this name must not restore this one's state.
+    if let Err(error) = shared.mv_persistence.delete(database_id, tenant_id, &name) {
+        tracing::warn!(view = %name, %error, "dropping the view's persisted state failed");
+    }
     shared.permissions.install_replicated_remove_owner(
         object_type::STREAMING_MATERIALIZED_VIEW,
         database_id.as_u64(),

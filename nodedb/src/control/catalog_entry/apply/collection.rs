@@ -125,7 +125,7 @@ pub fn put_if_absent(stored: &StoredCollection, catalog: &SystemCatalog) -> crat
             tenant = stored.tenant_id,
             "catalog_entry: put_collection_if_absent skipped existing collection"
         );
-        return Ok(());
+        return restore_missing_owner(stored, catalog);
     }
     super::owner::put_parent_owner(
         object_type::COLLECTION,
@@ -133,6 +133,36 @@ pub fn put_if_absent(stored: &StoredCollection, catalog: &SystemCatalog) -> crat
         stored.tenant_id,
         &stored.name,
         &stored.owner,
+        catalog,
+    )
+}
+
+/// Write the owner row of an existing collection that has none. The row and
+/// its owner commit separately, so a crash between them leaves the replayed
+/// create to finish the pair. The owner comes from the persisted row.
+fn restore_missing_owner(stored: &StoredCollection, catalog: &SystemCatalog) -> crate::Result<()> {
+    let database = stored.database_id.as_u64();
+    if catalog
+        .get_owner(
+            object_type::COLLECTION,
+            database,
+            stored.tenant_id,
+            &stored.name,
+        )?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let Some(held) = catalog.get_collection(stored.database_id, stored.tenant_id, &stored.name)?
+    else {
+        return Ok(());
+    };
+    super::owner::put_parent_owner(
+        object_type::COLLECTION,
+        database,
+        held.tenant_id,
+        &held.name,
+        &held.owner,
         catalog,
     )
 }
