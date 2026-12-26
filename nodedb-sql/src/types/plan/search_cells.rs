@@ -3,6 +3,7 @@
 //! Search-cell classification for plan variants.
 
 use super::variants::SqlPlan;
+use crate::types::query::Projection;
 
 impl SqlPlan {
     /// Whether this plan's rows carry the search cells `distance` and
@@ -18,12 +19,24 @@ impl SqlPlan {
     /// `HitShape::Hybrid` and carry a `doc_id` plus a score alias instead, so
     /// they are not search-cell plans.
     pub fn carries_search_cells(&self) -> bool {
-        matches!(
-            self,
+        match self {
             SqlPlan::VectorSearch { .. }
-                | SqlPlan::SparseSearch { .. }
-                | SqlPlan::MultiVectorSearch { .. }
-        )
+            | SqlPlan::SparseSearch { .. }
+            | SqlPlan::MultiVectorSearch { .. } => true,
+            // A pass-through tail (e.g. `ORDER BY sparse_score(...) ASC` or
+            // `ORDER BY vector_distance(...) DESC`) keeps the inner search's
+            // `distance` and `_surrogate` cells on every emitted row.
+            SqlPlan::Subquery {
+                input, projection, ..
+            } if projection.is_empty()
+                || projection
+                    .iter()
+                    .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_))) =>
+            {
+                input.carries_search_cells()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -90,6 +103,41 @@ mod tests {
                 ef_search: 2,
                 projection: Vec::new(),
                 temporal: crate::temporal::TemporalScope::default(),
+            }
+            .carries_search_cells()
+        );
+        let sparse = SqlPlan::SparseSearch {
+            collection: "c".into(),
+            field: "t".into(),
+            query_entries: vec![(3, 1.0)],
+            top_k: None,
+            filters: Vec::new(),
+            projection: Vec::new(),
+            temporal: crate::temporal::TemporalScope::default(),
+        };
+        assert!(
+            SqlPlan::Subquery {
+                input: Box::new(sparse.clone()),
+                filters: Vec::new(),
+                projection: Vec::new(),
+                window_functions: Vec::new(),
+                sort_keys: Vec::new(),
+                offset: 0,
+                distinct: false,
+                limit: Some(2),
+            }
+            .carries_search_cells()
+        );
+        assert!(
+            !SqlPlan::Subquery {
+                input: Box::new(sparse),
+                filters: Vec::new(),
+                projection: vec![Projection::Column("id".into())],
+                window_functions: Vec::new(),
+                sort_keys: Vec::new(),
+                offset: 0,
+                distinct: false,
+                limit: Some(2),
             }
             .carries_search_cells()
         );
