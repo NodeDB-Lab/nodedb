@@ -38,7 +38,7 @@ fn duplicate_id_rejected() {
 fn compress_decompress_no_dict() {
     let reg = DictionaryRegistry::new();
     let data = b"2024-01-15 12:00:00 INFO request completed in 42ms";
-    let block = compress_log(data, None, 3);
+    let block = compress_log(data, None, 3).unwrap();
     let decompressed = decompress_log(&block, &reg).unwrap();
     assert_eq!(&decompressed, data);
 }
@@ -60,7 +60,7 @@ fn compress_decompress_with_dict() {
     reg.register(dict.clone()).unwrap();
 
     let log_line = b"2024-01-15 12:30:00 INFO request completed";
-    let block = compress_log(log_line, Some(&dict), 3);
+    let block = compress_log(log_line, Some(&dict), 3).unwrap();
     let decompressed = decompress_log(&block, &reg).unwrap();
     assert_eq!(&decompressed, log_line);
 }
@@ -79,7 +79,7 @@ fn repeated_logs_compress_well() {
         })
         .collect();
 
-    let block = compress_log(&log_lines, None, 3);
+    let block = compress_log(&log_lines, None, 3).unwrap();
     let ratio = log_lines.len() as f64 / (block.len() - BLOCK_HEADER_SIZE) as f64;
     assert!(
         ratio > 3.0,

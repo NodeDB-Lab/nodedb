@@ -88,14 +88,12 @@ impl ColumnarMemtable {
                     } else {
                         NULL_SYMBOL_ID
                     };
-                    let dict =
-                        self.symbol_dicts
-                            .get_mut(&i)
-                            .ok_or_else(|| crate::Error::BadRequest {
-                                detail: format!(
-                                    "internal error: symbol dict missing for column {i}"
-                                ),
-                            })?;
+                    let Some(dict) = self.symbol_dicts.get_mut(&i) else {
+                        self.rollback_partial_row(i);
+                        return Err(crate::Error::BadRequest {
+                            detail: format!("internal error: symbol dict missing for column {i}"),
+                        });
+                    };
                     let known = dict.len();
                     match dict.resolve(s, cap) {
                         Some(sym_id) => {

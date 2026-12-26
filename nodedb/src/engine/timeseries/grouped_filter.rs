@@ -360,25 +360,25 @@ fn eval_single_truth_mask<'a>(
                 .value
                 .as_str()
                 .ok_or(UnsupportedPredicate::new(f, "literal is not a string"))?;
-            let dict = sym_lookup(col_pos)
-                .ok_or(UnsupportedPredicate::new(f, "symbol dictionary not loaded"))?;
+            if !matches!(f.op, FilterOp::Eq | FilterOp::Ne) {
+                return Err(UnsupportedPredicate::new(f, "operator on a symbol column"));
+            }
+            let Some(dict) = sym_lookup(col_pos) else {
+                // A column of NULL cells alone has no dictionary. A stored
+                // symbol without one is a lost file, not an unknown value.
+                if known.iter().any(|word| *word != 0) {
+                    return Err(UnsupportedPredicate::new(f, "symbol dictionary not loaded"));
+                }
+                return Ok(TruthMask::all_unknown(row_count));
+            };
             let sym_ids = col_data.as_symbols();
             let slice = &sym_ids[..row_count.min(sym_ids.len())];
-            match f.op {
-                FilterOp::Eq => {
-                    if let Some(target_id) = dict.get_id(filter_str) {
-                        (rt.eq_u32)(slice, target_id)
-                    } else {
-                        vec![0u64; simd_filter::words_for(row_count)]
-                    }
-                }
-                FilterOp::Ne => match dict.get_id(filter_str) {
-                    Some(target_id) => {
-                        simd_filter::bitmask_and(&(rt.ne_u32)(slice, target_id), &known)
-                    }
-                    None => known.clone(),
-                },
-                _ => return Err(UnsupportedPredicate::new(f, "operator on a symbol column")),
+            // Only `=` and `<>` pass the operator check above.
+            match (dict.get_id(filter_str), f.op == FilterOp::Eq) {
+                (Some(id), true) => (rt.eq_u32)(slice, id),
+                (Some(id), false) => simd_filter::bitmask_and(&(rt.ne_u32)(slice, id), &known),
+                (None, true) => vec![0u64; simd_filter::words_for(row_count)],
+                (None, false) => known.clone(),
             }
         }
         ColumnType::Decimal(_) | ColumnType::Uuid | ColumnType::Bool => unreachable!(),

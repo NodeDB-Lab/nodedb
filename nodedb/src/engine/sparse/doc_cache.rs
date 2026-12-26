@@ -43,6 +43,7 @@ struct CacheKey {
 
 /// The current version of one row: the newest version the store holds.
 struct CachedVersion {
+    seq: u64,
     sys_from: i64,
     body: Vec<u8>,
 }
@@ -51,7 +52,10 @@ struct CachedVersion {
 struct DatabaseShard {
     /// Each row's current version: its system-time ordinal and its body.
     entries: HashMap<CacheKey, CachedVersion>,
-    order: VecDeque<CacheKey>,
+    /// FIFO queue of `(key, seq)`. Stale entries whose `seq` no longer matches
+    /// the live entry in `entries` are skipped during eviction.
+    order: VecDeque<(CacheKey, u64)>,
+    next_seq: u64,
     tenant_counts: HashMap<u64, usize>,
     /// Relative weight from `database.quota.cache_weight`. Higher = larger fair share.
     weight: u32,
@@ -62,6 +66,7 @@ impl DatabaseShard {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            next_seq: 0,
             tenant_counts: HashMap::new(),
             weight: weight.max(1),
         }
@@ -75,17 +80,18 @@ impl DatabaseShard {
             .saturating_div(self.weight as u64)
     }
 
-    /// Evict the oldest (FIFO) entry from this shard. Returns `true` if an
-    /// entry was removed.
+    /// Evict the oldest (FIFO) live entry from this shard. Returns `true` if
+    /// an entry was removed.
     fn evict_one(&mut self) -> bool {
-        while let Some(evicted) = self.order.pop_front() {
-            if self.entries.remove(&evicted).is_some() {
+        while let Some((evicted, seq)) = self.order.pop_front() {
+            if self.entries.get(&evicted).is_some_and(|v| v.seq == seq) {
+                self.entries.remove(&evicted);
                 if let Some(count) = self.tenant_counts.get_mut(&evicted.tenant_id) {
                     *count = count.saturating_sub(1);
                 }
                 return true;
             }
-            // Key was already removed (e.g., by `invalidate`); skip stale entry.
+            // Key was invalidated or re-inserted with a newer sequence number.
         }
         false
     }
@@ -222,6 +228,9 @@ impl DocCache {
         sys_from: i64,
         value: &[u8],
     ) {
+        if self.capacity == 0 {
+            return;
+        }
         let key = Self::make_key(database_id, tenant_id, collection, document_id);
 
         // Ensure the shard exists (default weight = 1), and update in place
@@ -282,14 +291,17 @@ impl DocCache {
             .shards
             .entry(database_id)
             .or_insert_with(|| DatabaseShard::new(1));
+        let seq = shard.next_seq;
+        shard.next_seq = shard.next_seq.wrapping_add(1);
         shard.entries.insert(
             key.clone(),
             CachedVersion {
+                seq,
                 sys_from,
                 body: value.to_vec(),
             },
         );
-        shard.order.push_back(key);
+        shard.order.push_back((key, seq));
         *shard.tenant_counts.entry(tenant_id).or_insert(0) += 1;
         self.total += 1;
     }
@@ -297,8 +309,8 @@ impl DocCache {
     /// Remove a document from the cache (invalidation).
     ///
     /// Called on PointDelete and PointUpdate to prevent stale reads.
-    /// Does NOT remove from the shard's `order` deque — stale keys are
-    /// harmlessly skipped during eviction.
+    /// Leaves the old `(key, seq)` tuple in `order`; eviction compares `seq`
+    /// so a re-inserted entry with a newer sequence number is kept.
     pub fn invalidate(
         &mut self,
         database_id: u64,
@@ -337,7 +349,7 @@ impl DocCache {
         let removed = before.saturating_sub(after);
         shard
             .order
-            .retain(|k| !(k.tenant_id == tenant_id && k.collection == collection));
+            .retain(|(k, _)| !(k.tenant_id == tenant_id && k.collection == collection));
         if removed > 0 {
             if let Some(count) = shard.tenant_counts.get_mut(&tenant_id) {
                 *count = count.saturating_sub(removed);
@@ -354,7 +366,7 @@ impl DocCache {
         };
         let before = shard.entries.len();
         shard.entries.retain(|k, _| k.tenant_id != tenant_id);
-        shard.order.retain(|k| k.tenant_id != tenant_id);
+        shard.order.retain(|(k, _)| k.tenant_id != tenant_id);
         shard.tenant_counts.remove(&tenant_id);
         let removed = before.saturating_sub(shard.entries.len());
         self.total = self.total.saturating_sub(removed);
