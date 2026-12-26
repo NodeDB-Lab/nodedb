@@ -16,8 +16,8 @@ pub(super) enum ReadState {
     NotSubmitted,
     /// Accepted by the submission queue, completion not yet reaped.
     InFlight,
-    /// Completed successfully.
-    Done,
+    /// Completed, with the byte count the kernel reported.
+    Done(usize),
     /// Completed with a kernel error.
     Failed,
 }

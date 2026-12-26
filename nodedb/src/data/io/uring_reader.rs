@@ -130,8 +130,8 @@ impl UringReader {
     ///
     /// Batches larger than the ring depth are submitted in several rounds.
     ///
-    /// A file that cannot be opened, cannot be queued, or whose read returns a
-    /// kernel error is returned as an empty `Vec<u8>`.
+    /// A file that cannot be opened, cannot be queued, or whose read is short or
+    /// returns a kernel error is returned as an empty `Vec<u8>`.
     pub fn read_files(&mut self, paths: &[&Path]) -> Vec<Vec<u8>> {
         if paths.is_empty() {
             return Vec::new();
@@ -294,7 +294,9 @@ impl UringReader {
             }
 
             match states[read.index] {
-                ReadState::Done => {
+                // A short read leaves the tail holding an earlier read's bytes.
+                // A file that grew after its size was read returns more.
+                ReadState::Done(bytes) if bytes >= read.size => {
                     results[read.index] = match read.buf_source {
                         BufSource::Pool(slot) => {
                             // SAFETY: io_uring wrote read.size bytes into pool[slot].
@@ -309,7 +311,7 @@ impl UringReader {
                         BufSource::None => Vec::new(),
                     };
                 }
-                ReadState::Failed | ReadState::NotSubmitted => {
+                ReadState::Done(_) | ReadState::Failed | ReadState::NotSubmitted => {
                     // The kernel is finished with this buffer, or never had it,
                     // so the pool slot goes back for reuse and the result stays
                     // an empty Vec.
@@ -400,11 +402,7 @@ impl UringReader {
         for cqe in self.ring.completion() {
             let index = cqe.user_data() as usize;
             if let Some(state) = states.get_mut(index) {
-                *state = if cqe.result() < 0 {
-                    ReadState::Failed
-                } else {
-                    ReadState::Done
-                };
+                *state = usize::try_from(cqe.result()).map_or(ReadState::Failed, ReadState::Done);
             }
             reaped += 1;
         }
@@ -564,6 +562,25 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].len(), 4096);
         assert_eq!(results[1].len(), 0);
+    }
+
+    /// A sysfs file reports one page and holds fewer bytes, so its read is
+    /// short. The rest of the buffer holds the bytes of the read before it.
+    #[test]
+    fn a_short_read_returns_no_bytes_of_an_earlier_read() {
+        let short = Path::new("/sys/devices/system/cpu/online");
+        let (Ok(meta), Ok(content)) = (std::fs::metadata(short), std::fs::read(short)) else {
+            return;
+        };
+        if meta.len() <= content.len() as u64 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marked = create_marked_test_file(dir.path(), "marked.col", 4096, 0xAB);
+        let mut reader = UringReader::with_config(8, 1, 16384).unwrap();
+        assert_eq!(reader.read_files(&[&marked])[0].len(), 4096);
+        assert_eq!(reader.read_files(&[short]), vec![Vec::<u8>::new()]);
+        assert_eq!(reader.read_files(&[&marked])[0].len(), 4096);
     }
 
     #[test]
