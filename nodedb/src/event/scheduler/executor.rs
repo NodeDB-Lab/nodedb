@@ -38,7 +38,7 @@ use super::types::{JobRun, ScheduleDef, ScheduleScope};
 ///
 /// The caller is the per-second tick loop. The loop cannot assume its
 /// observed `now_secs` lands on a minute boundary — Tokio scheduling
-/// latency, GC pauses, and leader handoffs can all push the observation
+/// latency, GC pauses, and leader changes can all push the observation
 /// a second or more past `xx:00`. Gating on `now_secs % 60 == 0` drops
 /// the entire minute on any such jitter; in the worst case a daily
 /// schedule misses its single matching minute and doesn't fire for 24
@@ -187,11 +187,9 @@ async fn scheduler_loop(
                 }
                 continue;
             }
-            // Record the highest minute we're about to fire so subsequent
-            // ticks within the same minute don't refire it.
-            if let Some(&max_min) = pending.iter().max() {
-                last_fired_minute.insert(sched_key.clone(), max_min);
-            }
+            // A minute another node runs, or one the overlap policy drops, is
+            // spent. A lagging leader spends nothing and retries the minute.
+            let spent = pending.iter().copied().max().unwrap_or(now_secs / 60);
 
             // Leader-aware: skip if this node is not the right one for this schedule.
             if !should_fire_on_this_node(sched, &state) {
@@ -199,6 +197,7 @@ async fn scheduler_loop(
                     schedule = %sched.name,
                     "skipping: this node is not the leader for target vShard"
                 );
+                last_fired_minute.insert(sched_key, spent);
                 continue;
             }
 
@@ -220,9 +219,13 @@ async fn scheduler_loop(
                         schedule = %sched.name,
                         "skipping: previous run still active (ALLOW_OVERLAP = false)"
                     );
+                    last_fired_minute.insert(sched_key, spent);
                     continue;
                 }
             }
+
+            // Ticks within the same minute must not refire it.
+            last_fired_minute.insert(sched_key, spent);
 
             // Mark as running before spawning (prevents race with next scheduler tick).
             {
@@ -384,14 +387,14 @@ fn is_raft_group_healthy(sched: &ScheduleDef, state: &SharedState) -> bool {
         let routing = routing_lock.read().unwrap_or_else(|p| p.into_inner());
         match routing.group_for_vshard(vshard_id) {
             Ok(gid) => gid,
-            Err(_) => return true, // Can't determine group — fire anyway.
+            Err(_) => return false,
         }
     };
 
     // Check the group's status.
     let statuses = status_fn();
     let Some(status) = statuses.iter().find(|s| s.group_id == group_id) else {
-        return true; // Group not found locally — might be on another node, fire anyway.
+        return false;
     };
 
     // Stale leader check: if commit_index is ahead of last_applied,

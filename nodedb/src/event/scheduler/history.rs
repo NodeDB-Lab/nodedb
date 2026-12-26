@@ -80,7 +80,12 @@ impl JobHistoryStore {
                     engine: "event_plane".into(),
                     detail: format!("range: {e}"),
                 })?;
-                while let Some(Ok((key_guard, value_guard))) = range.next() {
+                for entry in &mut range {
+                    // A truncated load reuses ids and overwrites history.
+                    let (key_guard, value_guard) = entry.map_err(|e| crate::Error::Storage {
+                        engine: "event_plane".into(),
+                        detail: format!("read job history: {e}"),
+                    })?;
                     let id = key_guard.value();
                     if id > max_id {
                         max_id = id;
