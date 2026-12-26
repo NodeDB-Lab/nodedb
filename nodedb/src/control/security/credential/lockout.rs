@@ -54,7 +54,7 @@ impl CredentialStore {
         self.max_failed_logins = max_failed;
         self.lockout_duration = std::time::Duration::from_secs(lockout_secs);
         self.password_expiry_secs = if password_expiry_days > 0 {
-            password_expiry_days as u64 * 86400
+            (password_expiry_days as u64).saturating_mul(86400)
         } else {
             0
         };
@@ -178,8 +178,11 @@ impl CredentialStore {
         tracker.failed_count += 1;
         tracker.last_failure_ip = ip;
 
-        let newly_locked =
-            tracker.failed_count >= self.max_failed_logins && tracker.locked_until.is_none();
+        // An expired window locks again on the next failure.
+        let newly_locked = tracker.failed_count >= self.max_failed_logins
+            && tracker
+                .locked_until
+                .is_none_or(|until| until <= Instant::now());
         if newly_locked {
             tracker.locked_until = Some(Instant::now() + self.lockout_duration);
         }

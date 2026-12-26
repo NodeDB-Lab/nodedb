@@ -93,7 +93,7 @@ impl CredentialStore {
         }
 
         let now = now_secs();
-        let grace_secs = self.password_expiry_grace_days as u64 * 86400;
+        let grace_secs = (self.password_expiry_grace_days as u64).saturating_mul(86400);
 
         // Expired with no grace: policy rejection, not a credential failure.
         if u.password_expires_at > 0
@@ -205,7 +205,7 @@ impl CredentialStore {
         // The password is correct. The policy checks below are
         // non-credential rejections — they must not count toward lockout.
         let now = now_secs();
-        let grace_secs = self.password_expiry_grace_days as u64 * 86400;
+        let grace_secs = (self.password_expiry_grace_days as u64).saturating_mul(86400);
 
         // Expired past grace: deny despite the correct password.
         if record.password_expires_at > 0
@@ -227,7 +227,7 @@ impl CredentialStore {
 
         // Perform write-back if a rehash was computed.
         if let Some(new_hash) = rehash_hash {
-            self.apply_rehash(username, new_hash);
+            self.apply_rehash(username, &stored_hash, new_hash);
         }
 
         // Re-acquire read lock to compute the warning (record reference was dropped).
@@ -239,7 +239,7 @@ impl CredentialStore {
     /// Write the new password hash back to the in-memory store and catalog.
     ///
     /// Failure is non-fatal: a warning is logged and login continues.
-    fn apply_rehash(&self, username: &str, new_hash: String) {
+    fn apply_rehash(&self, username: &str, verified_hash: &str, new_hash: String) {
         let mut users = write_lock(&self.users);
         let record = match users.get_mut(username) {
             Some(r) => r,
@@ -251,6 +251,10 @@ impl CredentialStore {
                 return;
             }
         };
+        // A password change between the check and this write wins.
+        if record.password_hash != verified_hash {
+            return;
+        }
         record.password_hash = new_hash;
         if let Err(e) = self.persist_user(record) {
             tracing::warn!(
