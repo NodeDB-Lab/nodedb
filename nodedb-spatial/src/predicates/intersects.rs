@@ -39,7 +39,7 @@ pub fn st_intersects(a: &Geometry, b: &Geometry) -> bool {
         // Point–LineString: point on any segment.
         (Geometry::Point { coordinates: pt }, Geometry::LineString { coordinates: line })
         | (Geometry::LineString { coordinates: line }, Geometry::Point { coordinates: pt }) => {
-            point_on_ring_boundary(*pt, line)
+            super::edge::point_on_line(*pt, line)
         }
 
         // Point–Polygon: point inside OR on boundary.
@@ -241,6 +241,15 @@ mod tests {
     #[test]
     fn point_on_vertex_intersects() {
         assert!(st_intersects(&Geometry::point(0.0, 0.0), &square()));
+    }
+
+    #[test]
+    fn a_point_between_the_ends_of_an_open_line_does_not_intersect() {
+        let line = Geometry::line_string(vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]);
+        let between = Geometry::point(5.0, 5.0);
+        assert!(!st_intersects(&line, &between));
+        assert!(!st_intersects(&between, &line));
+        assert!(st_intersects(&line, &Geometry::point(10.0, 5.0)));
     }
 
     #[test]

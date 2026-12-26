@@ -99,7 +99,7 @@ pub fn st_contains(a: &Geometry, b: &Geometry) -> bool {
         // (not just an endpoint for DE-9IM T*****FF*, but for practical purposes
         // we check if point lies on any segment).
         (Geometry::LineString { coordinates: line }, Geometry::Point { coordinates: pt }) => {
-            super::edge::point_on_ring_boundary(*pt, line)
+            super::edge::point_on_line(*pt, line)
         }
 
         // GeometryCollection contains B — any member contains B.
@@ -330,6 +330,13 @@ mod tests {
     #[test]
     fn point_inside_polygon() {
         assert!(st_contains(&square_poly(), &Geometry::point(5.0, 5.0)));
+    }
+
+    #[test]
+    fn a_point_between_the_ends_of_an_open_line_is_not_contained() {
+        let line = Geometry::line_string(vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]);
+        assert!(!st_contains(&line, &Geometry::point(5.0, 5.0)));
+        assert!(st_contains(&line, &Geometry::point(10.0, 5.0)));
     }
 
     #[test]
