@@ -142,7 +142,7 @@ pub(super) async fn try_string(
             procedure::create_procedure(state, identity, database_id, sql).await
         }
         Arm::DropProcedure => {
-            let parts: Vec<&str> = sql.split_whitespace().collect();
+            let parts = split_ddl_tokens(sql);
             procedure::drop_procedure(state, identity, database_id, &parts).await
         }
         Arm::ShowProcedures => procedure::show_procedures(state, identity, database_id),
@@ -280,6 +280,42 @@ fn alter_collection_arm(sql: &str) -> Option<AlterCollectionArm> {
     .into_iter()
     .find(|(clause_words, _)| tokens.phrase_at(clause, clause_words))
     .map(|(_, arm)| arm)
+}
+
+/// Split a DDL statement on whitespace while keeping double-quoted
+/// identifiers (including internal spaces and `""` escapes) intact as a single
+/// token.
+fn split_ddl_tokens(sql: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_quotes = !in_quotes;
+                i += 1;
+            } else if !in_quotes && b.is_ascii_whitespace() {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        tokens.push(&sql[start..i]);
+    }
+    tokens
 }
 
 /// Whether a `CREATE FUNCTION` declares `LANGUAGE WASM` in its header, before

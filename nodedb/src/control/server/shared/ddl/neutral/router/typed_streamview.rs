@@ -60,8 +60,10 @@ pub(super) async fn try_typed(
                     rows_affected: None,
                 }]));
             }
-            let parts: Vec<&str> = sql.split_whitespace().collect();
-            Some(change_stream::drop_change_stream(state, identity, database_id, &parts).await)
+            Some(
+                change_stream::drop_change_stream(state, identity, database_id, name, *if_exists)
+                    .await,
+            )
         }
 
         NodedbStatement::StreamView(StreamViewStmt::CreateConsumerGroup {

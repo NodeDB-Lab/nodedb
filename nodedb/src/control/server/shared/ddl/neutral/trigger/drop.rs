@@ -8,7 +8,6 @@
 //! applied consistently on every node.
 
 use crate::control::security::identity::AuthenticatedIdentity;
-use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
 use crate::control::state::SharedState;
 
 use super::super::super::catalog::propose_and_apply_async;
@@ -21,11 +20,12 @@ pub async fn drop_trigger(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: crate::types::DatabaseId,
-    parts: &[&str],
+    name: &str,
+    if_exists: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     require_tenant_admin(identity, "drop triggers")?;
 
-    let (name, if_exists) = parse_drop_trigger(parts)?;
+    let name = name.to_string();
     let tenant_id = identity.tenant_id.as_u64();
 
     let catalog = state.credentials.catalog();
@@ -172,28 +172,4 @@ async fn alter_trigger_owner(
     );
 
     Ok(status("ALTER TRIGGER"))
-}
-
-fn parse_drop_trigger(parts: &[&str]) -> Result<(String, bool), DdlError> {
-    if parts.len() < 3 {
-        return Err(DdlError::new(
-            "42601",
-            "syntax: DROP TRIGGER [IF EXISTS] <name>",
-        ));
-    }
-    let mut idx = 2;
-    let if_exists = if parts.len() > 4
-        && parts[2].eq_ignore_ascii_case("IF")
-        && parts[3].eq_ignore_ascii_case("EXISTS")
-    {
-        idx = 4;
-        true
-    } else {
-        false
-    };
-    if idx >= parts.len() {
-        return Err(DdlError::new("42601", "trigger name required"));
-    }
-    let name = parse_ident_token(parts[idx].trim_end_matches(';'))?;
-    Ok((name, if_exists))
 }
