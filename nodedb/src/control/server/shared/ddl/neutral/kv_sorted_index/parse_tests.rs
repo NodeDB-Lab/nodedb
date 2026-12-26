@@ -20,3 +20,18 @@ fn score_args_encode_like_stored_values() {
     assert_eq!(parse_score_arg("NULL"), None);
     assert_eq!(parse_score_arg("*"), None);
 }
+
+#[test]
+fn function_args_come_from_the_call_and_not_from_a_comment() {
+    for sql in [
+        "SELECT RANK(real_idx, 'a (b)')",
+        "/* (other_idx, 'x') */ SELECT RANK(real_idx, 'a (b)')",
+        "SELECT RANK /* (note) */ (real_idx, 'a (b)') -- (end)",
+    ] {
+        assert_eq!(
+            parse_function_args(sql).unwrap(),
+            ["real_idx", "'a (b)'"],
+            "{sql}"
+        );
+    }
+}

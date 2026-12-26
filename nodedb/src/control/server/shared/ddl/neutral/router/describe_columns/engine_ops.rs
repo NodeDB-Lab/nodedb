@@ -8,7 +8,9 @@ use super::super::super::{
     chunk_text, continuous_agg, estimate_count, explain_tiers, kv_atomic, kv_sorted_index,
     last_value, materialized_view, rate_gate, retention_policy, show_changes, weighted_pick,
 };
-use super::super::string_engine_ops::is_sorted_index_range;
+use super::super::string_engine_ops::{
+    is_chunk_text_tvf, is_sorted_index_range, is_sorted_index_rank,
+};
 
 pub(super) fn describe(sql: &str, upper: &str) -> Option<&'static [ColumnSpec]> {
     if upper.starts_with("SELECT * FROM WEIGHTED_PICK(")
@@ -25,7 +27,7 @@ pub(super) fn describe(sql: &str, upper: &str) -> Option<&'static [ColumnSpec]> 
     if upper.starts_with("SELECT RATE_RESET(") || upper.starts_with("SELECT RATE_RESET (") {
         return Some(rate_gate::RATE_RESET_COLUMNS);
     }
-    if upper.starts_with("SELECT RANK(") || upper.starts_with("SELECT RANK (") {
+    if is_sorted_index_rank(sql) {
         return Some(kv_sorted_index::RANK_COLUMNS);
     }
     if upper.starts_with("SELECT TOPK(")
@@ -74,11 +76,7 @@ pub(super) fn describe(sql: &str, upper: &str) -> Option<&'static [ColumnSpec]> 
     if upper.starts_with("SHOW RETENTION POLIC") {
         return Some(retention_policy::SHOW_RETENTION_POLICY_COLUMNS);
     }
-    if upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT(")
-        || upper.starts_with("SELECT * FROM NDB_CHUNK_TEXT (")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT(")
-        || upper.starts_with("SELECT NDB_CHUNK_TEXT (")
-    {
+    if is_chunk_text_tvf(sql) {
         return Some(chunk_text::EXECUTE_CHUNK_TEXT_COLUMNS);
     }
     if upper.starts_with("SHOW CHANGES ") {

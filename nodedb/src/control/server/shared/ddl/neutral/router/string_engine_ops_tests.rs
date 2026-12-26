@@ -20,6 +20,34 @@ fn sorted_index_range_is_routed_on_its_leading_words() {
 }
 
 #[test]
+fn sorted_index_rank_does_not_hijack_window_rank() {
+    assert!(is_sorted_index_rank("SELECT RANK('scores', 'alice')"));
+    assert!(is_sorted_index_rank("select rank ('scores', 'alice')"));
+    // `OVER` / `FROM` inside string literals are data.
+    assert!(is_sorted_index_rank("SELECT RANK('from_over', 'over')"));
+    assert!(!is_sorted_index_rank(
+        "SELECT RANK() OVER (ORDER BY score DESC) FROM players"
+    ));
+    assert!(!is_sorted_index_rank("SELECT RANK() OVER ()"));
+}
+
+#[test]
+fn chunk_text_tvf_does_not_hijack_scalar_calls() {
+    assert!(is_chunk_text_tvf(
+        "SELECT * FROM NDB_CHUNK_TEXT('hello world', 5)"
+    ));
+    assert!(is_chunk_text_tvf(
+        "select *\nfrom ndb_chunk_text ('hello world', 5)"
+    ));
+    assert!(!is_chunk_text_tvf(
+        "SELECT ndb_chunk_text(body, 5) FROM docs"
+    ));
+    assert!(!is_chunk_text_tvf(
+        "SELECT ndb_chunk_text('hello world', 5)"
+    ));
+}
+
+#[test]
 fn convert_is_routed_on_its_leading_words() {
     assert!(is_convert_collection(
         "CONVERT COLLECTION events TO document_strict"
