@@ -5,33 +5,77 @@
 //! Every position maps to Cartesian metres first: a projected CRS scales x
 //! and y by its unit and keeps Z, a geographic CRS goes to Earth-centred
 //! (ECEF) coordinates on its ellipsoid with Z as ellipsoidal height. A
-//! missing Z is 0. A polygon is a planar surface through its first three
-//! non-collinear vertices, as PostGIS `ST_3DDistance` treats it.
+//! missing Z is 0. A polygon is a planar surface that fits its exterior ring,
+//! as PostGIS `ST_3DDistance` treats it.
 
 use nodedb_types::geometry::{Geometry, SridGeometry, point_in_polygon};
 
-use crate::predicates::edge::point_on_ring_boundary;
-
-/// Cross-product length under which three vertices count as collinear.
-const COLLINEAR_EPS: f64 = 1e-12;
+/// Twice the area of a ring relative to its squared extent, under which the
+/// ring counts as a line.
+const FLAT_EPS: f64 = 1e-12;
 
 /// Maps one position (x, y, z) to Cartesian metres.
 pub(crate) type ToCartesian<'a> = &'a dyn Fn([f64; 2], f64) -> [f64; 3];
 
-/// One polygon: its 2D rings for containment and its 3D plane.
+/// One polygon with a plane. A degenerate polygon has none, and measures by
+/// its boundary alone.
 struct Surface {
+    /// A point on the plane.
+    origin: [f64; 3],
+    /// The unit normal of the plane.
+    normal: [f64; 3],
+    /// The rings without the axis the normal is longest along. Containment
+    /// runs in these two axes, so a vertical polygon keeps its area.
     rings: Vec<Vec<[f64; 2]>>,
-    /// A point on the plane and its unit normal. `None` for a degenerate
-    /// polygon, which then measures by its boundary alone.
-    plane: Option<([f64; 3], [f64; 3])>,
+    dropped_axis: usize,
 }
 
-/// A geometry as 3D edges, 3D vertices with their 2D position, and
-/// surfaces.
+impl Surface {
+    /// The surface of a polygon with these 3D rings, exterior first.
+    fn new(rings: &[Vec<[f64; 3]>]) -> Option<Self> {
+        let (origin, normal) = plane_of(rings.first()?)?;
+        let dropped_axis = (0..3).max_by(|a, b| normal[*a].abs().total_cmp(&normal[*b].abs()))?;
+        Some(Self {
+            origin,
+            normal,
+            rings: rings
+                .iter()
+                .map(|ring| ring.iter().map(|p| flatten(*p, dropped_axis)).collect())
+                .collect(),
+            dropped_axis,
+        })
+    }
+
+    /// Signed distance from `p` to the plane.
+    fn height(&self, p: [f64; 3]) -> f64 {
+        dot(sub(p, self.origin), self.normal)
+    }
+
+    /// Whether `p`, a point on the plane, lies inside the polygon and outside
+    /// its holes. The edges measure a point on a ring, so its side is open.
+    fn covers(&self, p: [f64; 3]) -> bool {
+        let [x, y] = flatten(p, self.dropped_axis);
+        let Some((exterior, holes)) = self.rings.split_first() else {
+            return false;
+        };
+        point_in_polygon(x, y, exterior) && !holes.iter().any(|hole| point_in_polygon(x, y, hole))
+    }
+}
+
+/// `p` without its `dropped` axis.
+fn flatten(p: [f64; 3], dropped: usize) -> [f64; 2] {
+    match dropped {
+        0 => [p[1], p[2]],
+        1 => [p[0], p[2]],
+        _ => [p[0], p[1]],
+    }
+}
+
+/// A geometry as 3D edges, 3D vertices and surfaces.
 #[derive(Default)]
 struct Parts3 {
     segments: Vec<([f64; 3], [f64; 3])>,
-    vertices: Vec<([f64; 2], [f64; 3])>,
+    vertices: Vec<[f64; 3]>,
     surfaces: Vec<Surface>,
 }
 
@@ -47,7 +91,7 @@ impl Builder<'_> {
         let (z, _) = self.g.ordinates().at(self.index);
         self.index += 1;
         let p = (self.to_xyz)(c, z.unwrap_or(0.0));
-        self.parts.vertices.push((c, p));
+        self.parts.vertices.push(p);
         p
     }
 
@@ -69,17 +113,8 @@ impl Builder<'_> {
     }
 
     fn polygon(&mut self, rings: &[Vec<[f64; 2]>]) {
-        let mut exterior = Vec::new();
-        for (i, ring) in rings.iter().enumerate() {
-            let points = self.path(ring, true);
-            if i == 0 {
-                exterior = points;
-            }
-        }
-        self.parts.surfaces.push(Surface {
-            rings: rings.to_vec(),
-            plane: plane_of(&exterior),
-        });
+        let rings: Vec<Vec<[f64; 3]>> = rings.iter().map(|ring| self.path(ring, true)).collect();
+        self.parts.surfaces.extend(Surface::new(&rings));
     }
 
     fn geometry(&mut self, geom: &Geometry) {
@@ -143,52 +178,66 @@ pub(crate) fn distance_3d(a: &SridGeometry, b: &SridGeometry, to_xyz: ToCartesia
             best = best.min(segment_segment(a1, a2, b1, b2));
         }
     }
+    if pierces(&pa, &pb) || pierces(&pb, &pa) {
+        return 0.0;
+    }
     best.min(surface_distance(&pa, &pb))
         .min(surface_distance(&pb, &pa))
 }
 
-/// Least distance from a vertex of `points` lying over a surface of
-/// `surfaces` to that surface's plane.
+/// Whether an edge of `edges` passes through the inside of a surface of
+/// `surfaces`.
+fn pierces(surfaces: &Parts3, edges: &Parts3) -> bool {
+    surfaces.surfaces.iter().any(|surface| {
+        edges.segments.iter().any(|(a, b)| {
+            let (da, db) = (surface.height(*a), surface.height(*b));
+            // An edge that ends on the plane measures by its vertex.
+            da * db < 0.0 && surface.covers(add(*a, scale(sub(*b, *a), da / (da - db))))
+        })
+    })
+}
+
+/// Least distance from a vertex of `points` to a surface of `surfaces` that
+/// holds the vertex's foot on its plane.
 fn surface_distance(surfaces: &Parts3, points: &Parts3) -> f64 {
     let mut best = f64::INFINITY;
     for surface in &surfaces.surfaces {
-        let Some((origin, normal)) = surface.plane else {
-            continue;
-        };
-        for (xy, p) in &points.vertices {
-            if covers(&surface.rings, *xy) {
-                best = best.min(dot(sub(*p, origin), normal).abs());
+        for p in &points.vertices {
+            let height = surface.height(*p);
+            if surface.covers(sub(*p, scale(surface.normal, height))) {
+                best = best.min(height.abs());
             }
         }
     }
     best
 }
 
-fn covers(rings: &[Vec<[f64; 2]>], pt: [f64; 2]) -> bool {
-    let Some(exterior) = rings.first() else {
-        return false;
+/// The plane that fits `ring`, as its centre and unit normal. `None` for a
+/// ring with no area, or with coordinates too large to square.
+///
+/// The normal is the sum of the cross products of every edge. Its length is
+/// twice the area. Vertices on one line add nothing to it, so they do not turn
+/// the plane by the rounding of their coordinates.
+fn plane_of(ring: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    let first = *ring.first()?;
+    let at: Vec<[f64; 3]> = ring.iter().map(|p| sub(*p, first)).collect();
+    let normal = at
+        .windows(2)
+        .fold([0.0; 3], |sum, w| add(sum, cross(w[0], w[1])));
+    let len = norm(normal);
+    let extent = at.iter().map(|p| norm(*p)).fold(0.0, f64::max);
+    // Each coordinate is off by its rounding, over the length of the ring.
+    let rounding = 8.0 * f64::EPSILON * ring.iter().map(|p| norm(*p)).fold(0.0, f64::max);
+    if !len.is_finite() || len <= FLAT_EPS * extent * extent + rounding * extent {
+        return None;
+    }
+    let open = match at.split_last() {
+        Some((last, rest)) if !rest.is_empty() && *last == [0.0; 3] => rest,
+        _ => at.as_slice(),
     };
-    if !point_in_polygon(pt[0], pt[1], exterior) && !point_on_ring_boundary(pt, exterior) {
-        return false;
-    }
-    !rings[1..]
-        .iter()
-        .any(|hole| point_in_polygon(pt[0], pt[1], hole) && !point_on_ring_boundary(pt, hole))
-}
-
-/// The plane through the first three non-collinear points.
-fn plane_of(points: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
-    let origin = *points.first()?;
-    for (i, b) in points.iter().enumerate().skip(1) {
-        for c in points.iter().skip(i + 1) {
-            let n = cross(sub(*b, origin), sub(*c, origin));
-            let len = norm(n);
-            if len > COLLINEAR_EPS * norm(sub(*b, origin)).max(1.0) {
-                return Some((origin, [n[0] / len, n[1] / len, n[2] / len]));
-            }
-        }
-    }
-    None
+    let sum = open.iter().fold([0.0; 3], |sum, p| add(sum, *p));
+    let centre = add(first, scale(sum, 1.0 / open.len() as f64));
+    Some((centre, scale(normal, 1.0 / len)))
 }
 
 /// Total 3D length of every linear component, metres.
@@ -337,6 +386,98 @@ mod tests {
         );
         let above = with_z(Geometry::point(5.0, 5.0), vec![9.0]);
         assert!((distance_3d(&square, &above, &planar) - 7.0).abs() < 1e-12);
+    }
+
+    /// A closed ring of 3D positions.
+    fn ring(points: &[[f64; 3]]) -> SridGeometry {
+        let closed: Vec<[f64; 3]> = points.iter().chain(points.first()).copied().collect();
+        with_z(
+            Geometry::polygon(vec![closed.iter().map(|p| [p[0], p[1]]).collect()]),
+            closed.iter().map(|p| p[2]).collect(),
+        )
+    }
+
+    fn line(a: [f64; 3], b: [f64; 3]) -> SridGeometry {
+        with_z(
+            Geometry::line_string(vec![[a[0], a[1]], [b[0], b[1]]]),
+            vec![a[2], b[2]],
+        )
+    }
+
+    fn assert_distance(a: &SridGeometry, b: &SridGeometry, expected: f64) {
+        for (a, b) in [(a, b), (b, a)] {
+            let d = distance_3d(a, b, &planar);
+            assert!((d - expected).abs() < 1e-9, "{d} is not {expected}");
+        }
+    }
+
+    #[test]
+    fn an_edge_through_a_surface_measures_zero() {
+        let floor = ring(&[
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+        ]);
+        assert_distance(&floor, &line([5.0, 5.0, -3.0], [5.0, 5.0, 4.0]), 0.0);
+        assert_distance(&floor, &line([5.0, 5.0, 1.0], [5.0, 5.0, 4.0]), 1.0);
+        assert_distance(&floor, &line([12.0, 5.0, -3.0], [12.0, 5.0, 4.0]), 2.0);
+    }
+
+    #[test]
+    fn a_vertical_surface_keeps_its_height() {
+        let wall = ring(&[
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 0.0, 10.0],
+            [0.0, 0.0, 10.0],
+        ]);
+        assert_distance(&wall, &line([5.0, -1.0, 5.0], [5.0, 1.0, 5.0]), 0.0);
+        assert_distance(&wall, &line([5.0, -1.0, 20.0], [5.0, 1.0, 20.0]), 10.0);
+        let point = |p: [f64; 3]| with_z(Geometry::point(p[0], p[1]), vec![p[2]]);
+        assert_distance(&wall, &point([5.0, 0.0, 20.0]), 10.0);
+        assert_distance(&wall, &point([5.0, 4.0, 5.0]), 4.0);
+    }
+
+    /// The first three vertices of the wall lie on one line, up to the
+    /// rounding of coordinates of this size.
+    #[test]
+    fn a_wall_that_starts_with_collinear_vertices_keeps_its_plane() {
+        let wall = ring(&[
+            [500_010.1, 4_000_020.3, 0.0],
+            [500_020.2, 4_000_040.6, 0.0],
+            [500_030.3, 4_000_060.9, 0.0],
+            [500_030.3, 4_000_060.9, 10.0],
+            [500_010.1, 4_000_020.3, 10.0],
+        ]);
+        let through = line([500_000.2, 4_000_050.6, 5.0], [500_040.2, 4_000_030.6, 5.0]);
+        assert_distance(&wall, &through, 0.0);
+    }
+
+    #[test]
+    fn a_ring_with_no_area_measures_by_its_boundary() {
+        let flat = ring(&[
+            [500_010.1, 4_000_020.3, 0.0],
+            [500_020.2, 4_000_040.6, 0.0],
+            [500_030.3, 4_000_060.9, 0.0],
+        ]);
+        let above = with_z(Geometry::point(500_020.2, 4_000_040.6), vec![3.0]);
+        assert_distance(&flat, &above, 3.0);
+        assert!(plane_of(&[[1.0, 2.0, 3.0]; 4]).is_none());
+        assert!(plane_of(&[]).is_none());
+        let huge = [[0.0; 3], [1e80, 0.0, 0.0], [1e80, 1e80, 0.0], [0.0; 3]];
+        assert!(plane_of(&huge).is_none());
+    }
+
+    #[test]
+    fn an_edge_through_a_hole_measures_to_its_rim() {
+        let square = |lo: f64, hi: f64| vec![[lo, lo], [hi, lo], [hi, hi], [lo, hi], [lo, lo]];
+        let frame = with_z(
+            Geometry::polygon(vec![square(0.0, 10.0), square(3.0, 7.0)]),
+            vec![0.0; 10],
+        );
+        assert_distance(&frame, &line([5.0, 5.0, -3.0], [5.0, 5.0, 4.0]), 2.0);
+        assert_distance(&frame, &line([1.0, 5.0, -3.0], [1.0, 5.0, 4.0]), 0.0);
     }
 
     #[test]
