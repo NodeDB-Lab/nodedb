@@ -71,7 +71,7 @@ pub fn meta_embed_search(
         .collect();
 
     // Sort descending by score.
-    scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32_desc(a.1, b.1));
     scored.truncate(k);
     Ok(scored)
 }

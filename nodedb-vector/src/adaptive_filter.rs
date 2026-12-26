@@ -109,17 +109,11 @@ pub fn adaptive_search(
 
             if results.len() > top_k {
                 results.select_nth_unstable_by(top_k, |a, b| {
-                    a.distance
-                        .partial_cmp(&b.distance)
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance)
                 });
                 results.truncate(top_k);
             }
-            results.sort_by(|a, b| {
-                a.distance
-                    .partial_cmp(&b.distance)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            results.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
             Ok(results)
         }
     }

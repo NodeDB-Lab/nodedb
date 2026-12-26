@@ -34,7 +34,9 @@ impl Beam {
             id,
         };
         let worst = self.results.peek().map_or(f32::INFINITY, |w| w.dist);
-        if candidate.dist < worst || self.results.len() < self.ef {
+        if nodedb_types::numeric_cmp::cmp_f32(candidate.dist, worst) == std::cmp::Ordering::Less
+            || self.results.len() < self.ef
+        {
             self.frontier.push(Reverse(candidate));
         }
         if admit && dist.is_some() {
@@ -52,7 +54,8 @@ impl Beam {
     pub(crate) fn pop_frontier(&mut self) -> Option<Candidate> {
         let Reverse(current) = self.frontier.pop()?;
         if let Some(worst) = self.results.peek()
-            && current.dist > worst.dist
+            && nodedb_types::numeric_cmp::cmp_f32(current.dist, worst.dist)
+                == std::cmp::Ordering::Greater
             && self.results.len() >= self.ef
         {
             return None;
@@ -63,7 +66,7 @@ impl Beam {
     /// The results, nearest first.
     pub(crate) fn into_sorted(self) -> Vec<Candidate> {
         let mut results = self.results.into_vec();
-        results.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist));
+        results.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.dist, b.dist));
         results
     }
 }
@@ -96,5 +99,27 @@ mod tests {
         beam.offer(4, Some(0.5), true);
         let ids: Vec<u32> = beam.into_sorted().iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![4, 3]);
+    }
+
+    #[test]
+    fn nan_gates_admit_finite_over_nan_and_stop_before_nan_frontier() {
+        // Admission gate: a NaN root in results must not block a finite node from joining frontier.
+        let mut beam = Beam::new(1);
+        beam.offer(0, Some(f32::NAN), true);
+        beam.offer(1, Some(1.0), true);
+        let first = beam
+            .pop_frontier()
+            .expect("finite node must enter frontier when root is NaN");
+        assert_eq!(first.id, 1);
+
+        // Break gate: once ef finite results exist, a NaN frontier candidate must terminate search.
+        let mut beam2 = Beam::new(1);
+        beam2.offer(0, Some(f32::NAN), false);
+        beam2.offer(1, Some(1.0), true);
+        assert_eq!(beam2.pop_frontier().map(|c| c.id), Some(1));
+        assert!(
+            beam2.pop_frontier().is_none(),
+            "NaN frontier node must stop pop_frontier once ef finite results exist"
+        );
     }
 }

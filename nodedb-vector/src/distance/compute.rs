@@ -49,11 +49,9 @@ pub fn batch_distances(
         .collect();
 
     if top_k < dists.len() {
-        dists.select_nth_unstable_by(top_k, |a, b| {
-            a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        dists.select_nth_unstable_by(top_k, |a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
         dists.truncate(top_k);
     }
-    dists.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    dists.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
     dists
 }

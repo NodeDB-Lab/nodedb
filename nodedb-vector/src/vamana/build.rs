@@ -111,7 +111,7 @@ pub fn build_vamana<C: VectorCodec>(
             .into_iter()
             .filter(|(idx, _)| *idx != i as u32)
             .collect();
-        nbrs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        nbrs.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
         nbrs.truncate(r);
         graph.set_neighbors(i, nbrs.into_iter().map(|(idx, _)| idx).collect());
     }
@@ -129,7 +129,7 @@ pub fn build_vamana<C: VectorCodec>(
             candidates.push((nbr, d));
         }
         candidates.retain(|(idx, _)| *idx != i as u32);
-        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
         candidates.dedup_by_key(|(idx, _)| *idx);
 
         let pruned = alpha_prune(&candidates, i as u32, r, alpha, |a, b| {
@@ -237,10 +237,16 @@ fn greedy_beam_search_quantized<C: VectorCodec>(
 ) -> Vec<(u32, f32)> {
     use std::collections::{BinaryHeap, HashSet};
 
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy)]
     struct Cand {
         dist: f32,
         idx: u32,
+    }
+    impl PartialEq for Cand {
+        fn eq(&self, other: &Self) -> bool {
+            nodedb_types::numeric_cmp::cmp_f32(other.dist, self.dist) == std::cmp::Ordering::Equal
+                && other.idx == self.idx
+        }
     }
     impl Eq for Cand {}
     impl PartialOrd for Cand {
@@ -250,11 +256,7 @@ fn greedy_beam_search_quantized<C: VectorCodec>(
     }
     impl Ord for Cand {
         fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            other
-                .dist
-                .partial_cmp(&self.dist)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(other.idx.cmp(&self.idx))
+            nodedb_types::numeric_cmp::cmp_f32(other.dist, self.dist).then(other.idx.cmp(&self.idx))
         }
     }
 
@@ -275,21 +277,17 @@ fn greedy_beam_search_quantized<C: VectorCodec>(
         idx: entry,
     });
 
-    // Max-heap of results (we keep the l smallest by evicting the largest).
-    let _results: BinaryHeap<Cand> = BinaryHeap::new();
-    // We use a min-heap wrapper below; simpler: collect then sort at end.
+    // Collect candidates, keeping the `l` closest.
     let mut result_vec: Vec<Cand> = Vec::new();
 
     while let Some(cur) = front.pop() {
         // Prune if worse than l-th best result.
         if result_vec.len() >= l {
-            result_vec.sort_by(|a, b| {
-                a.dist
-                    .partial_cmp(&b.dist)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            result_vec.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.dist, b.dist));
             result_vec.truncate(l);
-            if cur.dist > result_vec[result_vec.len() - 1].dist {
+            if nodedb_types::numeric_cmp::cmp_f32(cur.dist, result_vec[result_vec.len() - 1].dist)
+                == std::cmp::Ordering::Greater
+            {
                 break;
             }
         }
@@ -309,11 +307,7 @@ fn greedy_beam_search_quantized<C: VectorCodec>(
         }
     }
 
-    result_vec.sort_by(|a, b| {
-        a.dist
-            .partial_cmp(&b.dist)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    result_vec.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.dist, b.dist));
     result_vec.truncate(l);
 
     result_vec
@@ -421,5 +415,24 @@ mod tests {
                 graph.neighbors(i).len()
             );
         }
+    }
+
+    #[test]
+    fn greedy_search_breaks_when_frontier_is_nan_and_result_set_is_full() {
+        let codec = L2Codec;
+        let vecs = [vec![1.0], vec![f32::NAN], vec![0.0]];
+        let quantized: Vec<L2Q> = vecs.iter().map(|v| codec.encode(v)).collect();
+        let mut graph = VamanaGraph::new(1, 2, 1.2);
+        for id in 0..3u64 {
+            graph.add_node(id);
+        }
+        // Entry 0 (dist 1.0) -> 1 (NaN) -> 2 (dist 0.0). With l=1, popping NaN node 1
+        // must break before expanding to node 2.
+        graph.set_neighbors(0, vec![1]);
+        graph.set_neighbors(1, vec![2]);
+        let query = codec.prepare_query(&[0.0]);
+        let out = greedy_beam_search_quantized(&graph, &query, &codec, &quantized, 99, 1);
+        let ids: Vec<u32> = out.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![0], "greedy search must break at NaN frontier");
     }
 }

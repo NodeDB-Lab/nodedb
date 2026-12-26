@@ -33,11 +33,7 @@ pub(super) fn push_shifted(all: &mut Vec<SearchResult>, results: Vec<SearchResul
 
 /// Order merged results by distance and keep the `top_k` nearest.
 pub(super) fn finish(mut all: Vec<SearchResult>, top_k: usize) -> Vec<SearchResult> {
-    all.sort_by(|a, b| {
-        a.distance
-            .partial_cmp(&b.distance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    all.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
     all.truncate(top_k);
     all
 }
@@ -285,7 +281,7 @@ impl VectorCollection {
                 seg.base_id,
             );
         }
-        all.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        all.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
         Ok(all)
     }
 

@@ -61,15 +61,10 @@ pub(crate) fn kmeans_centroids(
     for _ in 0..max_iter {
         let mut changed = false;
         for (i, point) in data.iter().enumerate() {
-            let mut best = 0;
-            let mut best_d = f32::MAX;
-            for (c, centroid) in centroids.iter().enumerate() {
-                let d = distance(point, centroid, DistanceMetric::L2);
-                if d < best_d {
-                    best_d = d;
-                    best = c;
-                }
-            }
+            let distances = centroids
+                .iter()
+                .map(|c| distance(point, c, DistanceMetric::L2));
+            let best = crate::distance::nearest_index(distances);
             if assignments[i] != best {
                 assignments[i] = best;
                 changed = true;

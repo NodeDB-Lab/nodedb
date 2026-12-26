@@ -74,15 +74,7 @@ pub(crate) fn kmeans(data: &[&[f32]], dim: usize, k: usize, max_iter: usize) -> 
         // Assignment step.
         let mut changed = false;
         for (i, point) in data.iter().enumerate() {
-            let mut best = 0;
-            let mut best_d = f32::MAX;
-            for (c, centroid) in centroids.iter().enumerate() {
-                let d = l2_sub(point, centroid);
-                if d < best_d {
-                    best_d = d;
-                    best = c;
-                }
-            }
+            let best = crate::distance::nearest_index(centroids.iter().map(|c| l2_sub(point, c)));
             if assignments[i] != best {
                 assignments[i] = best;
                 changed = true;

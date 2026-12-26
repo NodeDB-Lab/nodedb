@@ -88,13 +88,18 @@ pub struct MatryoshkaSearchOptions {
 
 /// Entry in the coarse-pass max-heap (ordered by distance descending so we
 /// can evict the worst candidate when the heap overflows).
-#[derive(PartialEq)]
 struct HeapEntry {
     /// Distance (higher = worse, evict first).
     dist: f32,
     id: u32,
     /// Index into the collected vectors buffer for full-dim rerank.
     vec_idx: usize,
+}
+
+impl PartialEq for HeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        nodedb_types::numeric_cmp::cmp_f32(self.dist, other.dist) == std::cmp::Ordering::Equal
+    }
 }
 
 impl Eq for HeapEntry {}
@@ -107,10 +112,8 @@ impl PartialOrd for HeapEntry {
 
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Max-heap by distance (NaN treated as largest).
-        self.dist
-            .partial_cmp(&other.dist)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        // Max-heap by distance (NaN treated as largest so it is evicted first).
+        nodedb_types::numeric_cmp::cmp_f32(self.dist, other.dist)
     }
 }
 
@@ -188,7 +191,9 @@ where
         let should_insert = coarse_heap.len() < pool_size
             || coarse_heap
                 .peek()
-                .map(|worst| d < worst.dist)
+                .map(|worst| {
+                    nodedb_types::numeric_cmp::cmp_f32(d, worst.dist) == std::cmp::Ordering::Less
+                })
                 .unwrap_or(true);
 
         if should_insert {
@@ -221,7 +226,7 @@ where
         })
         .collect();
 
-    reranked.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    reranked.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
     reranked.truncate(options.k);
     Ok(reranked)
 }
@@ -318,7 +323,8 @@ mod tests {
             k: 10,
         };
 
-        let results = matryoshka_search(candidates, &query, &opts, DistanceMetric::L2).unwrap();
+        let results =
+            matryoshka_search(candidates.into_iter(), &query, &opts, DistanceMetric::L2).unwrap();
         assert_eq!(results.len(), 10, "expected exactly k=10 results");
     }
 
@@ -333,7 +339,7 @@ mod tests {
             .enumerate()
             .map(|(i, v)| (i as u32, distance(&query, v.as_slice(), DistanceMetric::L2)))
             .collect();
-        direct.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        direct.sort_unstable_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
         direct.truncate(10);
 
         // Matryoshka with coarse_dim == full_dim — no truncation effect.
@@ -421,5 +427,29 @@ mod tests {
             .map(|(i, v)| (i as u32, v.as_slice()));
         let results = matryoshka_search(candidates, &query, &opts, DistanceMetric::L2).unwrap();
         assert_eq!(results.len(), 3);
+    }
+
+    #[test]
+    fn nan_candidate_at_heap_root_does_not_block_finite_candidates() {
+        let query = vec![0.0_f32; 8];
+        let nan_vec = vec![f32::NAN; 8];
+        let far_vec = vec![2.0_f32; 8];
+        let near_vec = vec![0.5_f32; 8];
+        let candidates = [
+            (0_u32, nan_vec.as_slice()),
+            (1_u32, far_vec.as_slice()),
+            (2_u32, near_vec.as_slice()),
+        ];
+        let opts = MatryoshkaSearchOptions {
+            coarse_dim: 4,
+            full_dim: 8,
+            oversample: 1,
+            k: 1,
+        };
+        let results =
+            matryoshka_search(candidates.into_iter(), &query, &opts, DistanceMetric::L2).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, 2);
+        assert!(results[0].1.is_finite());
     }
 }

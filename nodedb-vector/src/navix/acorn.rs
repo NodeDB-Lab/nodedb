@@ -117,7 +117,7 @@ mod inner {
                     continue;
                 }
                 if let Some(d) = index.dist_to_node(probe, nb, metric)
-                    && d < current_dist
+                    && nodedb_types::numeric_cmp::cmp_f32(d, current_dist).is_lt()
                 {
                     current_dist = d;
                     current = nb;
@@ -199,17 +199,11 @@ mod inner {
 
         if results.len() > k {
             results.select_nth_unstable_by(k, |a, b| {
-                a.distance
-                    .partial_cmp(&b.distance)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance)
             });
             results.truncate(k);
         }
-        results.sort_by(|a, b| {
-            a.distance
-                .partial_cmp(&b.distance)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        results.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
         results
     }
 
@@ -364,6 +358,27 @@ mod inner {
                 let res = acorn_search(&idx, &vectors[7], &opts, DistanceMetric::L2).unwrap();
                 assert!(res.is_empty(), "brute={brute}: got {res:?}");
             }
+        }
+
+        /// The entry point has a NaN distance. The descent still walks to the
+        /// nearest node behind it.
+        #[test]
+        fn the_descent_leaves_a_nan_entry_point() {
+            use crate::hnsw::graph::{Node, NodeStorage};
+            let node = |x: f32, nbrs: Vec<u32>| Node {
+                storage: NodeStorage::F32(vec![x, 0.0, 0.0]),
+                neighbors: vec![nbrs],
+                deleted: false,
+            };
+            let mut idx = build_index(0);
+            idx.nodes = vec![
+                node(f32::NAN, vec![1]),
+                node(10.0, vec![2]),
+                node(0.5, vec![]),
+            ];
+            let probe = Probe::F32(&[0.0, 0.0, 0.0]);
+            let found = greedy_descent_layer(&idx, &probe, 0, 0, DistanceMetric::L2);
+            assert_eq!(found.id, 2);
         }
     }
 }

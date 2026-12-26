@@ -31,7 +31,7 @@ fn assign(vectors: &[Vec<f32>], centroids: &[Vec<f32>]) -> Vec<usize> {
                 .iter()
                 .enumerate()
                 .map(|(i, c)| (i, scalar_distance(v, c, DistanceMetric::L2)))
-                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .min_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1))
                 .map(|(i, _)| i)
                 .unwrap_or(0)
         })
@@ -51,7 +51,7 @@ fn min_dist_to_centroids(v: &[f32], centroids: &[Vec<f32>]) -> f32 {
     centroids
         .iter()
         .map(|c| scalar_distance(v, c, DistanceMetric::L2))
-        .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .min_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(*a, *b))
         .unwrap_or(f32::INFINITY)
 }
 
@@ -105,7 +105,8 @@ fn recompute(
         let farthest = vectors
             .iter()
             .map(|v| (v, min_dist_to_centroids(v, seed_pool)))
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            // Swapped args invert `cmp_f32_desc` so `max_by` picks the largest finite distance and excludes NaN.
+            .max_by(|a, b| nodedb_types::numeric_cmp::cmp_f32_desc(b.1, a.1))
             .map(|(v, _)| v.clone());
         if let Some(v) = farthest {
             sums[c_idx] = v;
@@ -235,9 +236,7 @@ impl PlaidPruner {
                             .iter()
                             .enumerate()
                             .map(|(i, c)| (i as u16, scalar_distance(v, c, DistanceMetric::L2)))
-                            .min_by(|a, b| {
-                                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
-                            })
+                            .min_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1))
                             .map(|(i, _)| i)
                             .unwrap_or(0)
                     })
@@ -281,7 +280,7 @@ impl PlaidPruner {
                     .iter()
                     .enumerate()
                     .map(|(i, c)| (i as u16, scalar_distance(v, c, DistanceMetric::L2)))
-                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .min_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1))
                     .map(|(id, _)| id)
             })
             .collect();

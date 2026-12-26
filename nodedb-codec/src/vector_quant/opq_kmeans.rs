@@ -71,9 +71,10 @@ pub fn lloyd(
         for (i, p) in points.iter().enumerate() {
             let best = (0..k)
                 .min_by(|&a, &b| {
-                    l2_sq(p, &centroids[a])
-                        .partial_cmp(&l2_sq(p, &centroids[b]))
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    let da = l2_sq(p, &centroids[a]);
+                    let db = l2_sq(p, &centroids[b]);
+                    da.partial_cmp(&db)
+                        .unwrap_or_else(|| da.is_nan().cmp(&db.is_nan()))
                 })
                 .unwrap_or(0);
             if assignments[i] != best {

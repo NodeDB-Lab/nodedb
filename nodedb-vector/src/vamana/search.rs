@@ -37,10 +37,17 @@ pub struct BeamSearchResult {
 }
 
 /// Ordered wrapper for the priority queues inside beam-search.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Candidate {
     dist: f32,
     idx: u32,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        nodedb_types::numeric_cmp::cmp_f32(other.dist, self.dist) == std::cmp::Ordering::Equal
+            && other.idx == self.idx
+    }
 }
 
 impl Eq for Candidate {}
@@ -53,12 +60,8 @@ impl PartialOrd for Candidate {
 
 impl Ord for Candidate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Min-heap by distance; break ties by index for determinism.
-        other
-            .dist
-            .partial_cmp(&self.dist)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(other.idx.cmp(&self.idx))
+        // Min-heap by distance (NaN pops last); break ties by index for determinism.
+        nodedb_types::numeric_cmp::cmp_f32(other.dist, self.dist).then(other.idx.cmp(&self.idx))
     }
 }
 
@@ -146,7 +149,8 @@ where
         // Prune: if the current candidate is worse than our l-th result, stop.
         if result.len() >= l
             && let Some(worst) = result.peek()
-            && current.dist > worst.0.dist
+            && nodedb_types::numeric_cmp::cmp_f32(current.dist, worst.0.dist)
+                == std::cmp::Ordering::Greater
         {
             break;
         }
@@ -184,11 +188,7 @@ where
 
     // Collect, sort ascending, take k.
     let mut out: Vec<Candidate> = result.into_iter().map(|r| r.0).collect();
-    out.sort_by(|a, b| {
-        a.dist
-            .partial_cmp(&b.dist)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    out.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.dist, b.dist));
     out.truncate(k);
 
     Ok(out
@@ -257,11 +257,7 @@ pub fn rerank<F: NodeFetcher>(
         });
     }
 
-    reranked.sort_by(|a, b| {
-        a.distance
-            .partial_cmp(&b.distance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    reranked.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
     reranked.truncate(k);
     Ok(reranked)
 }
@@ -384,5 +380,28 @@ mod tests {
             beam_search(&graph, &query, &codec, &quantized[..5], &mut fetcher, 3, 8),
             Err(VectorError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn beam_search_breaks_when_frontier_is_nan_and_result_set_is_full() {
+        let codec = L2Codec;
+        let vecs = vec![vec![1.0], vec![f32::NAN], vec![0.0]];
+        let quantized: Vec<L2Quantized> = vecs.iter().map(|v| codec.encode(v)).collect();
+        let mut graph = VamanaGraph::new(1, 2, 1.2);
+        for id in 0..3u64 {
+            graph.add_node(id);
+        }
+        // Entry 0 (dist 1.0) -> 1 (NaN) -> 2 (dist 0.0). With l=1, popping NaN node 1
+        // must hit the break gate before expanding node 1 to discover node 2.
+        graph.set_neighbors(0, vec![1]);
+        graph.set_neighbors(1, vec![2]);
+        let mut fetcher = InMemoryFetcher::new(1, vecs);
+        let query = codec.prepare_query(&[0.0]);
+        let out = beam_search(&graph, &query, &codec, &quantized, &mut fetcher, 1, 1).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].id, 0,
+            "beam_search must break at NaN frontier rather than expanding to node 2"
+        );
     }
 }

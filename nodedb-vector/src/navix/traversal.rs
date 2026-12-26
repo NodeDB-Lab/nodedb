@@ -142,17 +142,11 @@ fn brute_force_on_allowed(
 
     if results.len() > k {
         results.select_nth_unstable_by(k, |a, b| {
-            a.distance
-                .partial_cmp(&b.distance)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance)
         });
         results.truncate(k);
     }
-    results.sort_by(|a, b| {
-        a.distance
-            .partial_cmp(&b.distance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    results.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.distance, b.distance));
     results
 }
 
@@ -300,7 +294,7 @@ fn expand_directed(args: ExpandArgs<'_>) {
         let admit = admitted(index, allowed, nb);
         if admit
             && let Some(d) = d
-            && best_allowed.is_none_or(|(_, bd)| d < bd)
+            && best_allowed.is_none_or(|(_, bd)| nodedb_types::numeric_cmp::cmp_f32(d, bd).is_lt())
         {
             best_allowed = Some((nb, d));
         }
@@ -487,7 +481,7 @@ mod tests {
                 (id, d)
             })
             .collect();
-        manual.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        manual.sort_by(|a, b| nodedb_types::numeric_cmp::cmp_f32(a.1, b.1));
 
         assert_eq!(res.len(), manual.len().min(opts.k));
         for (r, (mid, _)) in res.iter().zip(manual.iter()) {
@@ -675,5 +669,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The first allowed neighbour has a NaN distance. The directed step
+    /// expands the nearest neighbour, not that one.
+    #[test]
+    fn a_directed_step_expands_past_a_nan_neighbour() {
+        use crate::hnsw::graph::{Node, NodeStorage};
+        let node = |x: f32, nbrs: Vec<u32>| Node {
+            storage: NodeStorage::F32(vec![x, 0.0, 0.0]),
+            neighbors: vec![nbrs],
+            deleted: false,
+        };
+        let mut idx = build_index(0);
+        idx.nodes = vec![
+            node(1.0, vec![1, 2]),
+            node(f32::NAN, vec![3]),
+            node(0.5, vec![4]),
+            node(9.0, vec![]),
+            node(0.1, vec![]),
+        ];
+        let mut visited = HashSet::from([0]);
+        let mut beam = Beam::new(8);
+        expand_directed(ExpandArgs {
+            index: &idx,
+            probe: &Probe::F32(&[0.0, 0.0, 0.0]),
+            neighbors_1hop: &[1, 2],
+            allowed: &all_allowed(5),
+            metric: DistanceMetric::L2,
+            visited: &mut visited,
+            beam: &mut beam,
+        });
+        let ids: Vec<u32> = beam.into_sorted().iter().map(|c| c.id).collect();
+        assert_eq!(ids, [4, 2, 1]);
     }
 }
