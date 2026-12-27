@@ -171,6 +171,21 @@ impl SparseEngine {
         predicate: &dyn Fn(&StorageKey, &[u8]) -> bool,
         stop: &dyn Fn() -> bool,
     ) -> crate::Result<Vec<VersionedRow>> {
+        self.versioned_scan_all_budgeted(params, 0, predicate, stop)
+    }
+
+    /// [`Self::versioned_scan_all`] with an early-stopping byte budget.
+    ///
+    /// When `budget_bytes != 0`, each admitted version charges
+    /// `body.len() + 8` bytes; exceeding `budget_bytes` immediately stops the
+    /// scan and returns `ResourcesExhausted`.
+    pub fn versioned_scan_all_budgeted(
+        &self,
+        params: VersionedScanParams<'_>,
+        budget_bytes: usize,
+        predicate: &dyn Fn(&StorageKey, &[u8]) -> bool,
+        stop: &dyn Fn() -> bool,
+    ) -> crate::Result<Vec<VersionedRow>> {
         let VersionedScanParams {
             database_id,
             tenant,
@@ -190,6 +205,7 @@ impl SparseEngine {
             .map_err(|e| redb_err("range", e))?;
 
         let mut all: Vec<VersionedRow> = Vec::new();
+        let mut used_bytes: usize = 0;
         // The newest live version seen so far, with its document: a
         // document's versions are contiguous and ascend by system time, so
         // a delete version closes the live version before it.
@@ -248,6 +264,14 @@ impl SparseEngine {
             // below counts only matching versions, never raw scanned rows.
             if !predicate(&doc_id, &body) {
                 continue;
+            }
+            if budget_bytes != 0 {
+                used_bytes = used_bytes.saturating_add(body.len().saturating_add(8));
+                if used_bytes > budget_bytes {
+                    return Err(crate::Error::DataPlane(
+                        crate::bridge::envelope::ErrorCode::ResourcesExhausted,
+                    ));
+                }
             }
             all.push(VersionedRow {
                 doc_id,

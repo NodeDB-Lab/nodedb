@@ -189,7 +189,8 @@ impl CoreLoop {
                             )
                         })
                 };
-                let raw = self.sparse.versioned_scan_all(
+                let audit_budget = if keep == usize::MAX { budget_bytes } else { 0 };
+                let raw = self.sparse.versioned_scan_all_budgeted(
                     crate::engine::sparse::btree_versioned::VersionedScanParams {
                         database_id,
                         tenant: tid,
@@ -198,10 +199,12 @@ impl CoreLoop {
                         valid_at_ms: *valid_at_ms,
                         limit: keep,
                     },
+                    audit_budget,
                     &predicate,
                     &stop,
                 )?;
                 let raw = held.finish::<_, crate::Error>(raw)?;
+                let mut budget = scan_budget::RowBudget::new(audit_budget);
                 let mut rows: Vec<(StorageKey, Vec<u8>)> = Vec::with_capacity(raw.len());
                 for row in raw {
                     // A sidecar version renders to its values and the vector
@@ -237,6 +240,9 @@ impl CoreLoop {
                         row.valid_from_ms,
                         row.valid_until_ms,
                     )?;
+                    budget
+                        .charge(with_ts.len().saturating_add(scan_budget::KEY_BYTES))
+                        .map_err(crate::Error::DataPlane)?;
                     rows.push((row.doc_id, with_ts));
                 }
                 // Inside a transaction its staged puts follow as the newest
@@ -266,6 +272,7 @@ impl CoreLoop {
                         Some(schema) => strict_audit_body(body, schema),
                         None => Ok(body.to_vec()),
                     };
+                    let before_staged = rows.len();
                     self.append_staged_audit_versions(
                         super::audit_staged::StagedAuditRead {
                             txn_id,
@@ -277,12 +284,7 @@ impl CoreLoop {
                         &mut rows,
                     )?;
                     staged_held.finish::<_, crate::Error>(())?;
-                }
-                // The audit read sorts every version before its cut, so the
-                // budget bounds the rows it keeps after the cut.
-                if keep == usize::MAX {
-                    let mut budget = scan_budget::RowBudget::new(budget_bytes);
-                    for (_, body) in &rows {
+                    for (_, body) in &rows[before_staged..] {
                         budget
                             .charge(body.len().saturating_add(scan_budget::KEY_BYTES))
                             .map_err(crate::Error::DataPlane)?;

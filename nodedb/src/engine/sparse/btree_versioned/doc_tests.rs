@@ -533,3 +533,50 @@ fn latest_version_in_writer_includes_pending_put_delete_and_abort() {
             .is_none()
     );
 }
+
+/// The version that passes the byte budget ends the walk: no version after it
+/// is read.
+#[test]
+fn a_budgeted_scan_stops_at_the_version_over_the_budget() {
+    let (e, _d) = open_temp();
+    for id in 1..=20 {
+        put(&e, "c", id, 100, b"body");
+    }
+    let visited = std::cell::Cell::new(0usize);
+    let scan = |budget_bytes: usize| {
+        visited.set(0);
+        e.versioned_scan_all_budgeted(
+            VersionedScanParams {
+                database_id: 1,
+                tenant: 1,
+                coll: "c",
+                sys_cutoff: None,
+                valid_at_ms: None,
+                limit: 100,
+            },
+            budget_bytes,
+            &|_: &StorageKey, _: &[u8]| {
+                visited.set(visited.get() + 1);
+                true
+            },
+            &crate::engine::sparse::scan_stop::never_stop,
+        )
+    };
+
+    // Each version charges its 4 body bytes and 8 more.
+    let refused = scan(30);
+    assert!(
+        matches!(
+            refused,
+            Err(crate::Error::DataPlane(
+                crate::bridge::envelope::ErrorCode::ResourcesExhausted
+            ))
+        ),
+        "{:?}",
+        refused.map(|rows| rows.len())
+    );
+    assert_eq!(visited.get(), 3, "the third version passes 30 bytes");
+
+    assert_eq!(scan(20 * 12).expect("fits the budget").len(), 20);
+    assert_eq!(scan(0).expect("no budget").len(), 20);
+}

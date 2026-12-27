@@ -140,3 +140,38 @@ fn an_all_versions_read_renders_sidecar_versions() {
     assert_eq!(row.get("owner"), Some(&Value::String("a".into())));
     assert!(row.contains_key("_ts_system"), "{row:?}");
 }
+
+#[test]
+fn an_all_versions_scan_over_the_byte_budget_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+    register_and_seed(&mut core);
+    core.query_tuning.max_scan_result_bytes = 1;
+
+    let task = make_default_task();
+    let err = core
+        .document_scan_fetch(
+            &task,
+            TID,
+            DocFetchParams {
+                collection: COLLECTION,
+                mode: &DocScanMode::AllVersions { valid_at_ms: None },
+                limit: usize::MAX,
+                offset: 0,
+                rls_predicates: &[],
+                filter_predicates: &[],
+                strict_schema: None,
+                full_fetch: false,
+                prefilter: None,
+            },
+        )
+        .err()
+        .expect("1-byte budget must fail AllVersions scan");
+    assert!(
+        matches!(
+            err,
+            crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::ResourcesExhausted)
+        ),
+        "expected ResourcesExhausted, got {err:?}"
+    );
+}
