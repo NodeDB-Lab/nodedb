@@ -162,7 +162,7 @@ fn route_single_collection(
                 Some(name) => {
                     vshard_for_collection(CollectionKey::from_qualified_str(database_id, name)?)
                 }
-                None => 0,
+                None => unnamed_vshard(&plan),
             };
             let decision = resolve_decision(vshard_id, local_node_id, Some(routing), None);
             Ok(vec![TaskRoute {
@@ -313,16 +313,44 @@ pub fn is_task_vshard_scoped(plan: &PhysicalPlan) -> bool {
 ///
 /// The plan carries the database-qualified name. It is de-qualified into the
 /// canonical key before hashing, so the route matches the vShard every other
-/// path homes the collection to. Falls back to vShard 0 for plans that have
-/// no named collection (Meta ops).
+/// path homes the collection to. A plan with no named collection takes
+/// [`unnamed_vshard`].
 fn primary_vshard(plan: &PhysicalPlan, database_id: DatabaseId) -> Result<u32> {
     match home_collection(plan) {
         Some(name) => Ok(vshard_for_collection(CollectionKey::from_qualified_str(
             database_id,
             &name,
         )?)),
-        None => Ok(0),
+        None => Ok(unnamed_vshard(plan)),
     }
+}
+
+/// The vShard of a plan that names no collection: the home of the edge it
+/// reads, else vShard 0.
+fn unnamed_vshard(plan: &PhysicalPlan) -> u32 {
+    edge_home(plan).map_or(0, VShardId::as_u32)
+}
+
+/// The vShard that homes the one edge `plan` reads: the source endpoint's.
+///
+/// The decision pass of a governed edge delete reads one stored edge. A core
+/// that does not hold the edge answers that the policy refuses it, so the pass
+/// runs on the owning core alone.
+fn edge_home(plan: &PhysicalPlan) -> Option<VShardId> {
+    use nodedb_physical::physical_plan::GraphOp;
+    let PhysicalPlan::Graph(GraphOp::ResolveEdgeDelete(delete)) = plan else {
+        return None;
+    };
+    match &**delete {
+        GraphOp::EdgeDelete { src_id, .. } => Some(VShardId::from_key(src_id.as_bytes())),
+        _ => None,
+    }
+}
+
+/// Whether the node that receives `plan` runs it on the one core of the
+/// route's vShard. Any other plan runs on every core of that node.
+pub fn runs_on_route_vshard(plan: &PhysicalPlan) -> bool {
+    is_task_vshard_scoped(plan) || edge_home(plan).is_some()
 }
 
 #[cfg(test)]

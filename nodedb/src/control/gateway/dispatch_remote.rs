@@ -249,13 +249,14 @@ pub(super) async fn dispatch_remote(
 /// The vShard a remote receiver must run `plan` on, or `None` when the plan
 /// fans across the receiver's local cores.
 ///
-/// A transaction meta-op names no collection, so only the route's own vShard
-/// can pick the core that holds the transaction's staging overlay.
+/// A transaction meta-op and the decision pass of an edge delete name no
+/// collection, so only the route's own vShard can pick the core that holds the
+/// transaction's staging overlay or the edge.
 pub(super) fn scoped_vshard(
     plan: &nodedb_physical::physical_plan::PhysicalPlan,
     vshard_id: u64,
 ) -> Result<Option<VShardId>, Error> {
-    if !super::router::is_task_vshard_scoped(plan) {
+    if !super::router::runs_on_route_vshard(plan) {
         return Ok(None);
     }
     let raw = u32::try_from(vshard_id)

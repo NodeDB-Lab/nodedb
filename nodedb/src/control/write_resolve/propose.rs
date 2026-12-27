@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response, Status};
 use crate::control::gateway::core::QueryContext;
+use crate::control::planner::calvin::is_sequenced_graph_write;
 use crate::control::server::dispatch_utils::{ReadPlacement, read_placement};
 use crate::control::state::SharedState;
 use crate::control::wal_replication::{
@@ -28,7 +29,8 @@ pub(super) enum ProposeOutcome {
 /// Propose `plan` — a resolved write — through the live Raft proposer and
 /// await commit + apply. The entry carries `user_roles`. On a node that
 /// holds no replica of the group, the gateway routes `plan` to the group's
-/// leader, which proposes it.
+/// leader, which proposes it. An edge write runs as a Calvin transaction, which
+/// each node submits itself.
 pub(super) async fn propose_resolved(
     state: &SharedState,
     ctx: WriteResolveContext,
@@ -38,10 +40,12 @@ pub(super) async fn propose_resolved(
     user_roles: &[String],
 ) -> crate::Result<ProposeOutcome> {
     // A node that holds no replica of the group cannot propose to it.
-    if matches!(
-        read_placement(state, vshard_id, None)?,
-        ReadPlacement::Owner
-    ) {
+    if !is_sequenced_graph_write(&plan)
+        && matches!(
+            read_placement(state, vshard_id, None)?,
+            ReadPlacement::Owner
+        )
+    {
         return propose_on_owner(state, ctx, plan, user_roles).await;
     }
     let proposer = state.async_raft_proposer()?;

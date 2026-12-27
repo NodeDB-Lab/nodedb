@@ -9,7 +9,7 @@
 //! across all local cores.
 
 use crate::bridge::envelope::PhysicalPlan;
-use crate::control::gateway::router::is_task_vshard_scoped;
+use crate::control::gateway::router::runs_on_route_vshard;
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId, TraceId, TxnId, VShardId};
 
@@ -34,7 +34,7 @@ fn route_received_plan(
     plan: &PhysicalPlan,
     scoped_vshard: Option<VShardId>,
 ) -> crate::Result<ReceivedRoute> {
-    match (is_task_vshard_scoped(plan), scoped_vshard) {
+    match (runs_on_route_vshard(plan), scoped_vshard) {
         (true, Some(vshard_id)) => Ok(ReceivedRoute::OwningCore(vshard_id)),
         (false, None) => Ok(ReceivedRoute::AllCores),
         (true, None) => Err(crate::Error::Internal {
