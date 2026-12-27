@@ -41,11 +41,12 @@ impl CollectionQuiesce {
 /// future so we don't race against a notification that fires between
 /// check and await.
 pub struct WaitDrain {
+    // Declared first, so it drops while `registry` still owns its `Notify`.
+    notified: Option<Pin<Box<tokio::sync::futures::Notified<'static>>>>,
     registry: Arc<CollectionQuiesce>,
     database_id: u64,
     tenant_id: u64,
     collection: String,
-    notified: Option<Pin<Box<tokio::sync::futures::Notified<'static>>>>,
 }
 
 // Safety: Notified borrows from the Notify inside `registry` (Arc).
