@@ -49,3 +49,19 @@ fn set_list_refuses_what_it_does_not_understand() {
         assert!(parse_set_list(list).is_err(), "'{list}' must be refused");
     }
 }
+
+#[test]
+fn a_memory_change_refuses_a_row_with_another_module() {
+    let checked = wasm_function("checked".into());
+    let mut row = checked.clone();
+    row.owner = "ben".into();
+    assert!(refuse_other_module(&row, &checked).is_ok());
+
+    let uploaded = wasm_function("uploaded".into());
+    let mut replaced = checked.clone();
+    replaced.return_type = "TEXT".into();
+    for row in [uploaded, replaced] {
+        let refused = refuse_other_module(&row, &checked).expect_err("another module");
+        assert_eq!(refused.sqlstate, "40001");
+    }
+}

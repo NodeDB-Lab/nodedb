@@ -63,6 +63,29 @@ pub async fn propose_catalog_batch_async(
     propose_catalog_batch_checked_async(shared, plan, std::future::ready(Ok(()))).await
 }
 
+/// Propose `entry` when `check` passes on the catalog it is proposed over.
+///
+/// `check` runs under the DDL preparation lock and lease, so no other
+/// definition commits between it and the entry. A statement that did slow work
+/// after it read the catalog repeats its check here. The inner error is the
+/// refusal of `check`: nothing was proposed.
+pub async fn propose_checked_entry_async<E>(
+    shared: &SharedState,
+    entry: CatalogEntry,
+    check: impl FnOnce(&SystemCatalog) -> Result<(), E>,
+) -> crate::Result<Result<(), E>> {
+    let mut refused = None;
+    propose_catalog_batch_async(shared, |catalog| {
+        if let Err(error) = check(catalog) {
+            refused = Some(error);
+            return Ok(Vec::new());
+        }
+        Ok(vec![entry])
+    })
+    .await?;
+    Ok(refused.map_or(Ok(()), Err))
+}
+
 /// [`propose_catalog_batch_async`] with a `check` of the collections' rows.
 ///
 /// `check` runs after every descriptor the batch changes has drained and

@@ -2,15 +2,17 @@
 
 //! `ALTER FUNCTION ... OWNER TO` DDL handler.
 //!
-//! The catalog path (`propose_and_apply_async` for both OWNER TO and SET
+//! The catalog path (`propose_rewrite` for both OWNER TO and SET
 //! (FUEL/MEMORY), plus the `audit_record` calls) runs here. The result is the
 //! protocol-neutral [`DdlResult`] / [`DdlError`].
 
+use nodedb_types::error::sqlstate;
+
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::planner::wasm::store::attach_module;
-use crate::control::planner::wasm::validate::check_function;
+use crate::control::planner::wasm::validate::{check_function, same_contract};
 use crate::control::planner::wasm::{WasmConfig, limits::WasmLimits, limits::parse_limits};
-use crate::control::security::catalog::{StoredFunction, SystemCatalog};
+use crate::control::security::catalog::{FunctionLanguage, StoredFunction, SystemCatalog};
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
@@ -113,28 +115,8 @@ async fn alter_function_limits(
     let tenant_id = identity.tenant_id.as_u64();
 
     let limits = parse_set_list(&parts[4..].join(" "))?;
-    if limits.memory.is_some() {
-        let catalog = state.credentials.catalog();
-        let mut preview = catalog
-            .get_function_in_database(database_id, tenant_id, name)
-            .map_err(|e| DdlError::from_error(&e))?
-            .ok_or_else(|| DdlError::new("42883", format!("function '{name}' does not exist")))?;
-        if preview.language != crate::control::security::catalog::FunctionLanguage::Wasm {
-            return Err(DdlError::new(
-                "0A000",
-                format!("function '{name}' is not a WASM function: FUEL and MEMORY do not apply"),
-            ));
-        }
-        preview.wasm_fuel = limits.fuel.unwrap_or(preview.wasm_fuel);
-        preview.wasm_memory = limits.memory.unwrap_or(preview.wasm_memory);
-        attach_wasm_payload_for_reproposal(&mut preview, catalog)?;
-        // The module's first memory size fits the new limit.
-        check_function(&preview)
-            .await
-            .map_err(|e| DdlError::from_error(&e))?;
-    }
-    let func = rewrite_function(state, database_id, tenant_id, name, |func, catalog| {
-        if func.language != crate::control::security::catalog::FunctionLanguage::Wasm {
+    let set_limits = |func: &mut StoredFunction| {
+        if func.language != FunctionLanguage::Wasm {
             return Err(DdlError::new(
                 "0A000",
                 format!("function '{name}' is not a WASM function: FUEL and MEMORY do not apply"),
@@ -142,6 +124,27 @@ async fn alter_function_limits(
         }
         func.wasm_fuel = limits.fuel.unwrap_or(func.wasm_fuel);
         func.wasm_memory = limits.memory.unwrap_or(func.wasm_memory);
+        Ok(())
+    };
+    // The module's first memory size must fit the new limit. Compiling is
+    // slow, so the check runs before the lock, on the row as it is now.
+    let checked = match limits.memory {
+        Some(_) => {
+            let mut func = read_function(state, database_id, tenant_id, name)?;
+            set_limits(&mut func)?;
+            attach_wasm_payload_for_reproposal(&mut func, state.credentials.catalog())?;
+            check_function(&func)
+                .await
+                .map_err(|e| DdlError::from_error(&e))?;
+            Some(func)
+        }
+        None => None,
+    };
+    let func = rewrite_function(state, database_id, tenant_id, name, |func, catalog| {
+        set_limits(func)?;
+        if let Some(checked) = &checked {
+            refuse_other_module(func, checked)?;
+        }
         attach_wasm_payload_for_reproposal(func, catalog)
     })
     .await?;
@@ -157,6 +160,35 @@ async fn alter_function_limits(
     );
 
     Ok(status("ALTER FUNCTION"))
+}
+
+/// Refuse when `row` no longer holds the module and the declaration that were
+/// checked. The statement answers `40001`, and a retry checks again.
+fn refuse_other_module(row: &StoredFunction, checked: &StoredFunction) -> Result<(), DdlError> {
+    if row.wasm_hash == checked.wasm_hash && same_contract(row, checked) {
+        return Ok(());
+    }
+    Err(DdlError::new(
+        sqlstate::SERIALIZATION_FAILURE,
+        format!(
+            "function '{}' changed while this statement ran; run it again",
+            checked.name
+        ),
+    ))
+}
+
+fn read_function(
+    state: &SharedState,
+    database_id: crate::types::DatabaseId,
+    tenant_id: u64,
+    name: &str,
+) -> Result<StoredFunction, DdlError> {
+    state
+        .credentials
+        .catalog()
+        .get_function_in_database(database_id, tenant_id, name)
+        .map_err(|e| DdlError::from_error(&e))?
+        .ok_or_else(|| DdlError::new("42883", format!("function '{name}' does not exist")))
 }
 
 /// Rewrite the function `name` from the row read under the lock.

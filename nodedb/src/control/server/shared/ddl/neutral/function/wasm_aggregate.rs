@@ -15,9 +15,8 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
-use super::create::propose_function;
 use super::parse::{find_matching_paren, parse_parameters, validate_identifier};
-use super::replace::{FunctionKind, FunctionName, check_create};
+use super::replace::{FunctionKind, FunctionName, check_create, propose_created};
 use super::wasm_create::parse_wasm_with;
 
 /// Handle `CREATE [OR REPLACE] AGGREGATE FUNCTION <name>(<input_type>)
@@ -88,7 +87,7 @@ pub async fn create_wasm_aggregate(
         .await
         .map_err(|e| DdlError::from_error(&e))?;
 
-    propose_function(state, database_id, &stored, parsed.or_replace).await?;
+    propose_created(state, &stored, parsed.or_replace).await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
