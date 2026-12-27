@@ -179,7 +179,12 @@ impl StatsStore {
             detail: format!("open write txn: {e}"),
         })?;
         {
-            let _ = write_txn.open_table(COLUMN_STATS);
+            write_txn
+                .open_table(COLUMN_STATS)
+                .map_err(|e| crate::Error::Storage {
+                    engine: "stats".into(),
+                    detail: format!("open table: {e}"),
+                })?;
         }
         write_txn.commit().map_err(|e| crate::Error::Storage {
             engine: "stats".into(),
