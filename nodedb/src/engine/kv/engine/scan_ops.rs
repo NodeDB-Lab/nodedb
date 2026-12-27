@@ -6,6 +6,8 @@
 
 use std::convert::Infallible;
 
+use nodedb_types::Surrogate;
+
 use super::{KvEngine, ScanResult};
 use crate::engine::kv::engine_helpers::table_key;
 use crate::engine::kv::scan::{KvScanParams, matches_pattern_pub};
@@ -28,7 +30,7 @@ impl KvEngine {
     /// complete. The rows are the ones [`Self::scan_visit`] visits.
     pub fn scan(&self, params: KvScanParams<'_>) -> ScanResult {
         let mut rows = Vec::new();
-        let next = self.scan_visit(params, |key, value| -> Result<bool, Infallible> {
+        let next = self.scan_visit(params, |key, value, _| -> Result<bool, Infallible> {
             rows.push((key.to_vec(), value.to_vec()));
             Ok(true)
         });
@@ -48,14 +50,14 @@ impl KvEngine {
     where
         F: FnMut(&[u8], &[u8]) -> crate::Result<()>,
     {
-        self.scan_visit(params, |key, value| f(key, value).map(|()| true))
+        self.scan_visit(params, |key, value, _| f(key, value).map(|()| true))
             .map(|_next_cursor| ())
     }
 
     /// Visit the visible rows of a scan one at a time, and stop once `f`
     /// keeps `params.count` of them.
     ///
-    /// `f(key, value)` answers whether it keeps the row. A row it refuses
+    /// `f(key, value, surrogate)` answers whether it keeps the row. A row it refuses
     /// does not count toward `params.count`, so a caller that filters inside
     /// `f` stops after `count` matching rows. A row above
     /// `params.surrogate_ceiling` is never passed to `f`.
@@ -68,7 +70,7 @@ impl KvEngine {
     /// `Err` from `f` stops the walk and comes back unchanged.
     pub fn scan_visit<E, F>(&self, params: KvScanParams<'_>, mut f: F) -> Result<Vec<u8>, E>
     where
-        F: FnMut(&[u8], &[u8]) -> Result<bool, E>,
+        F: FnMut(&[u8], &[u8], Surrogate) -> Result<bool, E>,
     {
         let KvScanParams {
             database_id,
@@ -115,7 +117,7 @@ impl KvEngine {
                 if let Some((val, surrogate)) = table.get_with_surrogate(pk, now_ms)
                     && (match_pattern.is_none() || matches_pattern_pub(pk, match_pattern))
                     && surrogate_visible(surrogate.as_u32())
-                    && f(pk, val)?
+                    && f(pk, val, surrogate)?
                 {
                     kept += 1;
                 }
@@ -135,7 +137,7 @@ impl KvEngine {
         let next_cursor_idx =
             table.visit_with_surrogate(cursor_idx, count, now_ms, match_pattern, |k, v, s| {
                 if surrogate_visible(s.as_u32()) {
-                    f(k, v)
+                    f(k, v, s)
                 } else {
                     Ok(false)
                 }

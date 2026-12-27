@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 
+use nodedb_types::Surrogate;
 use nodedb_types::value::Value;
 
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -53,6 +54,17 @@ impl CoreLoop {
         &mut self,
         task: &ExecutionTask,
         params: ColumnarScanParams<'_>,
+    ) -> Response {
+        self.execute_columnar_scan_naming(task, params, None)
+    }
+
+    /// [`Self::execute_columnar_scan`], appending to `surrogates` the stored
+    /// surrogate of each row the response holds, in row order.
+    pub(in crate::data::executor) fn execute_columnar_scan_naming(
+        &mut self,
+        task: &ExecutionTask,
+        params: ColumnarScanParams<'_>,
+        surrogates: Option<&mut Vec<Option<Surrogate>>>,
     ) -> Response {
         let crs = self.crs_context();
         let ColumnarScanParams {
@@ -388,6 +400,10 @@ impl CoreLoop {
         // yet, so stopping here costs the client only the error.
         if !sort_keys.is_empty() && deadline.expired_now() {
             return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
+
+        if let Some(surrogates) = surrogates {
+            surrogates.extend(matched.iter().take(limit).map(|(s, _, _)| *s));
         }
 
         let results: Vec<Value> = matched

@@ -65,16 +65,21 @@ impl CoreLoop {
 
         // Materialize cross-engine prefilter sub-plan (e.g. ARRAY_SLICE
         // → surrogate bitmap) and intersect with any pre-existing
-        // `filter_bitmap`. The sub-plan emits document-shaped rows whose
-        // `id` is the cell's surrogate as 8-char zero-padded lowercase
-        // hex; `collect_surrogates` decodes that back into surrogate IDs.
+        // `filter_bitmap`. `run_bitmap_subplan` names the surrogates of the
+        // sub-plan's rows.
         // A failing sub-plan fails the search: an empty bitmap would admit no
         // candidate and silently answer with zero rows.
+        // This bitmap is a predicate, so ids that yield none fail the search.
         let inline_bitmap = match inline_prefilter_plan
             .map(|sub_plan| {
                 crate::data::executor::dispatch::bitmap::hashjoin_inline::run_bitmap_subplan(
                     self, task, sub_plan,
-                )
+                )?
+                .ok_or_else(|| {
+                    crate::Error::DataPlane(ErrorCode::Internal {
+                        detail: "prefilter sub-plan rows name no surrogate".into(),
+                    })
+                })
             })
             .transpose()
         {

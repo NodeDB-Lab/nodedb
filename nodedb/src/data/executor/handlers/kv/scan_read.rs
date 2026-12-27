@@ -16,7 +16,7 @@
 //! merge does.
 
 use nodedb_crs::CrsContext;
-use nodedb_types::SystemTimeScope;
+use nodedb_types::{Surrogate, SystemTimeScope};
 
 use super::scan::eq_index_probe;
 use super::scan_versioned::with_ts_system;
@@ -48,11 +48,20 @@ pub(super) struct KvScanRead<'a> {
     pub system_time: SystemTimeScope,
     /// The transaction whose staged writes the read folds in.
     pub overlay_txn: Option<TxnId>,
-    /// Keep each kept row's key text too, for a sync envelope answer.
-    pub keep_keys: bool,
+    pub extras: KeptExtras,
     /// `QueryTuning::max_scan_result_bytes`. `0` disables the bound.
     pub budget_bytes: usize,
     pub deadline: &'a DeadlineCheck,
+}
+
+/// What a KV scan read keeps of each row beside its document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeptExtras {
+    None,
+    /// The key text, for a sync envelope answer.
+    Keys,
+    /// The surrogate, for a bitmap.
+    Surrogates,
 }
 
 /// The rows a KV scan read keeps, in read order.
@@ -62,6 +71,9 @@ pub(super) struct KeptRows {
     /// Each kept row's key text, in step with `rows`. Empty unless the read
     /// asked for keys.
     pub keys: Vec<String>,
+    /// The surrogate of each kept row version, in step with `rows`. `None`
+    /// for a row bound to none. Empty unless the read asked for surrogates.
+    pub surrogates: Vec<Option<Surrogate>>,
 }
 
 /// The filter and the bound every row offered to the read passes through.
@@ -73,7 +85,7 @@ struct RowSink<'a> {
     keep: usize,
     /// The kept-byte bound. A limit of `0` means none.
     budget: RowBudget,
-    keep_keys: bool,
+    extras: KeptExtras,
     deadline: &'a DeadlineCheck,
     out: KeptRows,
 }
@@ -87,6 +99,7 @@ impl RowSink<'_> {
         key: &[u8],
         value: &[u8],
         sys_from: Option<i64>,
+        surrogate: Option<Surrogate>,
     ) -> Result<bool, ErrorCode> {
         if self.deadline.expired() {
             return Err(ErrorCode::DeadlineExceeded);
@@ -101,7 +114,10 @@ impl RowSink<'_> {
             return Ok(false);
         }
         self.budget.charge(key.len().saturating_add(value.len()))?;
-        if self.keep_keys {
+        if self.extras == KeptExtras::Surrogates {
+            self.out.surrogates.push(surrogate);
+        }
+        if self.extras == KeptExtras::Keys {
             // Sync envelope snapshots keep the canonical {key, value} shape
             // expected by downstream row decoders.
             let plain = if self.shape.is_default() {
@@ -127,6 +143,11 @@ impl RowSink<'_> {
     }
 }
 
+/// `surrogate`, unless it is the reserved zero of a row bound to none.
+fn bound(surrogate: Surrogate) -> Option<Surrogate> {
+    Some(surrogate).filter(|s| *s != Surrogate::ZERO)
+}
+
 impl CoreLoop {
     /// Read the rows of a KV scan: base rows at `read.system_time`, merged
     /// with the staged writes of `read.overlay_txn`, filtered by
@@ -148,7 +169,7 @@ impl CoreLoop {
             surrogate_ceiling,
             system_time,
             overlay_txn,
-            keep_keys,
+            extras,
             budget_bytes,
             deadline,
         } = read;
@@ -161,11 +182,12 @@ impl CoreLoop {
             shape,
             keep,
             budget: RowBudget::new(if keep == usize::MAX { budget_bytes } else { 0 }),
-            keep_keys,
+            extras,
             deadline,
             out: KeptRows {
                 rows: Vec::new(),
                 keys: Vec::new(),
+                surrogates: Vec::new(),
             },
         };
         let coll_key = (
@@ -176,17 +198,22 @@ impl CoreLoop {
         let mut view = overlay_txn.and_then(|txn_id| self.kv_overlay_view(txn_id, &coll_key));
 
         // One base row: what the transaction sees in its place, then the sink.
-        let mut offer_base =
-            |key: &[u8], value: &[u8], sys_from: Option<i64>| -> Result<bool, ErrorCode> {
-                let Some(view) = view.as_mut() else {
-                    return sink.offer(key, value, sys_from);
-                };
-                match view.resolve_base(key)? {
-                    KvBaseRow::Hidden => Ok(false),
-                    KvBaseRow::Base => sink.offer(key, value, sys_from),
-                    KvBaseRow::Staged(staged) => sink.offer(key, &staged, sys_from),
-                }
+        // A staged value replaces the body and keeps the row's surrogate.
+        let mut offer_base = |key: &[u8],
+                              value: &[u8],
+                              sys_from: Option<i64>,
+                              surrogate: Surrogate|
+         -> Result<bool, ErrorCode> {
+            let surrogate = bound(surrogate);
+            let Some(view) = view.as_mut() else {
+                return sink.offer(key, value, sys_from, surrogate);
             };
+            match view.resolve_base(key)? {
+                KvBaseRow::Hidden => Ok(false),
+                KvBaseRow::Base => sink.offer(key, value, sys_from, surrogate),
+                KvBaseRow::Staged(staged) => sink.offer(key, &staged, sys_from, surrogate),
+            }
+        };
 
         // A `Current` scan reads the live rows, with index pushdown for one
         // equality conjunct. A past cut or an all-versions scan reads the
@@ -205,7 +232,14 @@ impl CoreLoop {
                     surrogate_ceiling,
                     system_time,
                 },
-                |row| offer_base(row.key, row.value, all_versions.then_some(row.sys_from)),
+                |row| {
+                    offer_base(
+                        row.key,
+                        row.value,
+                        all_versions.then_some(row.sys_from),
+                        row.surrogate,
+                    )
+                },
             )?;
         } else {
             let probe = eq_index_probe(filters);
@@ -222,7 +256,7 @@ impl CoreLoop {
                     filter_value: probe.as_ref().map(|(_, key)| key.as_slice()),
                     surrogate_ceiling,
                 },
-                |key, value| offer_base(key, value, None),
+                |key, value, surrogate| offer_base(key, value, None, surrogate),
             )?;
         }
 
@@ -236,7 +270,12 @@ impl CoreLoop {
                     return Err(ErrorCode::DeadlineExceeded);
                 }
                 if matches_pattern_pub(&key, match_pattern) {
-                    sink.offer(&key, &value, None)?;
+                    let surrogate = if extras == KeptExtras::Surrogates {
+                        view.staged_surrogate(&key)?
+                    } else {
+                        None
+                    };
+                    sink.offer(&key, &value, None, surrogate)?;
                 }
                 Ok(!sink.full())
             })?;

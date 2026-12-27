@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use nodedb_types::RowIdentity;
+use nodedb_types::{RowIdentity, Surrogate};
 
 use super::super::stage_write::{kv_row_identity, unhex_key};
 use super::{Staged, StagedTtl, TxnOverlay};
@@ -99,6 +99,22 @@ impl<'a> KvOverlayView<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The surrogate the staged row under `key` commits with. `None` when no
+    /// staged write names the key, or the row is bound to none.
+    pub(in crate::data::executor) fn staged_surrogate(
+        &self,
+        key: &[u8],
+    ) -> crate::Result<Option<Surrogate>> {
+        let Some(slot) = self
+            .overlay
+            .surrogate_for_doc_id(self.coll_key, &kv_row_identity(key))?
+        else {
+            return Ok(None);
+        };
+        let durable = self.overlay.wal_surrogate(self.coll_key, slot)?;
+        Ok(Some(Surrogate::new(durable)).filter(|s| *s != Surrogate::ZERO))
     }
 
     fn staged_expired(&self, doc_id: &RowIdentity) -> crate::Result<bool> {
