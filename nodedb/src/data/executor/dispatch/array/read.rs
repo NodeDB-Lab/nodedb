@@ -209,7 +209,7 @@ impl CoreLoop {
                     unbounded.sort_by(|(_, coord_a, sys_a, _), (_, coord_b, sys_b, _)| {
                         sys_a
                             .cmp(sys_b)
-                            .then_with(|| coord_a.partial_cmp(coord_b).unwrap_or(Ordering::Equal))
+                            .then_with(|| cmp_coords_total(coord_a, coord_b))
                     });
                     unbounded
                 };
@@ -417,18 +417,28 @@ struct AuditEntry(CellVersion);
 
 impl PartialEq for AuditEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.0.2 == other.0.2 && self.0.1 == other.0.1
+        self.cmp(other) == Ordering::Equal
     }
 }
 
 impl Eq for AuditEntry {}
+
+fn cmp_coords_total(a: &[CoordValue], b: &[CoordValue]) -> Ordering {
+    a.iter()
+        .zip(b.iter())
+        .find_map(|(x, y)| {
+            let ord = x.cmp_total(y);
+            (ord != Ordering::Equal).then_some(ord)
+        })
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
+}
 
 impl Ord for AuditEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         self.0
             .2
             .cmp(&other.0.2)
-            .then_with(|| self.0.1.partial_cmp(&other.0.1).unwrap_or(Ordering::Equal))
+            .then_with(|| cmp_coords_total(&self.0.1, &other.0.1))
     }
 }
 

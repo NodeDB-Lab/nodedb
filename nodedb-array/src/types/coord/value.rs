@@ -45,6 +45,26 @@ impl CoordValue {
             v.to_bits()
         }
     }
+
+    /// Total order across coordinate values. `Float64` compares via
+    /// [`nodedb_types::numeric_cmp::cmp_f64`] so NaN sorts last and never
+    /// violates total-order sort invariants.
+    pub fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
+        let rank = |v: &Self| match v {
+            Self::Int64(_) => 0u8,
+            Self::Float64(_) => 1,
+            Self::TimestampMs(_) => 2,
+            Self::String(_) => 3,
+        };
+        match (self, other) {
+            (Self::Int64(a), Self::Int64(b)) | (Self::TimestampMs(a), Self::TimestampMs(b)) => {
+                a.cmp(b)
+            }
+            (Self::Float64(a), Self::Float64(b)) => nodedb_types::numeric_cmp::cmp_f64(*a, *b),
+            (Self::String(a), Self::String(b)) => a.cmp(b),
+            _ => rank(self).cmp(&rank(other)),
+        }
+    }
 }
 
 impl Eq for CoordValue {}
@@ -113,6 +133,21 @@ mod tests {
         let a = CoordValue::Float64(1.5);
         let b = CoordValue::Float64(1.5);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn coord_value_cmp_total_orders_nan_last() {
+        let mut vals = [
+            CoordValue::Float64(f64::NAN),
+            CoordValue::Float64(2.0),
+            CoordValue::Float64(-1.0),
+            CoordValue::Float64(f64::NAN),
+        ];
+        vals.sort_by(CoordValue::cmp_total);
+        assert_eq!(vals[0], CoordValue::Float64(-1.0));
+        assert_eq!(vals[1], CoordValue::Float64(2.0));
+        assert!(matches!(vals[2], CoordValue::Float64(v) if v.is_nan()));
+        assert!(matches!(vals[3], CoordValue::Float64(v) if v.is_nan()));
     }
 
     #[test]

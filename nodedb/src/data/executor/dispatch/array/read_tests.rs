@@ -724,6 +724,44 @@ fn slice_all_versions_bounded_limit_returns_earliest_across_prefixes() {
     );
 }
 
+/// Versions of one system time come in coordinate order. The tile that holds
+/// `(0, 12)` comes after the tile that holds `(4, 0)` in the store.
+#[test]
+fn slice_all_versions_of_one_system_time_come_in_coordinate_order() {
+    let mut h = Harness::new();
+    let s = schema_2d_f64("t6_tie_av");
+    let aid = ArrayId::new(TenantId::new(1), "t6_tie_av");
+    h.open(&aid, &s, 0xAA);
+    let at = |x: i64, y: i64, v: f64| ArrayPutCell {
+        system_from_ms: 10,
+        ..cell(x, y, v)
+    };
+    h.put(&aid, vec![at(12, 0, 3.0), at(4, 0, 2.0), at(0, 12, 1.0)], 1);
+    h.flush(&aid);
+
+    for (limit, expected) in [
+        (Some(2), vec![(0, 12), (4, 0)]),
+        (None, vec![(0, 12), (4, 0), (12, 0)]),
+    ] {
+        let r = h.send(ArrayOp::Slice {
+            array_id: aid.clone(),
+            slice_msgpack: zerompk::to_msgpack_vec(&ArraySlice::new(vec![None, None])).unwrap(),
+            attr_projection: vec![],
+            limit,
+            cell_filter: None,
+            shard_bucket: None,
+            system_time: nodedb_types::SystemTimeScope::AllVersions,
+            valid_at_ms: None,
+            zone_msgpack: Vec::new(),
+            physical: false,
+        });
+        assert_eq!(r.status, Status::Ok, "{r:?}");
+        let rows = decode_slice_rows(r.payload.as_ref());
+        let got: Vec<(i64, i64)> = rows.iter().map(row_coords).collect();
+        assert_eq!(got, expected, "limit {limit:?}");
+    }
+}
+
 #[test]
 fn slice_all_versions_cell_filter_exclusions_do_not_consume_limit() {
     let mut h = Harness::new();
