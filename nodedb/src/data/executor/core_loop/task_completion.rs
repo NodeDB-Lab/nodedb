@@ -77,15 +77,6 @@ impl CoreLoop {
                 detail: "a graph edge commit has an unknown outcome".into(),
             }));
         }
-        // Every engine's next checkpoint, flush or manifest stamps what
-        // this core applied, so a record applied here is noted whichever
-        // engine applied it. A refused record carries a durable abort
-        // marker instead, and a stamp never names it.
-        if resp.status == Status::Ok
-            && let Some(lsn) = task.wal_lsn()
-        {
-            self.floors.applied_prefix.note_applied(lsn);
-        }
         // A crash test kills the process here: one collection's logged
         // write applied, and its response never leaves the core. A
         // committed redo matches each collection it writes. A task with
@@ -111,6 +102,16 @@ impl CoreLoop {
                     &format!("core::after_capture::{collection}")
                 );
             }
+        }
+        // Every engine's next checkpoint, flush or manifest stamps what
+        // this core applied, so a record applied here is noted whichever
+        // engine applied it. A refused record (including a journalled task
+        // whose write-set capture failed above) carries a durable abort
+        // marker instead, and a stamp never names it.
+        if resp.status == Status::Ok
+            && let Some(lsn) = task.wal_lsn()
+        {
+            self.floors.applied_prefix.note_applied(lsn);
         }
         task.state = TaskState::Completed;
         // A failed rollback leaves this core's state unknown.
