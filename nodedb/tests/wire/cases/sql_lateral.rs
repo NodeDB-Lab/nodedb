@@ -426,3 +426,32 @@ async fn lateral_equi_correlated_keeps_local_inner_predicate() {
         "expected one u1 row and two u2 rows, got {rows:?}"
     );
 }
+
+/// A top-k LATERAL whose inner filter compares two inner columns, alone and
+/// inside an `OR`. Every event has `score < log_time`, so each user keeps its
+/// best event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lateral_top_k_compares_two_inner_columns() {
+    let server = TestServer::start().await;
+    setup_users_events(&server).await;
+
+    for predicate in [
+        "e.score < e.log_time",
+        "(e.score < e.log_time OR e.score = 1000)",
+        "(e.score > e.log_time OR e.score > 1)",
+    ] {
+        let rows = server
+            .query_rows(&format!(
+                "SELECT u.id, x.score \
+                 FROM lat_users u, \
+                 LATERAL (\
+                     SELECT e.score FROM lat_events e \
+                     WHERE e.user_id = u.id AND {predicate} \
+                     ORDER BY e.score DESC LIMIT 1\
+                 ) x ORDER BY u.id"
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("{predicate}: {e}"));
+        assert_eq!(rows, [["u1", "30"], ["u2", "50"]], "{predicate}");
+    }
+}

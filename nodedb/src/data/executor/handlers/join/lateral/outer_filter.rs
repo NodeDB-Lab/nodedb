@@ -162,7 +162,7 @@ fn literal_filter(field: &str, op: FilterOp, value: Value) -> ScanFilter {
 }
 
 /// The literal op of a column comparison. `None` for any other op.
-fn column_comparison(op: FilterOp) -> Option<FilterOp> {
+pub(super) fn column_comparison(op: FilterOp) -> Option<FilterOp> {
     Some(match op {
         FilterOp::EqColumn => FilterOp::Eq,
         FilterOp::NeColumn => FilterOp::Ne,
@@ -186,7 +186,7 @@ fn flipped(op: FilterOp) -> FilterOp {
 }
 
 /// An inner field without its relation qualifier.
-fn inner_field(field: &str) -> &str {
+pub(super) fn inner_field(field: &str) -> &str {
     field.split_once('.').map_or(field, |(_, column)| column)
 }
 
