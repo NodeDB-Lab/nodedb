@@ -11,7 +11,7 @@ use super::flush_commit::{
     FlushManifest, FlushMove, MANIFEST_FILE, PENDING_PREFIX, commit_flush, pending_name,
 };
 use super::{TimeseriesApplyMode, TimeseriesIngestExec, TsResolveInput};
-use crate::bridge::envelope::{Admission, ExemptReason, PhysicalPlan, Status};
+use crate::bridge::envelope::{Admission, ExemptReason, PhysicalPlan, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::tests::make_core_with_dir;
 use crate::data::executor::task::ExecutionTask;
@@ -51,9 +51,8 @@ fn task_at(lsn: u64) -> ExecutionTask {
     )
 }
 
-/// Resolve and install `LINES` as the record at `lsn`, as its first apply and
-/// as its restart replay alike.
-fn apply_record(core: &mut CoreLoop, lsn: u64) {
+/// `LINES` resolved, as the payload of their record.
+fn resolved_payload(core: &mut CoreLoop) -> Vec<u8> {
     let lines: Vec<String> = LINES.iter().map(|line| (*line).to_string()).collect();
     let batch = core
         .resolve_ts_batch(
@@ -69,23 +68,33 @@ fn apply_record(core: &mut CoreLoop, lsn: u64) {
             },
         )
         .expect("resolve");
-    let payload = batch.to_bytes().expect("encode batch");
+    batch.to_bytes().expect("encode batch")
+}
+
+/// Resolve and install `LINES` as the record at `lsn`, as its first apply and
+/// as its restart replay alike.
+fn apply_record(core: &mut CoreLoop, lsn: u64) {
+    let payload = resolved_payload(core);
+    let response = ingest(core, lsn, &payload, RESOLVED_INGEST_FORMAT);
+    assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
+}
+
+fn ingest(core: &mut CoreLoop, lsn: u64, payload: &[u8], format: &str) -> Response {
     let mut task = task_at(lsn);
     task.request.admission = Admission::Exempt(ExemptReason::AlreadyOrdered);
-    let response = core.execute_timeseries_ingest(TimeseriesIngestExec {
+    core.execute_timeseries_ingest(TimeseriesIngestExec {
         task: &task,
         tid: TenantId::new(TENANT),
         collection: COLLECTION,
-        payload: &payload,
-        format: RESOLVED_INGEST_FORMAT,
+        payload,
+        format,
         wal_lsn: Some(lsn),
         provenance: None,
         mode: TimeseriesApplyMode::Immediate,
         rls_write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
         returning: None,
         rls_filters: &[],
-    });
-    assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
+    })
 }
 
 /// Declare a one-hour partition interval for the collection.
@@ -490,5 +499,40 @@ mod flush_undo {
             (2, 0),
             "replay stores every row once"
         );
+    }
+
+    /// An ingest whose flush fails answers the error and keeps its rows in
+    /// memory. They are charged to the memory budget and wait for the next
+    /// checkpoint, on the resolved and on the text route alike.
+    #[test]
+    fn a_failed_ingest_flush_accounts_for_the_rows_it_left_in_memory() {
+        let text = LINES.join("\n");
+        for resolved in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+            declare_hourly(&mut core);
+            let (payload, format) = if resolved {
+                (resolved_payload(&mut core), RESOLVED_INGEST_FORMAT)
+            } else {
+                (text.clone().into_bytes(), "ilp")
+            };
+            core.ts_tuning.memtable_budget_bytes = 1;
+            let dirty = core.checkpoint_coordinator.total_dirty_pages();
+            let response = {
+                let _fail = FailGuard::fail("timeseries::flush::before_install", "install failed");
+                ingest(&mut core, LSN, &payload, format)
+            };
+            assert_eq!(response.status, Status::Error, "{format}");
+            assert_eq!(stored_rows(&core), (2, 0), "{format}");
+            assert!(
+                core.columnar_memtable_mem.contains_key(&key()),
+                "{format}: the rows are charged"
+            );
+            assert_eq!(
+                core.checkpoint_coordinator.total_dirty_pages(),
+                dirty + 2,
+                "{format}: the rows wait for a checkpoint"
+            );
+        }
     }
 }
