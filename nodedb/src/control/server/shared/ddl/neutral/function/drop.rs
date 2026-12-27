@@ -12,7 +12,7 @@ use crate::control::state::SharedState;
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
 use super::parse::validate_identifier;
-use super::replace::{FunctionName, refuse_dependents};
+use super::replace::{FunctionName, dependents_refusal};
 
 /// Handle `DROP FUNCTION [IF EXISTS] <name>`
 ///
@@ -49,15 +49,14 @@ pub async fn drop_function(
     }
 
     // Check dependencies: block DROP if other objects depend on this function.
-    refuse_dependents(
-        catalog,
-        FunctionName {
-            database_id,
-            tenant_id,
-            name: &name,
-        },
-        "drop",
-    )?;
+    let target = FunctionName {
+        database_id,
+        tenant_id,
+        name: &name,
+    };
+    if let Some(refusal) = dependents_refusal(catalog, target, "drop")? {
+        return Err(refusal);
+    }
 
     // Delete function definition (including its dependencies) + ownership.
     // Replicate the deletion through the metadata raft group;

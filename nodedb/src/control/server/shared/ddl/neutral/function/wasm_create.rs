@@ -15,9 +15,8 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_tenant_admin, status};
-use super::create::propose_function;
 use super::parse::parse_function_header;
-use super::replace::{FunctionKind, FunctionName, check_create};
+use super::replace::{FunctionKind, FunctionName, check_create, propose_created};
 
 /// Handle `CREATE [OR REPLACE] FUNCTION ... LANGUAGE WASM AS '<base64>'`
 pub async fn create_wasm_function(
@@ -86,7 +85,7 @@ pub async fn create_wasm_function(
         .await
         .map_err(|e| DdlError::from_error(&e))?;
 
-    propose_function(state, database_id, &stored, parsed.or_replace).await?;
+    propose_created(state, &stored, parsed.or_replace).await?;
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,

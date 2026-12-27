@@ -9,10 +9,7 @@
 //! authorized before any catalog or module-blob access, ensuring the caller's
 //! identity — not a hardcoded literal — governs which function is updated.
 
-use crate::control::catalog_entry::CatalogEntry;
 use crate::control::security::catalog::function_types::FunctionLanguage;
-use crate::control::server::shared::ddl::neutral::rewrite_propose::propose_rewrite;
-use crate::control::server::shared::ddl::result::DdlError;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -22,7 +19,7 @@ use super::super::admission::admit_without_rate_limit;
 use super::super::auth::{ApiError, AppState, ResolvedIdentity, require_tenant_admin_for_database};
 use super::super::peer::PeerAddr;
 use crate::control::planner::wasm;
-use crate::control::security::catalog::StoredFunction;
+use crate::control::security::catalog::{StoredFunction, SystemCatalog};
 
 /// Largest accepted raw WASM upload body (10 MiB).
 ///
@@ -116,62 +113,22 @@ pub async fn upload_wasm(
     wasm::validate::check_function(&func).await?;
 
     // Compiling takes seconds. The proposal writes the whole row, so it goes
-    // out only over the row the module was checked against.
-    let current = catalog.get_function_in_database(database_id, tenant_id, &name)?;
-    if !is_same_definition(&func, current.as_ref()) {
-        return Err(ApiError::HttpStatus(
-            StatusCode::CONFLICT.as_u16(),
-            format!("function '{name}' changed during the upload; upload the module again"),
-        ));
-    }
-
-    // The new module goes onto the record read under the lock, so a
-    // concurrent ALTER FUNCTION stays.
+    // out only over the row the module was checked against. `func` keeps the
+    // database it was read from.
+    let module = func.wasm_module.take();
     let checked = func.clone();
-    let replace_module = propose_rewrite(
-        &state.shared,
-        |catalog| catalog.get_function_in_database(database_id, tenant_id, &name),
-        DdlError::new("42883", format!("function '{name}' does not exist")),
-        |func| {
-            if func.language != FunctionLanguage::Wasm {
-                return Err(DdlError::new(
-                    "42809",
-                    format!("function '{name}' is not a WASM function"),
-                ));
-            }
-            if !is_same_definition(&checked, Some(func)) {
-                return Err(DdlError::new(
-                    "40001",
-                    format!(
-                        "function '{name}' changed during the upload; upload the module again"
-                    ),
-                ));
-            }
-            func.wasm_hash = Some(hash.clone());
-            func.wasm_module = Some(body.to_vec().into());
-            Ok(Vec::new())
-        },
-        |func| CatalogEntry::PutFunction(Box::new(func)),
-    );
-    let proposed = crate::control::server::shared::session::audit_context::with_action_context(
+    func.wasm_module = module;
+    let entry = crate::control::catalog_entry::CatalogEntry::PutFunction(Box::new(func));
+    crate::control::server::shared::session::audit_context::with_action_context(
         &identity,
         format!("UPLOAD WASM MODULE FOR FUNCTION {name} (hash: {hash})"),
-        replace_module,
+        crate::control::metadata_proposer::propose_checked_entry_async(
+            &state.shared,
+            entry,
+            |catalog| refuse_changed(catalog, &checked),
+        ),
     )
-    .await;
-    if let Err(e) = proposed {
-        if e.sqlstate == "40001" {
-            return Err(ApiError::HttpStatus(
-                StatusCode::CONFLICT.as_u16(),
-                e.message,
-            ));
-        }
-        return Ok((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("metadata propose error: {}", e.message),
-        )
-            .into_response());
-    }
+    .await??;
 
     state.shared.audit_record_with_db(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -188,12 +145,20 @@ pub async fn upload_wasm(
         .into_response())
 }
 
-/// Whether `current` is the definition `checked` was read from.
-fn is_same_definition(checked: &StoredFunction, current: Option<&StoredFunction>) -> bool {
-    current.is_some_and(|row| {
-        row.descriptor_version == checked.descriptor_version
-            && row.modification_hlc == checked.modification_hlc
-    })
+/// Answer 409 when the catalog no longer holds the row `checked` was read from.
+fn refuse_changed(catalog: &SystemCatalog, checked: &StoredFunction) -> Result<(), ApiError> {
+    let current =
+        catalog.get_function_in_database(checked.database_id, checked.tenant_id, &checked.name)?;
+    if checked.is_same_row(current.as_ref()) {
+        return Ok(());
+    }
+    Err(ApiError::HttpStatus(
+        StatusCode::CONFLICT.as_u16(),
+        format!(
+            "function '{}' changed during the upload; upload the module again",
+            checked.name
+        ),
+    ))
 }
 
 /// Enforce the module size again after extraction so direct handler calls and

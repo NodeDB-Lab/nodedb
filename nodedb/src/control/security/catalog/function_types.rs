@@ -150,6 +150,15 @@ impl StoredFunction {
         self.language == FunctionLanguage::Wasm
             && self.body_sql == crate::control::planner::wasm::wit::AGGREGATE_BODY
     }
+
+    /// Whether `current` is still the catalog row `self` was read from. Each
+    /// commit of a function stamps a new version or a new time.
+    pub fn is_same_row(&self, current: Option<&Self>) -> bool {
+        current.is_some_and(|row| {
+            row.descriptor_version == self.descriptor_version
+                && row.modification_hlc == self.modification_hlc
+        })
+    }
 }
 
 #[cfg(test)]

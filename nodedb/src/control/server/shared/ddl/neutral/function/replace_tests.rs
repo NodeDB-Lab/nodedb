@@ -79,7 +79,9 @@ fn a_called_sql_function_stays_sql() {
     assert_eq!(state.as_deref(), Some("2BP01"));
     assert_eq!(refusal(&catalog, FunctionKind::Sql, true), None);
 
-    let error = refuse_dependents(&catalog, TARGET, "drop").expect_err("called");
+    let error = dependents_refusal(&catalog, TARGET, "drop")
+        .expect("read")
+        .expect("called");
     assert_eq!(error.sqlstate, "2BP01");
     assert!(error.message.contains("function 'caller'"));
 }

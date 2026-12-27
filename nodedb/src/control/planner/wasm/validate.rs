@@ -7,12 +7,13 @@ use super::config::{MAX_TABLE_ELEMENTS, MAX_TABLES};
 use super::runtime::WasmRuntime;
 use super::{types, wit};
 use crate::control::security::catalog::StoredFunction;
+use crate::control::security::catalog::function_types::FunctionLanguage;
 
 /// Bytes of one linear memory page.
 const PAGE_BYTES: u64 = 65_536;
 
 /// The declared shape and limit a module must fit.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModuleContract {
     pub function: String,
     pub parameter_types: Vec<String>,
@@ -35,6 +36,14 @@ impl ModuleContract {
             memory_bytes: function.wasm_memory,
         }
     }
+}
+
+/// Whether a module checked for `checked` also fits `row`: both are WASM
+/// functions with one declaration and one memory limit.
+pub fn same_contract(row: &StoredFunction, checked: &StoredFunction) -> bool {
+    row.language == FunctionLanguage::Wasm
+        && checked.language == FunctionLanguage::Wasm
+        && ModuleContract::of(row) == ModuleContract::of(checked)
 }
 
 /// Compile the module `function` carries and check it against the declaration.
