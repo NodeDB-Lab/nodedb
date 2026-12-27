@@ -3,9 +3,8 @@
 //! `DROP PROCEDURE [IF EXISTS]` DDL handler.
 //!
 //! The catalog path (existence pre-check so `IF EXISTS` on a missing
-//! procedure never touches raft, `propose_catalog_entry_async`, Lite
-//! definition-sync broadcast, and the `audit_record` call) runs here. The
-//! result is the protocol-neutral [`DdlResult`] / [`DdlError`].
+//! procedure never touches raft, `propose_catalog_entry_async`, and the
+//! `audit_record` call) runs here. The result is the protocol-neutral [`DdlResult`] / [`DdlError`].
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::server::shared::ddl::sql_parse::parse_ident_token;
@@ -76,20 +75,6 @@ pub async fn drop_procedure(
     crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
         .await
         .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-
-    // Broadcast deletion to connected Lite sessions.
-    {
-        use nodedb_types::sync::wire::DefinitionSyncMsg;
-        let msg = DefinitionSyncMsg {
-            tenant_id,
-            database_id: database_id.as_u64(),
-            definition_type: "procedure".into(),
-            name: name.clone(),
-            action: "delete".into(),
-            payload: vec![],
-        };
-        state.definition_sync_fanout.broadcast(&msg);
-    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,

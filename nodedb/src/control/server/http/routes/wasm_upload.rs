@@ -159,27 +159,19 @@ pub async fn upload_wasm(
         replace_module,
     )
     .await;
-    let updated = match proposed {
-        Ok(updated) => updated,
-        Err(e) if e.sqlstate == "40001" => {
+    if let Err(e) = proposed {
+        if e.sqlstate == "40001" {
             return Err(ApiError::HttpStatus(
                 StatusCode::CONFLICT.as_u16(),
                 e.message,
             ));
         }
-        Err(e) => {
-            return Ok((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("metadata propose error: {}", e.message),
-            )
-                .into_response());
-        }
-    };
-
-    crate::control::server::shared::ddl::neutral::function::create::emit_function_put(
-        &state.shared,
-        &updated,
-    );
+        return Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("metadata propose error: {}", e.message),
+        )
+            .into_response());
+    }
 
     state.shared.audit_record_with_db(
         crate::control::security::audit::AuditEvent::AdminAction,

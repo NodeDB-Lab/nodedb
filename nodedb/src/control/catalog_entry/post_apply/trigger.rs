@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Trigger post-apply side effects — sync the in-memory
-//! `trigger_registry`.
+//! Trigger post-apply side effects: sync the in-memory `trigger_registry`, and
+//! tell the connected Lite sessions.
 
 use crate::control::security::catalog::trigger_types::StoredTrigger;
+use crate::control::server::sync::definition_message::{DefinitionKind, send_delete, send_trigger};
 use crate::control::state::SharedState;
 
 pub fn put(stored: StoredTrigger, shared: &SharedState) {
@@ -17,6 +18,7 @@ pub fn put(stored: StoredTrigger, shared: &SharedState) {
         &stored.owner,
         shared,
     );
+    send_trigger(shared, &stored);
     shared.trigger_registry.register(stored);
 }
 
@@ -32,6 +34,13 @@ pub fn delete(
     shared.permissions.install_replicated_remove_owner(
         "trigger",
         database_id.as_u64(),
+        tenant_id,
+        &name,
+    );
+    send_delete(
+        shared,
+        DefinitionKind::Trigger,
+        database_id,
         tenant_id,
         &name,
     );

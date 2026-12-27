@@ -290,8 +290,8 @@ pub struct SharedState {
     /// Kafka bridge producer manager.
     pub kafka_manager: crate::event::kafka::KafkaManager,
     /// Definition sync fanout: broadcasts `DefinitionSync` (0x70) frames to
-    /// all connected Lite sessions after a successful DDL commit
-    /// (CREATE/DROP FUNCTION, TRIGGER, PROCEDURE).
+    /// all connected Lite sessions when a function, trigger or procedure entry
+    /// applies on this node.
     pub definition_sync_fanout:
         std::sync::Arc<crate::control::server::sync::definition_fanout::DefinitionSyncFanout>,
     /// CRDT sync delivery: pushes outbound deltas to connected Lite sessions.

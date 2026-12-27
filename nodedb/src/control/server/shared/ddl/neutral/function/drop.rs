@@ -3,9 +3,8 @@
 //! `DROP FUNCTION [IF EXISTS]` DDL handler.
 //!
 //! The catalog path (`propose_catalog_entry_async` + local applier fallback,
-//! dependency-block check, replicated dependency deletion, Lite
-//! definition-sync broadcast, and the `audit_record` call) runs here. The
-//! result types are protocol-neutral.
+//! dependency-block check, replicated dependency deletion, and the
+//! `audit_record` call) runs here. The result types are protocol-neutral.
 
 use crate::control::security::identity::AuthenticatedIdentity;
 use crate::control::state::SharedState;
@@ -75,20 +74,6 @@ pub async fn drop_function(
     crate::control::metadata_proposer::propose_catalog_entry_async(state, &entry)
         .await
         .map_err(|e| DdlError::from_error_in_context("metadata propose", &e))?;
-
-    // Broadcast deletion to connected Lite sessions.
-    {
-        use nodedb_types::sync::wire::DefinitionSyncMsg;
-        let msg = DefinitionSyncMsg {
-            tenant_id,
-            database_id: database_id.as_u64(),
-            definition_type: "function".into(),
-            name: name.clone(),
-            action: "delete".into(),
-            payload: vec![],
-        };
-        state.definition_sync_fanout.broadcast(&msg);
-    }
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
