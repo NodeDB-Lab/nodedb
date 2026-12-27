@@ -23,6 +23,7 @@ pub(in crate::data::executor) use enforce::PutEnforcement;
 pub(in crate::data::executor) use frozen_body::{
     FreezeDocumentBodyInput, FrozenDocumentBody, materialize_native_write_body,
 };
+pub(in crate::data::executor) use frozen_defaults::{StrictDefaults, materialize_strict_defaults};
 pub(in crate::data::executor) use index::SpatialEntryId;
 pub(in crate::data::executor) use prepared::PreparedPointPut;
 pub(in crate::data::executor) use sparse::SparseIndexPut;

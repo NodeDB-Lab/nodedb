@@ -105,17 +105,36 @@ impl CoreLoop {
             collection.to_string(),
         );
 
-        // Apply typeguards and generated columns before encoding, matching
-        // the durable path.
+        // Apply strict defaults, typeguards, and generated columns before
+        // encoding, matching `freeze_document_body` on the durable path.
         let install = self.install_doc_config(&config_key)?;
         let crs = self.install_crs_context();
+        let has_strict_defaults = install.is_some_and(|config| {
+            matches!(
+                &config.storage_mode,
+                StorageMode::Strict { schema } if schema.columns.iter().any(|c| c.default.is_some())
+            )
+        });
         let value: Vec<u8> = if let Some(config) = install
-            && write_body::rewrites_body(config)
+            && (write_body::rewrites_body(config) || has_strict_defaults)
         {
             // Every body rewrites typed, as `freeze_document_body` rewrites it
             // on the durable path. A JSON round trip turns a decimal, a UUID
             // or an instant into text.
             if let Ok(mut doc) = doc_format::decode_document_value(value) {
+                if let StorageMode::Strict { ref schema } = config.storage_mode
+                    && let nodedb_types::Value::Object(ref mut fields) = doc
+                {
+                    crate::data::executor::handlers::point::apply_put::materialize_strict_defaults(
+                        crate::data::executor::handlers::point::apply_put::StrictDefaults {
+                            collection,
+                            schema,
+                            logged: self.apply_scope.applies_logged_record(),
+                        },
+                        fields,
+                        &crs,
+                    )?;
+                }
                 crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
                     config, &mut doc, guards, &crs,
                 )
@@ -147,39 +166,36 @@ impl CoreLoop {
         if let Some(config) = install
             && let StorageMode::Strict { ref schema } = config.storage_mode
         {
-            // A body that does not decode is refused by the encode below.
-            if let Ok(nodedb_types::Value::Object(fields)) =
-                doc_format::decode_document_value(&value)
-            {
+            let mut decoded = doc_format::decode_document_value(&value)?;
+            if let nodedb_types::Value::Object(ref mut fields) = decoded {
                 strict_format::refuse_reserved_strict_field(
                     &config.storage_mode,
                     collection,
                     guards,
                     fields.keys(),
                 )?;
+                // Inject the auto-generated `_rowid` primary key from the
+                // surrogate when the schema declares one and the client payload
+                // omits it, mirroring `freeze_document_body`.
+                if schema
+                    .columns
+                    .iter()
+                    .find(|c| {
+                        !nodedb_types::columnar::schema::is_reserved_bitemporal_column(&c.name)
+                    })
+                    .is_some_and(|c| c.name == "_rowid" && !c.nullable)
+                    && !fields.contains_key("_rowid")
+                {
+                    fields.insert(
+                        "_rowid".to_string(),
+                        nodedb_types::Value::Integer(i64::from(surrogate.as_u32())),
+                    );
+                }
             }
-            // Inject the auto-generated `_rowid` primary key from the surrogate
-            // when the schema declares one and the client payload omits it.
-            let encoded_input: Vec<u8> = if schema
-                .columns
-                .first()
-                .is_some_and(|c| c.name == "_rowid" && !c.nullable)
-                && let Ok(mut decoded) = nodedb_types::json_from_msgpack(&value)
-                && let serde_json::Value::Object(ref mut obj) = decoded
-                && !obj.contains_key("_rowid")
-            {
-                obj.insert(
-                    "_rowid".to_string(),
-                    serde_json::Value::Number((surrogate.0 as i64).into()),
-                );
-                nodedb_types::json_to_msgpack(&decoded).unwrap_or_else(|_| value.clone())
-            } else {
-                value.clone()
-            };
 
             let stored = if bitemporal && schema.bitemporal {
-                strict_format::bytes_to_binary_tuple_bitemporal(
-                    &encoded_input,
+                strict_format::value_to_binary_tuple_bitemporal(
+                    &decoded,
                     schema,
                     sys_from,
                     valid.from_ms,
@@ -187,7 +203,7 @@ impl CoreLoop {
                     collection,
                 )
             } else {
-                strict_format::bytes_to_binary_tuple(&encoded_input, schema, collection)
+                strict_format::value_to_binary_tuple(&decoded, schema, collection)
             }?;
             Ok(stored)
         } else {
@@ -368,3 +384,7 @@ impl CoreLoop {
         Ok(bytes)
     }
 }
+
+#[cfg(test)]
+#[path = "body_tests.rs"]
+mod tests;
