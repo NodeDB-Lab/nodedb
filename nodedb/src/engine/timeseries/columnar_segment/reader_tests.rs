@@ -451,6 +451,52 @@ fn mmap_integer_parsers_accept_unaligned_little_endian_subslices() {
 }
 
 #[test]
+fn read_column_blocks_propagates_corrupt_skipped_block_error() {
+    let tmp = TempDir::new().unwrap();
+    let part_dir = tmp.path().join("corrupt-skip");
+    std::fs::create_dir_all(&part_dir).unwrap();
+
+    // Valid 2-block FastLanes payload (2048 values): skipping block 0 returns block 1.
+    let vals: Vec<i64> = (0..2048).collect();
+    let fl = nodedb_codec::fastlanes::encode(&vals).unwrap();
+    let lz4_ok = nodedb_codec::encode_bytes_pipeline(&fl, ColumnCodec::Lz4).unwrap();
+    let file_ok = validity::frame(None, &lz4_ok).unwrap();
+    std::fs::write(part_dir.join(column_file_name("ts")), file_ok).unwrap();
+    let (data, ranges) = ColumnarSegmentReader::read_column_blocks(
+        &part_dir,
+        "ts",
+        ColumnType::Int64,
+        Some(ResolvedColumnCodec::FastLanesLz4),
+        &[1],
+        None,
+    )
+    .expect("valid block 1 read");
+    assert_eq!(ranges, vec![(0, 1024)]);
+    assert_eq!(data.len(), 1024);
+
+    // Truncated block 0 must return SegmentError::Io rather than silently stopping.
+    let mut fl_bad = fl;
+    fl_bad.truncate(20);
+    let lz4_bad = nodedb_codec::encode_bytes_pipeline(&fl_bad, ColumnCodec::Lz4).unwrap();
+    let file_bad = validity::frame(None, &lz4_bad).unwrap();
+    std::fs::write(part_dir.join(column_file_name("ts")), file_bad).unwrap();
+
+    let err = ColumnarSegmentReader::read_column_blocks(
+        &part_dir,
+        "ts",
+        ColumnType::Int64,
+        Some(ResolvedColumnCodec::FastLanesLz4),
+        &[1],
+        None,
+    )
+    .expect_err("corrupt skipped block must error");
+    assert!(
+        matches!(err, SegmentError::Io(_)),
+        "expected SegmentError::Io, got {err:?}"
+    );
+}
+
+#[test]
 fn mmap_integer_parsers_reject_partial_little_endian_words() {
     assert!(ColumnarSegmentReader::mmap_as_i64(&[0; 7]).is_err());
     assert!(ColumnarSegmentReader::mmap_as_u32(&[0; 3]).is_err());
