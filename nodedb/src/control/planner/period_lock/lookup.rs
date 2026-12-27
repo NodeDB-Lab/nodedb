@@ -26,6 +26,20 @@ pub(super) struct PeriodLockScope<'a> {
     pub trace_id: TraceId,
 }
 
+/// The period key a stored row holds in `period_column`, as the text the
+/// reference row is bound under. A text and an integer hold a key, the same
+/// rule the Data Plane's lock check reads the row by. `None` for a row with no
+/// period.
+pub(super) fn period_key_text(row: &serde_json::Value, period_column: &str) -> Option<String> {
+    match row.get(period_column)? {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => {
+            Some(number.to_string())
+        }
+        _ => None,
+    }
+}
+
 /// Resolve one period value to its reference row's surrogate, `None` when no
 /// reference row names it.
 ///
@@ -126,3 +140,7 @@ pub(super) async fn refuse_closed_targets(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "lookup_tests.rs"]
+mod tests;

@@ -5,7 +5,9 @@
 
 use nodedb_physical::physical_plan::{DocumentOp, ResolvedSumTarget};
 
-use super::lookup::{PeriodLockScope, lookup_period_surrogate, refuse_closed_targets};
+use super::lookup::{
+    PeriodLockScope, lookup_period_surrogate, period_key_text, refuse_closed_targets,
+};
 use crate::control::planner::materialized_sum::recon::recon_point_row;
 use crate::control::planner::materialized_sum::{ResolvedTargets, join_value_from_body};
 use crate::control::security::catalog::PeriodLockDef;
@@ -49,9 +51,7 @@ pub(super) async fn singular_period_value(
             .await?;
             Ok(row
                 .as_ref()
-                .and_then(|row| row.get(def.period_column.as_str()))
-                .and_then(|v| v.as_str())
-                .map(str::to_string))
+                .and_then(|row| period_key_text(row, &def.period_column)))
         }
         // `period_lock_gated_collection` only routes these eight variants
         // here, and the caller handles `BatchInsert`, `PointUpdate`,

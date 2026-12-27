@@ -5,7 +5,7 @@
 
 use nodedb_physical::physical_plan::{ResolvedSumTarget, UpdateValue};
 
-use super::lookup::{PeriodLockScope, lookup_period_surrogate};
+use super::lookup::{PeriodLockScope, lookup_period_surrogate, period_key_text};
 use crate::control::planner::materialized_sum::ResolvedTargets;
 use crate::control::planner::materialized_sum::recon::recon_point_row;
 use crate::control::security::catalog::PeriodLockDef;
@@ -49,14 +49,14 @@ pub(super) async fn resolve_update_period_values(
     // same period value.
     let mut resolved = ResolvedTargets::new();
     for row in [&old_row, &new_row] {
-        let Some(value) = row.get(def.period_column.as_str()).and_then(|v| v.as_str()) else {
+        let Some(value) = period_key_text(row, &def.period_column) else {
             continue;
         };
         // No reference row names this period — the resolve leaves it
         // unresolved so `check_period_lock` reports the unknown-period
         // refusal for it.
         resolved
-            .resolve(&def.ref_table, value.to_string(), async |key| {
+            .resolve(&def.ref_table, value, async |key| {
                 lookup_period_surrogate(
                     scope.state,
                     &def.ref_table,

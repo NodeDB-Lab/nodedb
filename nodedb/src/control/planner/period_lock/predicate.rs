@@ -6,7 +6,7 @@
 
 use nodedb_physical::physical_plan::{ResolvedSumTarget, UpdateValue};
 
-use super::lookup::{PeriodLockScope, lookup_period_surrogate};
+use super::lookup::{PeriodLockScope, lookup_period_surrogate, period_key_text};
 use crate::control::planner::materialized_sum::ResolvedTargets;
 use crate::control::planner::materialized_sum::recon::recon_scan_rows;
 use crate::control::security::catalog::PeriodLockDef;
@@ -74,11 +74,11 @@ async fn resolve_period_value(
     row: &serde_json::Value,
     resolved: &mut ResolvedTargets,
 ) -> crate::Result<()> {
-    let Some(value) = row.get(def.period_column.as_str()).and_then(|v| v.as_str()) else {
+    let Some(value) = period_key_text(row, &def.period_column) else {
         return Ok(());
     };
     resolved
-        .resolve(&def.ref_table, value.to_string(), async |key| {
+        .resolve(&def.ref_table, value, async |key| {
             lookup_period_surrogate(
                 scope.state,
                 &def.ref_table,
