@@ -80,16 +80,25 @@ impl CoreLoop {
         }
     }
 
-    /// The LSN a heartbeat publishes: the watermark, capped below the lowest
-    /// LSN of an install that holds events.
+    /// The LSN a heartbeat publishes: the watermark clamped to the outcome
+    /// floor, and capped below the lowest LSN of an install that holds
+    /// events. The floor is the node's current one when boot shared it, so
+    /// the heartbeat of a core that receives no request still advances.
     pub(in crate::data::executor) fn heartbeat_lsn(&self) -> crate::types::Lsn {
+        let read = self.floors.applied_prefix.outcome_floor();
+        let outcome_floor = self
+            .events
+            .outcome_floor
+            .as_ref()
+            .map_or(read, |shared| shared.floor().max(read));
+        let base = self.watermark.as_u64().min(outcome_floor.as_u64());
         let floor = self
             .install_fence
             .as_ref()
             .and_then(|fence| fence.event_floor);
         match floor {
-            Some(lsn) => crate::types::Lsn::new(self.watermark.as_u64().min(lsn.saturating_sub(1))),
-            None => self.watermark,
+            Some(lsn) => crate::types::Lsn::new(base.min(lsn.saturating_sub(1))),
+            None => crate::types::Lsn::new(base),
         }
     }
 

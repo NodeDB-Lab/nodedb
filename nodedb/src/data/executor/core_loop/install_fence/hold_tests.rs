@@ -334,6 +334,9 @@ fn a_heartbeat_stays_below_an_install_that_holds_events() {
     core.set_event_producer(producers.pop().expect("producer"));
     let mut events = consumers.pop().expect("consumer");
     core.advance_watermark(Lsn::new(100));
+    core.floors
+        .applied_prefix
+        .observe_outcome_floor(Lsn::new(100));
 
     core.emit_heartbeat();
     assert_eq!(events.try_recv().expect("heartbeat").lsn, Lsn::new(100));
@@ -351,4 +354,127 @@ fn a_heartbeat_stays_below_an_install_that_holds_events() {
     core.release_install_fence();
     core.emit_heartbeat();
     assert_eq!(events.try_recv().expect("heartbeat").lsn, Lsn::new(100));
+}
+
+#[test]
+fn heartbeat_is_clamped_to_outcome_floor_and_write_event_uses_task_wal_lsn() {
+    let (mut core, _tx, _rx, _dir) = make_core();
+    let (mut producers, mut consumers) = crate::event::bus::create_event_bus_with_capacity(1, 64);
+    core.set_event_producer(producers.pop().expect("producer"));
+    let mut events = consumers.pop().expect("consumer");
+
+    core.advance_watermark(Lsn::new(100));
+    core.floors
+        .applied_prefix
+        .observe_outcome_floor(Lsn::new(40));
+    assert_eq!(core.heartbeat_lsn(), Lsn::new(40));
+    core.emit_heartbeat();
+    assert_eq!(events.try_recv().expect("heartbeat").lsn, Lsn::new(40));
+
+    let task = crate::data::executor::core_loop::tests::wal_task(15);
+    core.emit_event_with_row_id(
+        &task,
+        "orders",
+        crate::event::WriteOp::Insert,
+        crate::event::types::RowId::row(nodedb_types::RowIdentity::from_user_key("r1")),
+        Some(b"body"),
+        None,
+    );
+    let write_event = events.try_recv().expect("write event");
+    assert_eq!(
+        write_event.lsn,
+        Lsn::new(40),
+        "a write event sent after a heartbeat is not below it"
+    );
+    assert_eq!(
+        write_event.record.map(|record| record.lsn),
+        Some(Lsn::new(15))
+    );
+}
+
+#[test]
+fn an_idle_core_heartbeat_follows_the_node_outcome_floor() {
+    let (mut core, _tx, _rx, _dir) = make_core();
+    let (mut producers, mut consumers) = crate::event::bus::create_event_bus_with_capacity(1, 64);
+    core.set_event_producer(producers.pop().expect("producer"));
+    let mut events = consumers.pop().expect("consumer");
+
+    core.advance_watermark(Lsn::new(100));
+    core.floors
+        .applied_prefix
+        .observe_outcome_floor(Lsn::new(99));
+    let floor = crate::bridge::dispatch::OutcomeFloor::new();
+    core.set_outcome_floor_source(std::sync::Arc::clone(&floor));
+
+    let window = floor.open_dispatched(Lsn::new(100));
+    assert_eq!(core.heartbeat_lsn(), Lsn::new(99));
+    window.settle();
+    assert_eq!(floor.floor(), Lsn::new(100));
+
+    core.emit_heartbeat();
+    assert_eq!(
+        events.try_recv().expect("heartbeat").lsn,
+        Lsn::new(100),
+        "the last write's outcome lets the heartbeat reach it with no new request"
+    );
+}
+
+#[test]
+fn a_write_event_applied_out_of_lsn_order_is_not_below_an_earlier_event() {
+    let (mut core, _tx, _rx, _dir) = make_core();
+    let (mut producers, mut consumers) = crate::event::bus::create_event_bus_with_capacity(1, 64);
+    core.set_event_producer(producers.pop().expect("producer"));
+    let mut events = consumers.pop().expect("consumer");
+
+    for (lsn, key) in [(20, "r20"), (15, "r15")] {
+        let task = crate::data::executor::core_loop::tests::wal_task(lsn);
+        core.emit_event_with_row_id(
+            &task,
+            "orders",
+            crate::event::WriteOp::Insert,
+            crate::event::types::RowId::row(nodedb_types::RowIdentity::from_user_key(key)),
+            Some(b"body"),
+            None,
+        );
+    }
+    let first = events.try_recv().expect("first event");
+    let second = events.try_recv().expect("second event");
+    assert_eq!(first.lsn, Lsn::new(20));
+    assert_eq!(
+        second.lsn,
+        Lsn::new(20),
+        "a stream with LATE_DATA = DROP would drop an event below the partition watermark"
+    );
+    assert_eq!(
+        second.record.map(|record| record.lsn),
+        Some(Lsn::new(15)),
+        "the record position still names the event's own record"
+    );
+}
+
+/// The row events of a committed transaction carry the LSN of its record. The
+/// watermark can stand above it, over a write with no outcome.
+#[test]
+fn a_committed_transactions_row_event_uses_the_lsn_of_its_record() {
+    let (mut core, _tx, _rx, _dir) = make_core();
+    let (mut producers, mut consumers) = crate::event::bus::create_event_bus_with_capacity(1, 64);
+    core.set_event_producer(producers.pop().expect("producer"));
+    let mut events = consumers.pop().expect("consumer");
+    core.advance_watermark(Lsn::new(100));
+
+    let task = crate::data::executor::core_loop::tests::wal_task(15);
+    core.emit_deferred_events(
+        &task,
+        vec![crate::data::executor::core_loop::deferred::DeferredWrite {
+            collection: "orders".into(),
+            op: crate::event::WriteOp::Insert,
+            identity: nodedb_types::RowIdentity::from_user_key("r1"),
+            source: crate::event::types::EventSource::Deferred,
+            new_value: Some(b"body".to_vec()),
+            old_value: None,
+            valid_interval: None,
+            image_fault: None,
+        }],
+    );
+    assert_eq!(events.try_recv().expect("row event").lsn, Lsn::new(15));
 }

@@ -4,8 +4,10 @@
 
 use std::sync::Arc;
 
+use crate::bridge::dispatch::OutcomeFloor;
 use crate::event::bus::EventProducer;
 use crate::event::interest::EventInterest;
+use crate::types::Lsn;
 
 /// The event bus side of a core.
 pub(in crate::data::executor) struct EventOutlet {
@@ -14,6 +16,13 @@ pub(in crate::data::executor) struct EventOutlet {
     pub(in crate::data::executor) producer: Option<EventProducer>,
     /// The sequence of the last event this core emitted.
     pub(in crate::data::executor) sequence: u64,
+    /// The highest LSN a write event of this core carried. A later write
+    /// event carries at least it, so the Event Plane never reads an event
+    /// applied out of LSN order as late data.
+    pub(in crate::data::executor) lsn: Lsn,
+    /// The node's outcome floor. A heartbeat reads it, so it advances on a
+    /// core that receives no request. `None` until boot wires it.
+    pub(in crate::data::executor) outcome_floor: Option<Arc<OutcomeFloor>>,
     /// The collections whose write events some Event Plane consumer reads.
     /// An engine that emits events on demand (a timeseries ingest) emits
     /// none for a collection outside it. Read lock-free. Holds no collection
@@ -27,6 +36,8 @@ impl EventOutlet {
         Self {
             producer: None,
             sequence: 0,
+            lsn: Lsn::ZERO,
+            outcome_floor: None,
             interest: EventInterest::new(),
         }
     }

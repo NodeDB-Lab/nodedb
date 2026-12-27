@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use super::CoreLoop;
+use crate::data::executor::task::ExecutionTask;
 use crate::engine::document::store::RowIdentity;
 use crate::event::types::{EventSource, RowId, WriteEvent, WriteOp};
 
@@ -36,14 +37,11 @@ impl CoreLoop {
     ///
     /// Called after a committed redo record installed and settled. Each
     /// write is emitted as a WriteEvent under its own source, dated by the
-    /// transaction's `commit_hlc`.
+    /// transaction's `commit_hlc`, at the LSN of the record `task` installed.
     pub(in crate::data::executor) fn emit_deferred_events(
         &mut self,
+        task: &ExecutionTask,
         writes: Vec<DeferredWrite>,
-        database_id: crate::types::DatabaseId,
-        tenant_id: crate::types::TenantId,
-        vshard_id: crate::types::VShardId,
-        commit_hlc: Option<u64>,
     ) {
         if self.events.producer.is_none() {
             return;
@@ -59,13 +57,13 @@ impl CoreLoop {
                 collection: Arc::from(write.collection.as_str()),
                 op: write.op,
                 row_id: RowId::row(write.identity),
-                lsn: self.watermark,
+                lsn: task.wal_lsn().unwrap_or(self.watermark),
                 // A deferred trigger event repeats a write whose own event
                 // already carries the record; catch-up never rebuilds it.
                 record: None,
-                database_id,
-                tenant_id,
-                vshard_id,
+                database_id: task.request.database_id,
+                tenant_id: task.request.tenant_id,
+                vshard_id: task.request.vshard_id,
                 source: write.source,
                 new_value: write.new_value.map(|v| Arc::from(v.as_slice())),
                 old_value: write.old_value.map(|v| Arc::from(v.as_slice())),
@@ -74,7 +72,7 @@ impl CoreLoop {
                 valid_interval: write.valid_interval,
                 user_id: None,
                 statement_digest: None,
-                commit_hlc,
+                commit_hlc: task.request.commit_hlc,
                 image_fault: write.image_fault,
             };
 

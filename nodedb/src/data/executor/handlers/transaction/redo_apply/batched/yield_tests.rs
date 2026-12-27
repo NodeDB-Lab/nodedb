@@ -769,6 +769,10 @@ fn the_heartbeat_stays_below_the_parked_lsn() {
     ring.tick();
     assert!(ring.core.has_parked_install());
     ring.core.advance_watermark(Lsn::new(LSN + 100));
+    ring.core
+        .floors
+        .applied_prefix
+        .observe_outcome_floor(Lsn::new(LSN + 100));
     assert_eq!(ring.core.heartbeat_lsn(), Lsn::new(LSN - 1));
 
     assert_ok(ring.tick_until_answered(INSTALL));

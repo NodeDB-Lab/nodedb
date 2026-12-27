@@ -396,6 +396,7 @@ pub fn spawn_data_plane_cores(
             compaction_config: compaction_cfg.clone(),
             system_metrics: Some(Arc::clone(&system_metrics)),
             event_producer: Some(event_producer),
+            outcome_floor: Some(dispatcher.outcome_floor()),
             event_interest: Arc::clone(&event_interest),
             governor: Arc::clone(&governor),
             quiesce: Some(Arc::clone(&quiesce)),

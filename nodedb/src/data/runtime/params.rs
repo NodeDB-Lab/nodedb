@@ -32,6 +32,8 @@ pub struct SpawnCoreParams<'a> {
     pub compaction_config: CoreCompactionConfig,
     pub system_metrics: Option<Arc<crate::control::metrics::SystemMetrics>>,
     pub event_producer: Option<crate::event::bus::EventProducer>,
+    /// The node's outcome floor, read by the core's heartbeat.
+    pub outcome_floor: Option<Arc<crate::bridge::dispatch::OutcomeFloor>>,
     /// The collections some Event Plane consumer reads, shared with the
     /// Control Plane registries that publish them.
     pub event_interest: Arc<crate::event::interest::EventInterest>,

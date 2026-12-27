@@ -327,13 +327,7 @@ impl CoreLoop {
         if writes.is_empty() {
             return;
         }
-        self.emit_deferred_events(
-            writes,
-            task.request.database_id,
-            task.request.tenant_id,
-            task.request.vshard_id,
-            task.request.commit_hlc,
-        );
+        self.emit_deferred_events(task, writes);
     }
 
     /// Emit one publish event per message the committed record carries, in
