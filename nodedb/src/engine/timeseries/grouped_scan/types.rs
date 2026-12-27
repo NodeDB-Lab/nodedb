@@ -120,9 +120,8 @@ pub(super) fn resolve_schema(
                         | ColumnType::Bool => AggColInfo::Skip,
                     }
                 }
-            } else if op == "count" {
-                AggColInfo::CountStar
             } else {
+                // An absent column is NULL in every row, so `count` stays 0.
                 AggColInfo::Skip
             }
         })
