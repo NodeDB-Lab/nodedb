@@ -187,6 +187,22 @@ impl CoreLoop {
         // statement is bounded to at most one such pass beyond its deadline.
         let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
 
+        // When the merged transaction overlay stages rows of this collection,
+        // a staged delete or update can drop or alter base rows, so the base
+        // scan cannot stop early at `limit`. The post-merge `.take(limit)`
+        // caps the final output.
+        let coll_key = (
+            task.request.database_id,
+            task.request.tenant_id,
+            collection.to_string(),
+        );
+        let base_limit =
+            if system_time.merges_txn_overlay() && self.txn_stages_collection(txn_id, &coll_key) {
+                usize::MAX
+            } else {
+                limit
+            };
+
         // ── Phase 1: flushed segments ───────────────────────────────────────
         // Read rows that were drained from the memtable during prior flushes.
         // These rows are older than anything in the current memtable.
@@ -203,7 +219,7 @@ impl CoreLoop {
                 engine_key: &engine_key,
                 schema,
                 projection,
-                limit,
+                limit: base_limit,
                 sort_keys,
                 filter_predicates: &filter_predicates,
                 rls_predicates: &rls_predicates,
@@ -239,7 +255,7 @@ impl CoreLoop {
         // Rows still in the active memtable (not yet flushed). Skipped when
         // the flushed pass already filled an unsorted limit; otherwise the
         // loop stops at the limit or the deadline, like the flushed pass.
-        if !block_skipped && (!sort_keys.is_empty() || matched.len() < limit) {
+        if !block_skipped && (!sort_keys.is_empty() || matched.len() < base_limit) {
             for scanned in engine.scan_memtable_versions(cut) {
                 let (_, row_surrogate, mut row) = match scanned {
                     Ok(scanned) => scanned,
@@ -308,7 +324,7 @@ impl CoreLoop {
                     return self.response_error(task, e);
                 }
                 matched.push((row_surrogate, row, obj));
-                if sort_keys.is_empty() && matched.len() >= limit {
+                if sort_keys.is_empty() && matched.len() >= base_limit {
                     break;
                 }
                 // Safe point: a row boundary. `expired` reads the clock once
@@ -333,13 +349,7 @@ impl CoreLoop {
         // never sees them, matching the Document engine's overlay merge.
         if let Some(txn_id) = txn_id
             && system_time.merges_txn_overlay()
-        {
-            let coll_key = (
-                task.request.database_id,
-                task.request.tenant_id,
-                collection.to_string(),
-            );
-            if let Err(e) = self.merge_overlay_into_columnar_scan(
+            && let Err(e) = self.merge_overlay_into_columnar_scan(
                 ColumnarOverlayMergeParams {
                     txn_id,
                     coll_key: &coll_key,
@@ -351,16 +361,16 @@ impl CoreLoop {
                     all_versions,
                 },
                 &mut matched,
-            ) {
-                // `merge_overlay_into_columnar_scan` returns
-                // `crate::Result<()>` (the overlay's own residual-predicate
-                // re-check can divide/modulo by zero) — propagate the typed
-                // error directly, matching both `document/read/scan.rs`'s
-                // generic `self.response_error(task, e)` pattern and
-                // `stage_columnar_dml.rs`'s identical call to this same
-                // function (`Err(e) => return Err(self.response_error(task, e))`).
-                return self.response_error(task, e);
-            }
+            )
+        {
+            // `merge_overlay_into_columnar_scan` returns
+            // `crate::Result<()>` (the overlay's own residual-predicate
+            // re-check can divide/modulo by zero) — propagate the typed
+            // error directly, matching both `document/read/scan.rs`'s
+            // generic `self.response_error(task, e)` pattern and
+            // `stage_columnar_dml.rs`'s identical call to this same
+            // function (`Err(e) => return Err(self.response_error(task, e))`).
+            return self.response_error(task, e);
         }
 
         if let Err(e) = order_matched(
@@ -407,6 +417,18 @@ impl CoreLoop {
         }
 
         self.response_with_payload(task, payload)
+    }
+
+    /// Whether transaction `txn_id` stages a row, a delete or a truncate of
+    /// `coll_key`.
+    fn txn_stages_collection(
+        &self,
+        txn_id: Option<crate::types::TxnId>,
+        coll_key: &(crate::types::DatabaseId, crate::types::TenantId, String),
+    ) -> bool {
+        txn_id
+            .and_then(|txn_id| self.txn_overlays.get(&txn_id))
+            .is_some_and(|overlay| overlay.stages_collection(coll_key))
     }
 }
 
