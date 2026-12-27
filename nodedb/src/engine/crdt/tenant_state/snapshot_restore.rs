@@ -41,6 +41,15 @@ impl TenantCrdtEngine {
         self.collections.insert(collection.to_owned(), replacement);
         Ok(())
     }
+
+    /// Whether this tenant engine holds no collections, constraint versions,
+    /// cross-engine array surrogates or validator state.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.collections.is_empty()
+            && self.constraint_versions.is_empty()
+            && self.array_surrogate_ids.is_empty()
+            && self.validator.is_empty()
+    }
 }
 
 #[cfg(test)]

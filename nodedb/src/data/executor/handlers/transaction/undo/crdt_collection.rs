@@ -55,7 +55,24 @@ impl CoreLoop {
     ) -> Result<(), UndoError> {
         let key = (undo.database_id, undo.tenant_id);
         if !undo.engine_existed {
-            self.crdt_engines.remove(&key);
+            let remove_engine = match self.crdt_engines.get_mut(&key) {
+                Some(engine) => {
+                    engine
+                        .restore_collection_snapshot(&undo.collection, None)
+                        .map_err(|e| {
+                            UndoError::failed(
+                                entry_index,
+                                format!("restoring the CRDT collection '{}'", undo.collection),
+                                e,
+                            )
+                        })?;
+                    engine.is_empty()
+                }
+                None => false,
+            };
+            if remove_engine {
+                self.crdt_engines.remove(&key);
+            }
             return Ok(());
         }
         let Some(engine) = self.crdt_engines.get_mut(&key) else {
@@ -78,3 +95,7 @@ impl CoreLoop {
             })
     }
 }
+
+#[cfg(test)]
+#[path = "crdt_collection_tests.rs"]
+mod tests;

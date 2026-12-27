@@ -36,6 +36,17 @@ impl Validator {
         Self::new_with_policies(constraints, dlq_capacity, PolicyRegistry::new(), 1000)
     }
 
+    /// Whether the validator holds no constraint, policy, queued delta,
+    /// suffix counter or signature verifier.
+    pub fn is_empty(&self) -> bool {
+        self.constraints.is_empty()
+            && self.dlq.is_empty()
+            && self.policies.is_empty()
+            && self.deferred.is_empty()
+            && self.suffix_counter.is_empty()
+            && self.delta_verifier.is_none()
+    }
+
     /// Create a new validator with custom policies and deferred queue.
     pub fn new_with_policies(
         constraints: ConstraintSet,
