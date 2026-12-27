@@ -185,6 +185,12 @@ impl CoreLoop {
                 tenant: task.request.tenant_id,
             });
         }
+        if declared.crdt {
+            keys.insert(FenceKey::CrdtTenant {
+                db,
+                tenant: task.request.tenant_id,
+            });
+        }
         self.arm_install_fence(keys);
         true
     }

@@ -15,7 +15,9 @@ use std::collections::BTreeSet;
 use crate::data::executor::core_loop::install_fence::FenceKey;
 use crate::types::{DatabaseId, TenantId};
 use crate::wal::RedoSubRecord;
-use crate::wal::redo::stream_keys::{sub_record_provenance, sub_record_writes_graph};
+use crate::wal::redo::stream_keys::{
+    sub_record_provenance, sub_record_writes_crdt, sub_record_writes_graph,
+};
 
 /// Add to `keys` the keys of the state the install of `sub` writes beside
 /// its collection. `db` and `tenant` are the installing request's. The
@@ -36,6 +38,10 @@ pub(in crate::data::executor) fn add_sub_record_keys(
     let graph = FenceKey::Graph { db, tenant };
     if !keys.contains(&graph) && sub_record_writes_graph(sub) {
         keys.insert(graph);
+    }
+    let crdt = FenceKey::CrdtTenant { db, tenant };
+    if !keys.contains(&crdt) && sub_record_writes_crdt(sub) {
+        keys.insert(crdt);
     }
 }
 

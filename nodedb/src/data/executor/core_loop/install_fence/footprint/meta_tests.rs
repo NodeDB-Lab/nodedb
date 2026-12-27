@@ -12,14 +12,18 @@ fn class(op: MetaOp) -> Footprint {
 }
 
 #[test]
-fn a_collection_drop_keys_its_collection_and_its_tenants_graph() {
+fn a_collection_drop_keys_its_collection_and_its_tenants_graph_and_crdt_state() {
     let drop = MetaOp::UnregisterCollection {
         tenant_id: TENANT.as_u64(),
         name: "a".into(),
         purge_lsn: 1,
         reclaim_l1_files: false,
     };
-    assert_eq!(class(drop), write(vec![key("a"), graph()]));
+    let crdt = FenceKey::CrdtTenant {
+        db: crate::types::DatabaseId::DEFAULT,
+        tenant: TENANT,
+    };
+    assert_eq!(class(drop), write(vec![key("a"), graph(), crdt]));
 }
 
 #[test]
@@ -365,6 +369,7 @@ mod redo {
                 stream_id: 42,
             }],
             graph: true,
+            crdt: false,
         }));
         assert_eq!(
             parked(class(apply(&marker, &["a"]))),
@@ -376,6 +381,24 @@ mod redo {
                 FenceKey::SyncStream {
                     producer_id: 7,
                     stream_id: 42,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_stream_marker_with_crdt_keys_crdt_tenant() {
+        let marker = marker_of(RedoStreamKeys::Declared(DeclaredStreamKeys {
+            crdt: true,
+            ..DeclaredStreamKeys::default()
+        }));
+        assert_eq!(
+            parked(class(apply(&marker, &["a"]))),
+            BTreeSet::from([
+                key("a"),
+                FenceKey::CrdtTenant {
+                    db: crate::types::DatabaseId::DEFAULT,
+                    tenant: super::TENANT,
                 },
             ])
         );

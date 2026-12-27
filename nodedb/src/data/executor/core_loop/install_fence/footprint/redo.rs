@@ -105,11 +105,13 @@ fn declared_footprint(named: KeySet<'_>, declared: &DeclaredStreamKeys) -> Footp
                 .copied()
                 .map(FenceKey::of_sync_stream),
         );
-    if declared.graph {
-        read.graph().write_after_park_or_core()
+    let read = if declared.graph { read.graph() } else { read };
+    let read = if declared.crdt {
+        read.crdt_tenant()
     } else {
-        read.write_after_park_or_core()
-    }
+        read
+    };
+    read.write_after_park_or_core()
 }
 
 /// The keys `plan` names beside its record: its written collections, its

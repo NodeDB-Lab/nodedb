@@ -38,6 +38,14 @@ pub fn sub_record_writes_graph(sub: &RedoSubRecord) -> bool {
             && zerompk::from_msgpack::<EdgeDeleteRedo>(payload).is_ok())
 }
 
+/// Whether the install of `sub` writes the tenant's CRDT engine state.
+pub fn sub_record_writes_crdt(sub: &RedoSubRecord) -> bool {
+    matches!(
+        RecordType::from_raw(sub.record_type),
+        Some(RecordType::CrdtDelta | RecordType::CrdtListOp | RecordType::CrdtDocOp)
+    )
+}
+
 /// The provenance of the sync frame `sub` holds, as the committed-redo
 /// arm that advances its mark reads it. `None` for a sub-record whose arm
 /// advances no mark.

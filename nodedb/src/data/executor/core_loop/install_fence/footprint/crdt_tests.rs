@@ -95,3 +95,34 @@ fn a_read_keys_its_collection_alone() {
         Footprint::Keys(vec![key("cr")])
     );
 }
+
+#[test]
+fn doc_and_list_writes_key_crdt_tenant() {
+    let upsert = PhysicalPlan::Crdt(CrdtOp::DocUpsert {
+        collection: coll("cr"),
+        document_id: "d1".into(),
+        fields: Vec::new(),
+        surrogate: nodedb_types::Surrogate::new(1),
+        partial: false,
+        verb: nodedb_physical::physical_plan::CrdtWriteVerb::Insert,
+        valid_time: Default::default(),
+        returning: None,
+        rls_filters: Vec::new(),
+    });
+    assert_eq!(
+        plan_footprint(&upsert, &scope()),
+        write(vec![key("cr"), tenant()])
+    );
+    let list_ins = PhysicalPlan::Crdt(CrdtOp::ListInsert {
+        collection: coll("cr"),
+        document_id: "d1".into(),
+        list_path: "items".into(),
+        index: 0,
+        fields: Vec::new(),
+        surrogate: nodedb_types::Surrogate::new(1),
+    });
+    assert_eq!(
+        plan_footprint(&list_ins, &scope()),
+        write(vec![key("cr"), tenant()])
+    );
+}

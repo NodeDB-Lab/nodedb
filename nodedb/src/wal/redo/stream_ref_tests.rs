@@ -34,6 +34,7 @@ fn stream_ref() -> RedoStreamRef {
                 stream_id: 42,
             }],
             graph: true,
+            crdt: false,
         }),
     }
 }

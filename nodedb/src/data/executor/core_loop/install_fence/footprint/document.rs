@@ -34,16 +34,22 @@ pub(super) fn document_footprint(op: &DocumentOp, scope: &Scope) -> Footprint {
         | DocumentOp::Merge { .. }
         | DocumentOp::ApplyBalanceDelta { .. }
         | DocumentOp::ResolvedWrite { .. } => row_write(op, scope),
-        // Collection config and index ops write the collection alone.
-        DocumentOp::Register { collection, .. }
-        | DocumentOp::DropIndex { collection, .. }
-        | DocumentOp::BackfillIndex { collection, .. } => write_of(collection, scope),
+        // A register installs the collection's conflict policy and incarnation
+        // in the CRDT state of the tenant.
+        DocumentOp::Register { collection, .. } => KeySet::new(scope)
+            .collection(collection)
+            .crdt_tenant()
+            .write(),
+        // Index ops write the collection alone.
+        DocumentOp::DropIndex { collection, .. } | DocumentOp::BackfillIndex { collection, .. } => {
+            write_of(collection, scope)
+        }
         DocumentOp::RegisterBatch(specs) => {
             let mut keys = KeySet::new(scope);
             for spec in specs {
                 keys = keys.collection(&spec.collection);
             }
-            keys.write()
+            keys.crdt_tenant().write()
         }
         DocumentOp::InsertSelect {
             target_collection, ..

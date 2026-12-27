@@ -16,7 +16,7 @@ use nodedb_types::QualifiedCollection;
 use crate::types::TenantId;
 
 use super::class::{Footprint, Scope};
-use super::keys::{KeySet, read_of, write_of};
+use super::keys::{KeySet, read_of};
 
 pub(super) fn crdt_footprint(op: &CrdtOp, scope: &Scope<'_>) -> Footprint {
     match op {
@@ -68,7 +68,10 @@ pub(super) fn crdt_footprint(op: &CrdtOp, scope: &Scope<'_>) -> Footprint {
         | CrdtOp::DocUpsert { collection, .. }
         | CrdtOp::DocDelete { collection, .. }
         | CrdtOp::DocDeleteMany { collection, .. }
-        | CrdtOp::DocTruncate { collection, .. } => write_of(collection, scope),
+        | CrdtOp::DocTruncate { collection, .. } => KeySet::new(scope)
+            .collection(collection)
+            .crdt_tenant_of(scope.tenant)
+            .write(),
         // The compaction publishes a checkpoint of every CRDT engine.
         CrdtOp::CompactAtVersion { .. } => Footprint::Core,
     }

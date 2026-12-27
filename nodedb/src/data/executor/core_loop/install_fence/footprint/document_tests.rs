@@ -117,3 +117,37 @@ fn a_read_keys_its_collection() {
 
     assert_eq!(class(get), Footprint::Keys(vec![key("a")]));
 }
+
+/// A register writes the conflict policy and the incarnation of its
+/// collection into the CRDT state every collection of the tenant shares.
+#[test]
+fn a_register_keys_the_crdt_state_of_its_tenant() {
+    let register = DocumentOp::Register {
+        collection: coll("r"),
+        indexes: Vec::new(),
+        crdt_enabled: false,
+        storage_mode: nodedb_physical::physical_plan::StorageMode::Schemaless,
+        enforcement: Default::default(),
+        bitemporal: false,
+        conflict_policy: None,
+        timeseries: None,
+        vector_primary: None,
+        vector_fields: Vec::new(),
+        declared_columns: Vec::new(),
+        declared_key: None,
+        text_fields: Default::default(),
+        incarnation: Default::default(),
+        digest: 0,
+        added_columns: Vec::new(),
+        pending: None,
+    };
+    let crdt = || crate::data::executor::core_loop::install_fence::FenceKey::CrdtTenant {
+        db: crate::types::DatabaseId::DEFAULT,
+        tenant: super::super::keys::tests::TENANT,
+    };
+    assert_eq!(class(register), write(vec![key("r"), crdt()]));
+    assert_eq!(
+        class(DocumentOp::RegisterBatch(Vec::new())),
+        write(vec![crdt()])
+    );
+}
