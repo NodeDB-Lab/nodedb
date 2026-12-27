@@ -50,3 +50,23 @@ fn a_nan_score_ranks_below_every_real_hit() {
     let ids: Vec<&str> = results.iter().map(|r| r.doc_id.as_str()).collect();
     assert_eq!(ids, ["d7", "d5", "d3", "d1"]);
 }
+
+/// A posting list that does not decode fails the write. Starting from an
+/// empty list would drop every other document of the token.
+#[test]
+fn a_posting_list_that_does_not_decode_fails_the_write() {
+    let (idx, _dir) = open_test_index();
+    idx.index_document("docs", "d1", &vec![(1, 0.5)]).unwrap();
+    let txn = idx.db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(SPARSE_POSTINGS).unwrap();
+        assert!(
+            table
+                .insert("docs:1", [0xc1u8].as_slice())
+                .unwrap()
+                .is_some()
+        );
+    }
+    txn.commit().unwrap();
+    assert!(idx.index_document("docs", "d2", &vec![(1, 0.9)]).is_err());
+}

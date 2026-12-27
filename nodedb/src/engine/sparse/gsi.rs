@@ -77,8 +77,18 @@ impl GsiStore {
             detail: format!("open: {e}"),
         })?;
         {
-            let _ = write_txn.open_table(GSI_TABLE);
-            let _ = write_txn.open_table(GSI_META);
+            write_txn
+                .open_table(GSI_TABLE)
+                .map_err(|e| crate::Error::Storage {
+                    engine: "gsi".into(),
+                    detail: format!("open table: {e}"),
+                })?;
+            write_txn
+                .open_table(GSI_META)
+                .map_err(|e| crate::Error::Storage {
+                    engine: "gsi".into(),
+                    detail: format!("open table: {e}"),
+                })?;
         }
         write_txn.commit().map_err(|e| crate::Error::Storage {
             engine: "gsi".into(),
@@ -196,16 +206,21 @@ impl GsiStore {
                 let Some(value_str) = value else { continue };
 
                 let key = Self::entry_key(tenant_id, collection, &idx_meta.index_name, &value_str);
-                let mut entries: Vec<GsiEntry> = match table.get(key.as_str()) {
-                    Ok(Some(guard)) => match zerompk::from_msgpack(guard.value()) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            tracing::warn!(index = %key, error = %e, "GSI entry deserialization failed, starting fresh");
-                            Vec::new()
-                        }
-                    },
-                    _ => Vec::new(),
-                };
+                // A read or decode error fails the write: starting from an
+                // empty list would drop every other document of this key.
+                let mut entries: Vec<GsiEntry> =
+                    match table.get(key.as_str()).map_err(|e| crate::Error::Storage {
+                        engine: "gsi".into(),
+                        detail: format!("read entry {key}: {e}"),
+                    })? {
+                        Some(guard) => zerompk::from_msgpack(guard.value()).map_err(|e| {
+                            crate::Error::Storage {
+                                engine: "gsi".into(),
+                                detail: format!("decode entry {key}: {e}"),
+                            }
+                        })?,
+                        None => Vec::new(),
+                    };
 
                 // Remove existing entry for this doc (update case).
                 entries.retain(|e| {
@@ -266,14 +281,10 @@ impl GsiStore {
 
         match table.get(key.as_str()) {
             Ok(Some(guard)) => {
-                let entries: Vec<GsiEntry> = match zerompk::from_msgpack(guard.value()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(index = %key, error = %e, "GSI lookup deserialization failed");
-                        Vec::new()
-                    }
-                };
-                Ok(entries)
+                zerompk::from_msgpack(guard.value()).map_err(|e| crate::Error::Storage {
+                    engine: "gsi".into(),
+                    detail: format!("decode entry {key}: {e}"),
+                })
             }
             Ok(None) => Ok(Vec::new()),
             Err(e) => Err(crate::Error::Storage {
@@ -313,16 +324,13 @@ impl GsiStore {
                 engine: "gsi".into(),
                 detail: format!("entry: {e}"),
             })?;
-            match zerompk::from_msgpack::<GsiMeta>(entry.1.value()) {
-                Ok(meta) => result.push(meta),
-                Err(e) => {
-                    tracing::warn!(
-                        key = %entry.0.value(),
-                        error = %e,
-                        "GSI metadata deserialization failed, skipping entry"
-                    );
-                }
-            }
+            // A skipped index would miss every later write to its collection.
+            let meta: GsiMeta =
+                zerompk::from_msgpack(entry.1.value()).map_err(|e| crate::Error::Storage {
+                    engine: "gsi".into(),
+                    detail: format!("decode index {}: {e}", entry.0.value()),
+                })?;
+            result.push(meta);
         }
         Ok(result)
     }

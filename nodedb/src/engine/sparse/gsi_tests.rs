@@ -135,3 +135,60 @@ fn tenant_isolation_for_same_index_and_value() {
         .unwrap();
     assert!(t3.is_empty());
 }
+
+/// Overwrite the value under `key` with bytes that do not decode.
+fn corrupt(store: &GsiStore, table: TableDefinition<&str, &[u8]>, key: &str) {
+    let txn = store.db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(table).unwrap();
+        assert!(
+            table.insert(key, [0xc1u8].as_slice()).unwrap().is_some(),
+            "the key holds a value"
+        );
+    }
+    txn.commit().unwrap();
+}
+
+/// An entry that does not decode is an error for a read and for a write. An
+/// empty list would hide its documents, and the write would drop them.
+#[test]
+fn an_entry_that_does_not_decode_is_an_error() {
+    let (store, _dir) = open_store();
+    store
+        .create_index(1, "users", "email_idx", "email", vec![])
+        .unwrap();
+    let doc = serde_json::json!({"email": "a@example.com"});
+    let indexes = store.list_indexes(1, "users").unwrap();
+    store
+        .index_document(1, "users", "u1", 0, &doc, &indexes)
+        .unwrap();
+    let key = GsiStore::entry_key(1, "users", "email_idx", "a@example.com");
+    corrupt(&store, GSI_TABLE, &key);
+
+    assert!(
+        store
+            .lookup(1, "users", "email_idx", "a@example.com")
+            .is_err()
+    );
+    assert!(
+        store
+            .index_document(1, "users", "u2", 0, &doc, &indexes)
+            .is_err()
+    );
+}
+
+#[test]
+fn an_index_that_does_not_decode_is_an_error() {
+    let (store, _dir) = open_store();
+    store
+        .create_index(1, "users", "email_idx", "email", vec![])
+        .unwrap();
+    let key = {
+        let txn = store.db.begin_read().unwrap();
+        let table = txn.open_table(GSI_META).unwrap();
+        let entry = table.iter().unwrap().next().unwrap().unwrap();
+        entry.0.value().to_string()
+    };
+    corrupt(&store, GSI_META, &key);
+    assert!(store.list_indexes(1, "users").is_err());
+}

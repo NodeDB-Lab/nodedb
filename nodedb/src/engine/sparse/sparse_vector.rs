@@ -53,6 +53,27 @@ pub struct SparseVectorIndex {
     db: Arc<Database>,
 }
 
+fn storage(action: &str, error: impl std::fmt::Display) -> crate::Error {
+    crate::Error::Storage {
+        engine: "sparse_vector".into(),
+        detail: format!("{action}: {error}"),
+    }
+}
+
+/// The posting list under `key`, empty when the token has none. A read or
+/// decode error is an error: an empty list would overwrite the stored one.
+fn load_postings(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> crate::Result<Vec<SparsePosting>> {
+    match table.get(key).map_err(|e| storage("read postings", e))? {
+        Some(guard) => {
+            zerompk::from_msgpack(guard.value()).map_err(|e| storage("decode postings", e))
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
 impl SparseVectorIndex {
     /// Open or create the sparse vector index.
     pub fn open(db: Arc<Database>) -> crate::Result<Self> {
@@ -61,8 +82,12 @@ impl SparseVectorIndex {
             detail: format!("open write txn: {e}"),
         })?;
         {
-            let _ = write_txn.open_table(SPARSE_POSTINGS);
-            let _ = write_txn.open_table(SPARSE_NORMS);
+            write_txn
+                .open_table(SPARSE_POSTINGS)
+                .map_err(|e| storage("open table", e))?;
+            write_txn
+                .open_table(SPARSE_NORMS)
+                .map_err(|e| storage("open table", e))?;
         }
         write_txn.commit().map_err(|e| crate::Error::Storage {
             engine: "sparse_vector".into(),
@@ -111,12 +136,7 @@ impl SparseVectorIndex {
                     continue;
                 }
                 let key = format!("{collection}:{token_id}");
-                let mut postings: Vec<SparsePosting> = postings_table
-                    .get(key.as_str())
-                    .ok()
-                    .flatten()
-                    .and_then(|g| zerompk::from_msgpack(g.value()).ok())
-                    .unwrap_or_default();
+                let mut postings: Vec<SparsePosting> = load_postings(&postings_table, &key)?;
 
                 // Remove existing posting for this doc (update case).
                 postings.retain(|p| p.doc_id != doc_id);
@@ -206,8 +226,8 @@ impl SparseVectorIndex {
                         detail: format!("entry: {e}"),
                     })?;
                     let key = entry.0.value().to_string();
-                    let postings: Vec<SparsePosting> =
-                        zerompk::from_msgpack(entry.1.value()).unwrap_or_default();
+                    let postings: Vec<SparsePosting> = zerompk::from_msgpack(entry.1.value())
+                        .map_err(|e| storage("decode postings", e))?;
                     if postings.iter().any(|p| p.doc_id == doc_id) {
                         let filtered: Vec<SparsePosting> = postings
                             .into_iter()
@@ -244,7 +264,12 @@ impl SparseVectorIndex {
 
             // Remove norm entry.
             let norm_key = format!("{collection}:{doc_id}");
-            let _ = norms_table.remove(norm_key.as_str());
+            norms_table
+                .remove(norm_key.as_str())
+                .map_err(|e| crate::Error::Storage {
+                    engine: "sparse_vector".into(),
+                    detail: format!("remove norm {norm_key}: {e}"),
+                })?;
         }
         write_txn.commit().map_err(|e| crate::Error::Storage {
             engine: "sparse_vector".into(),
@@ -287,12 +312,9 @@ impl SparseVectorIndex {
                 continue;
             }
             let key = format!("{collection}:{token_id}");
-            if let Ok(Some(guard)) = postings_table.get(key.as_str()) {
-                let postings: Vec<SparsePosting> =
-                    zerompk::from_msgpack(guard.value()).unwrap_or_default();
-                if !postings.is_empty() {
-                    term_postings.push((query_weight, postings));
-                }
+            let postings = load_postings(&postings_table, &key)?;
+            if !postings.is_empty() {
+                term_postings.push((query_weight, postings));
             }
         }
 
