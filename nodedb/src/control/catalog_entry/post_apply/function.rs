@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Function post-apply side effects — clear the parsed block
-//! cache so the next call re-parses the new body.
+//! Function post-apply side effects: clear the parsed block cache so the next
+//! call re-parses the new body, and tell the connected Lite sessions.
 
 use crate::control::security::catalog::function_types::StoredFunction;
+use crate::control::server::sync::definition_message::{
+    DefinitionKind, send_delete, send_function,
+};
 use crate::control::state::SharedState;
 
 pub fn put(func: StoredFunction, shared: &SharedState) {
@@ -20,6 +23,7 @@ pub fn put(func: StoredFunction, shared: &SharedState) {
         &func.owner,
         shared,
     );
+    send_function(shared, &func);
 }
 
 pub fn delete(
@@ -35,4 +39,15 @@ pub fn delete(
         tenant_id,
         &name,
     );
+    send_delete(
+        shared,
+        DefinitionKind::Function,
+        database_id,
+        tenant_id,
+        &name,
+    );
 }
+
+#[cfg(test)]
+#[path = "function_tests.rs"]
+mod tests;

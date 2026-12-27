@@ -4,11 +4,8 @@
 //!
 //! The privilege gate, parsing, body compilation/validation, StoredFunction
 //! build, catalog propose-and-apply, dependency extraction into the
-//! replicated definition, Lite definition-sync broadcast, and the
-//! `audit_record` call run here. The result is the protocol-neutral
+//! replicated definition, and the `audit_record` call run here. The result is the protocol-neutral
 //! [`DdlResult`] / [`DdlError`].
-
-use nodedb_types::sync::wire::DefinitionSyncMsg;
 
 use crate::control::security::catalog::{FunctionLanguage, StoredFunction};
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -172,9 +169,6 @@ pub async fn create_function(
     // included.
     propose_function(state, database_id, &stored, parsed.or_replace).await?;
 
-    // Broadcast to connected Lite sessions after the catalog commit is durable.
-    emit_function_put(state, &stored);
-
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
         Some(identity.tenant_id),
@@ -184,63 +178,3 @@ pub async fn create_function(
 
     Ok(status("CREATE FUNCTION"))
 }
-
-/// Broadcast the stored function to all connected Lite sessions.
-///
-/// Called after `propose_and_apply` succeeds — the catalog mutation is
-/// durable before this runs, so no Lite client can receive a definition
-/// that gets rolled back.
-pub(crate) fn emit_function_put(state: &SharedState, stored: &StoredFunction) {
-    match sync_message(stored) {
-        Ok(msg) => {
-            state.definition_sync_fanout.broadcast(&msg);
-        }
-        Err(e) => {
-            tracing::warn!(
-                name = %stored.name,
-                error = %e,
-                "definition_sync: failed to serialize function payload; skipping broadcast"
-            );
-        }
-    }
-}
-
-/// The message that leaves Lite with `stored`, or with no function of its name.
-///
-/// Lite evaluates SQL bodies only. A WASM function has none, so its message
-/// removes the SQL function it replaced.
-fn sync_message(stored: &StoredFunction) -> Result<DefinitionSyncMsg, sonic_rs::Error> {
-    let (action, payload) = match stored.language {
-        FunctionLanguage::Sql => ("put", lite_definition(stored)?),
-        FunctionLanguage::Wasm => ("delete", Vec::new()),
-    };
-    Ok(DefinitionSyncMsg {
-        tenant_id: stored.tenant_id,
-        database_id: stored.database_id.as_u64(),
-        definition_type: "function".into(),
-        name: stored.name.clone(),
-        action: action.into(),
-        payload,
-    })
-}
-
-/// The JSON of the fields `LiteStoredFunction` has.
-fn lite_definition(stored: &StoredFunction) -> Result<Vec<u8>, sonic_rs::Error> {
-    let lite_params: Vec<serde_json::Value> = stored
-        .parameters
-        .iter()
-        .map(|p| serde_json::json!({ "name": p.name, "data_type": p.data_type }))
-        .collect();
-    sonic_rs::to_vec(&serde_json::json!({
-        "name": stored.name,
-        "parameters": lite_params,
-        "return_type": stored.return_type,
-        "body_sql": stored.body_sql,
-        "owner": stored.owner,
-        "created_at": stored.created_at,
-    }))
-}
-
-#[cfg(test)]
-#[path = "handler_tests.rs"]
-mod tests;

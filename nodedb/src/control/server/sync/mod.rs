@@ -8,6 +8,7 @@ pub mod columnar_delete_handler;
 pub mod columnar_handler;
 mod columnar_row_pk;
 pub mod definition_fanout;
+pub(crate) mod definition_message;
 pub mod dlq;
 pub mod fts_handler;
 mod fts_session;

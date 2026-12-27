@@ -16,7 +16,6 @@ use crate::control::state::SharedState;
 use super::super::super::catalog::propose_and_apply_async;
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_owner_candidate, require_tenant_admin, status};
-use super::create::emit_trigger_put;
 
 /// Handle `DROP TRIGGER [IF EXISTS] <name>`
 pub async fn drop_trigger(
@@ -59,20 +58,6 @@ pub async fn drop_trigger(
     };
     propose_and_apply_async(state, &entry).await?;
 
-    // Broadcast deletion to connected Lite sessions.
-    {
-        use nodedb_types::sync::wire::DefinitionSyncMsg;
-        let msg = DefinitionSyncMsg {
-            tenant_id,
-            database_id: database_id.as_u64(),
-            definition_type: "trigger".into(),
-            name: name.clone(),
-            action: "delete".into(),
-            payload: vec![],
-        };
-        state.definition_sync_fanout.broadcast(&msg);
-    }
-
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
         Some(identity.tenant_id),
@@ -114,11 +99,10 @@ pub async fn alter_trigger(
 
     let tenant_id = identity.tenant_id.as_u64();
 
-    let trigger = rewrite_trigger(state, database_id, tenant_id, name, |trigger| {
+    rewrite_trigger(state, database_id, tenant_id, name, |trigger| {
         trigger.enabled = enabled;
     })
     .await?;
-    emit_trigger_put(state, &trigger);
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
@@ -150,11 +134,10 @@ async fn alter_trigger_owner(
     require_owner_candidate(state, identity, &new_owner)?;
 
     let mut old_owner = String::new();
-    let trigger = rewrite_trigger(state, database_id, tenant_id, name, |trigger| {
+    rewrite_trigger(state, database_id, tenant_id, name, |trigger| {
         old_owner = std::mem::replace(&mut trigger.owner, new_owner.clone());
     })
     .await?;
-    emit_trigger_put(state, &trigger);
 
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,

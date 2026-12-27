@@ -4,6 +4,7 @@
 // as a module from two places is compiled twice under two paths.
 #[path = "catalog_integrity_helpers/mod.rs"]
 mod catalog_integrity_helpers;
+mod definition_sync_in_transaction;
 #[path = "snapshot_rt_common/mod.rs"]
 mod snapshot_rt_common;
 #[path = "../../support/mod.rs"]

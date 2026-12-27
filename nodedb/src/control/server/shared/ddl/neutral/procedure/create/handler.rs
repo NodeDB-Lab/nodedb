@@ -4,7 +4,7 @@
 //!
 //! The privilege gate, parsing, or-replace pre-check, body parse validation,
 //! StoredProcedure build, catalog propose-and-apply, routability extraction,
-//! Lite definition-sync broadcast, and the `audit_record` call run here. The
+//! and the `audit_record` call run here. The
 //! result is the protocol-neutral [`DdlResult`] / [`DdlError`].
 
 use crate::control::security::catalog::procedure_types::StoredProcedure;
@@ -87,9 +87,6 @@ pub async fn create_procedure(
         return Err(duplicate());
     }
 
-    // Broadcast to connected Lite sessions after the catalog commit is durable.
-    emit_procedure_put(state, &stored);
-
     state.audit_record(
         crate::control::security::audit::AuditEvent::AdminAction,
         Some(identity.tenant_id),
@@ -98,56 +95,4 @@ pub async fn create_procedure(
     );
 
     Ok(status("CREATE PROCEDURE"))
-}
-
-/// Encode the stored procedure and broadcast a `DefinitionSyncMsg` to all
-/// connected Lite sessions after the catalog commit is durable.
-fn emit_procedure_put(
-    state: &crate::control::state::SharedState,
-    stored: &crate::control::security::catalog::procedure_types::StoredProcedure,
-) {
-    use nodedb_types::sync::wire::DefinitionSyncMsg;
-
-    let lite_params: Vec<serde_json::Value> = stored
-        .parameters
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "name": p.name,
-                "data_type": p.data_type,
-                "direction": p.direction.as_str(),
-            })
-        })
-        .collect();
-
-    let payload_json = serde_json::json!({
-        "name": stored.name,
-        "parameters": lite_params,
-        "body_sql": stored.body_sql,
-        "max_iterations": stored.max_iterations,
-        "timeout_secs": stored.timeout_secs,
-        "owner": stored.owner,
-        "created_at": stored.created_at,
-    });
-
-    match sonic_rs::to_vec(&payload_json) {
-        Ok(payload) => {
-            let msg = DefinitionSyncMsg {
-                tenant_id: stored.tenant_id,
-                database_id: stored.database_id.as_u64(),
-                definition_type: "procedure".into(),
-                name: stored.name.clone(),
-                action: "put".into(),
-                payload,
-            };
-            state.definition_sync_fanout.broadcast(&msg);
-        }
-        Err(e) => {
-            tracing::warn!(
-                name = %stored.name,
-                error = %e,
-                "definition_sync: failed to serialize procedure payload; skipping broadcast"
-            );
-        }
-    }
 }
