@@ -64,3 +64,21 @@ async fn is_draining_until_every_holder_releases() {
     assert!(!q.is_draining(DB, 1, "c"));
     assert!(q.try_start_scan(DB, 1, "c").is_ok());
 }
+
+/// A parked waiter can hold the last reference to the registry. Its drop must
+/// end the notification before the registry that owns it. Miri reports the
+/// reverse order.
+#[test]
+fn a_parked_waiter_drops_with_the_last_registry_reference() {
+    let q = CollectionQuiesce::new();
+    let scan = q.try_start_scan(DB, 1, "c").unwrap();
+    let mut waiter = Box::pin(q.wait_until_drained(DB, 1, "c"));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+    drop(scan);
+    let registry = Arc::downgrade(&q);
+    drop(q);
+    assert_eq!(registry.strong_count(), 1, "the waiter holds the last one");
+    drop(waiter);
+    assert_eq!(registry.strong_count(), 0);
+}
