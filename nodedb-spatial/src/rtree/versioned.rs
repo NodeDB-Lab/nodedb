@@ -21,6 +21,12 @@ impl RTree {
         self.entries().into_iter().find(|e| e.id == id)
     }
 
+    /// The ordinal live entry `id` starts at. [`UNVERSIONED`] when the entry
+    /// is visible at every cut, or when no live entry has the id.
+    pub fn live_start(&self, id: EntryId) -> i64 {
+        self.history.live_start(id)
+    }
+
     /// Remove live entry `id`, which indexes row `document_id`, and keep it
     /// as history ended at `sys_to`. Returns the removed bbox, `None` when
     /// no live entry has the id.
@@ -56,15 +62,13 @@ impl RTree {
         self.delete(id)
     }
 
-    /// Put entry `id` back live with `bbox`: the reversal of an end at
-    /// `sys_to`. The ended entry leaves the history, and the live entry
-    /// starts at its start again. Without such an ended entry the entry is
-    /// live at every cut.
-    pub fn restore_ended(&mut self, id: EntryId, bbox: BoundingBox, sys_to: i64) {
-        let sys_from = self
-            .history
-            .take_ended(id, sys_to)
-            .map_or(UNVERSIONED, |e| e.sys_from);
+    /// Put entry `id` back live from `sys_from` with `bbox`: the reversal of
+    /// an [`Self::end_at`] at `sys_to`. When that end kept no history, every
+    /// ended entry stays.
+    pub fn reverse_end(&mut self, id: EntryId, bbox: BoundingBox, sys_from: i64, sys_to: i64) {
+        if sys_to != UNVERSIONED && sys_from < sys_to {
+            self.history.take_ended(id, sys_to);
+        }
         self.insert_at(RTreeEntry { id, bbox }, sys_from);
     }
 
@@ -113,6 +117,23 @@ impl RTree {
     /// The history as a checkpoint carries it.
     pub fn history_rows(&self) -> HistoryRows {
         self.history.rows()
+    }
+
+    /// Keep one ended `entry` as history. The live entries and the other
+    /// ended entries stay. The entry is in the tree's SRID, so it fixes that
+    /// SRID as a live entry does.
+    pub fn push_ended(&mut self, entry: EndedEntry) {
+        self.srid_fixed = true;
+        let mut history = std::mem::take(&mut self.history);
+        history.push_ended(self, entry);
+        self.history = history;
+    }
+
+    /// Drop the ended entry `id` that ended at `sys_to`: the reversal of
+    /// [`Self::push_ended`]. The live entries stay. Returns whether the
+    /// history held it.
+    pub fn forget_ended(&mut self, id: EntryId, sys_to: i64) -> bool {
+        self.history.take_ended(id, sys_to).is_some()
     }
 
     /// Install `rows` as the history of a tree restored from a checkpoint.
@@ -244,10 +265,74 @@ mod tests {
         );
         // Roll the update back: forget the new entry, restore the old one.
         assert!(tree.forget(1));
-        tree.restore_ended(1, point(1.0), 20);
+        tree.reverse_end(1, point(1.0), 10, 20);
         assert_eq!(tree.ended_len(), 0);
         assert!(rows_at(&tree, 5).is_empty());
         assert_eq!(rows_at(&tree, 25), vec!["live:1"]);
+    }
+
+    /// An end at the entry's own start keeps no history, so its reversal
+    /// leaves the older entry that ended at that ordinal in place.
+    #[test]
+    fn reversing_an_end_at_the_start_keeps_the_older_entry() {
+        let mut tree = RTree::new(test_memory(), TreeSrid::WGS84);
+        let entry = |x: f64| RTreeEntry {
+            id: 1,
+            bbox: point(x),
+        };
+        tree.insert_at(entry(1.0), 1);
+        tree.end_at(1, "d1", 5);
+        tree.insert_at(entry(2.0), 5);
+        let before = tree.history_rows();
+
+        assert_eq!(tree.live_start(1), 5);
+        tree.end_at(1, "d1", 5);
+        tree.reverse_end(1, point(2.0), 5, 5);
+
+        assert_eq!(tree.history_rows(), before);
+        assert_eq!(rows_at(&tree, 3), vec!["ended:1@1"]);
+        assert_eq!(rows_at(&tree, 7), vec!["live:1"]);
+    }
+
+    #[test]
+    fn entries_ending_at_one_ordinal_leave_last_kept_first() {
+        let mut tree = RTree::new(test_memory(), TreeSrid::WGS84);
+        for sys_from in [5, 10] {
+            tree.push_ended(EndedEntry {
+                entry_id: 1,
+                document_id: "d1".to_string(),
+                bbox: point(1.0),
+                sys_from,
+                sys_to: 20,
+            });
+        }
+        assert!(tree.forget_ended(1, 20));
+        assert_eq!(rows_at(&tree, 15), vec!["ended:1@5"]);
+        assert!(tree.forget_ended(1, 20));
+        assert_eq!(tree.ended_len(), 0);
+        assert!(!tree.forget_ended(1, 20));
+    }
+
+    /// An ended entry fixes the SRID of a tree with no live entry. The SRID
+    /// is free again only once the entry left the history.
+    #[test]
+    fn an_ended_entry_alone_fixes_the_srid() {
+        let mut tree = RTree::new(test_memory(), TreeSrid::WGS84);
+        let utm = crate::test_support::utm48n();
+        tree.push_ended(EndedEntry {
+            entry_id: 1,
+            document_id: "d1".to_string(),
+            bbox: point(1.0),
+            sys_from: 10,
+            sys_to: 20,
+        });
+        assert!(tree.srid_fixed());
+        assert!(tree.bind_srid(utm).is_err());
+        tree.release_srid();
+        assert!(tree.srid_fixed(), "the ended entry holds it");
+        assert!(tree.forget_ended(1, 20));
+        tree.release_srid();
+        assert!(tree.accepts_srid(utm.srid));
     }
 
     #[test]

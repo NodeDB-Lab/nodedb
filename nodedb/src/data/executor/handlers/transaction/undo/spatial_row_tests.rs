@@ -142,3 +142,56 @@ fn undo_of_a_delete_without_a_new_version_restores_the_entry() {
     assert_eq!(core.spatial_indexes[&key].ended_len(), 0);
     assert_eq!(core.spatial_doc_map.get(&doc_map_key), Some(&document));
 }
+
+/// A write at the ordinal the row already has ends no history. Its undo puts
+/// the entry back live from the ordinal it started at, so a cut below that
+/// start still sees no geometry.
+#[test]
+fn a_rolled_back_spatial_write_keeps_the_start_of_the_prior_entry() {
+    use nodedb_spatial::rtree::RTreeEntry;
+
+    use crate::engine::spatial::{RTree, TreeSrid};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let surrogate = Surrogate::new(3);
+    let row = StorageKey::for_surrogate(surrogate);
+    core.sparse
+        .put(0, TID, "places", &row, b"before", 100)
+        .expect("seed row");
+    let entry_id = fnv1a_hash(row.to_string().as_bytes());
+    let bbox = BoundingBox::new(1.0, 2.0, 1.0, 2.0);
+    let key: SpatialIndexKey = (
+        DatabaseId::DEFAULT,
+        TenantId::new(TID),
+        "places".to_string(),
+        "geom".to_string(),
+    );
+    let memory = nodedb_mem::ScopedMemory::new(
+        core.governor.clone(),
+        key.0,
+        key.1,
+        nodedb_mem::EngineId::Spatial,
+    );
+    let mut rtree = RTree::new(memory, TreeSrid::WGS84);
+    rtree.insert_at(RTreeEntry { id: entry_id, bbox }, 100);
+    core.spatial_indexes.insert(key.clone(), rtree);
+    core.spatial_doc_map.insert(
+        (key.0, key.1, key.2.clone(), key.3.clone(), entry_id),
+        "p1".to_string(),
+    );
+
+    let undo = core
+        .capture_spatial_row_undo(DatabaseId::DEFAULT, TID, "places", "geom", surrogate)
+        .expect("capture undo");
+    let UndoEntry::SpatialRow(undo) = undo else {
+        panic!("a spatial write captures a SpatialRow undo");
+    };
+    core.apply_undo_spatial_row(0, *undo)
+        .expect("undo spatial write");
+
+    let rtree = core.spatial_indexes.get(&key).expect("the tree stays");
+    assert_eq!(rtree.get(entry_id).map(|entry| entry.bbox), Some(bbox));
+    assert_eq!(rtree.live_start(entry_id), 100);
+    assert!(rtree.search_at(&bbox, 99).is_empty());
+}

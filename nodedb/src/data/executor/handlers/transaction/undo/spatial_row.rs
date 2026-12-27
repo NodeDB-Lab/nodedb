@@ -27,9 +27,21 @@ pub(in crate::data::executor) struct SpatialRowUndo {
     pub row: RowVersionFloor,
     /// The R-tree entry id the write keys on.
     pub entry_id: u64,
-    /// The R-tree entry, its reverse-map value and the tree's SRID before the
-    /// write, `None` when the field held no entry for the row.
-    pub prior_entry: Option<(BoundingBox, String, crate::engine::spatial::TreeSrid)>,
+    /// The R-tree entry before the write, `None` when the field held no entry
+    /// for the row.
+    pub prior_entry: Option<SpatialPriorEntry>,
+}
+
+/// The live R-tree entry a spatial write replaces.
+#[derive(zerompk::ToMessagePack, zerompk::FromMessagePack)]
+pub(in crate::data::executor) struct SpatialPriorEntry {
+    pub bbox: BoundingBox,
+    /// The entry's reverse-map value.
+    pub document_id: String,
+    /// The SRID of the tree.
+    pub srid: crate::engine::spatial::TreeSrid,
+    /// The ordinal the live entry starts at.
+    pub sys_from: i64,
 }
 
 impl CoreLoop {
@@ -58,12 +70,12 @@ impl CoreLoop {
             .get(&doc_map_key)
             .and_then(|document_id| {
                 let rtree = self.spatial_indexes.get(&key)?;
-                let bbox = rtree
-                    .entries()
-                    .into_iter()
-                    .find(|entry| entry.id == entry_id)
-                    .map(|entry| entry.bbox)?;
-                Some((bbox, document_id.clone(), rtree.tree_srid()))
+                Some(SpatialPriorEntry {
+                    bbox: rtree.get(entry_id)?.bbox,
+                    document_id: document_id.clone(),
+                    srid: rtree.tree_srid(),
+                    sys_from: rtree.live_start(entry_id),
+                })
             });
         Ok(UndoEntry::SpatialRow(Box::new(SpatialRowUndo {
             key,
@@ -104,10 +116,10 @@ impl CoreLoop {
             (Some(written_at), _) => written_at,
             // A delete of a second field finds the row already removed. It
             // appends no version, but it ends the field's entry.
-            (None, Some((bbox, _, _))) if !self.spatial_doc_map.contains_key(&doc_map_key) => self
+            (None, Some(prior)) if !self.spatial_doc_map.contains_key(&doc_map_key) => self
                 .spatial_indexes
                 .get(&key)
-                .and_then(|rtree| rtree.newest_end(entry_id, bbox))
+                .and_then(|rtree| rtree.newest_end(entry_id, &prior.bbox))
                 .unwrap_or(nodedb_spatial::rtree::UNVERSIONED),
             // The write touched neither the row nor its entry.
             (None, _) => return Ok(()),
@@ -126,7 +138,12 @@ impl CoreLoop {
             rtree.forget(entry_id);
         }
         match prior_entry {
-            Some((bbox, document_id, srid)) => {
+            Some(SpatialPriorEntry {
+                bbox,
+                document_id,
+                srid,
+                sys_from,
+            }) => {
                 let memory = nodedb_mem::ScopedMemory::new(
                     self.governor.clone(),
                     key.0,
@@ -152,7 +169,7 @@ impl CoreLoop {
                         },
                     )
                 })?;
-                rtree.restore_ended(entry_id, bbox, written_at);
+                rtree.reverse_end(entry_id, bbox, sys_from, written_at);
                 self.spatial_doc_map.insert(doc_map_key, document_id);
             }
             None => {

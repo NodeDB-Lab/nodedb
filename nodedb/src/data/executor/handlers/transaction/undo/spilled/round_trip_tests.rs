@@ -25,7 +25,7 @@ use super::super::edge_write::{EdgeCsrPrior, EdgeWriteUndo};
 use super::super::fts_doc::FtsDocUndo;
 use super::super::history_version::HistoryVersionUndo;
 use super::super::row_version::RowVersionFloor;
-use super::super::spatial_row::SpatialRowUndo;
+use super::super::spatial_row::{SpatialPriorEntry, SpatialRowUndo};
 use super::super::vector_payload::{PayloadRow, VectorPayloadRowsUndo};
 use super::super::vector_write::VectorWriteUndo;
 use super::super::{TimeseriesEndedInstallUndo, TimeseriesIngestUndo, UndoEntry};
@@ -157,12 +157,18 @@ fn plain_entries(frames: crate::engine::sparse::inverted::SyncedTextMark) -> Vec
             entry_id: 77,
         },
         UndoEntry::SpatialSridFix { key: spatial_key() },
+        UndoEntry::SpatialEndedInsert {
+            key: spatial_key(),
+            entry_id: 79,
+            sys_to: 15,
+        },
         UndoEntry::SpatialDelete {
             key: spatial_key(),
             entry_id: 78,
             bbox: bbox(),
             document_id: "p1".into(),
             srid: TreeSrid::WGS84,
+            sys_from: 9,
             sys_to: 14,
         },
         UndoEntry::EdgeWrite(Box::new(EdgeWriteUndo {
@@ -300,7 +306,12 @@ fn plain_entries(frames: crate::engine::sparse::inverted::SyncedTextMark) -> Vec
                 floor: None,
             },
             entry_id: 5,
-            prior_entry: Some((bbox(), "p1".into(), TreeSrid::WGS84)),
+            prior_entry: Some(SpatialPriorEntry {
+                bbox: bbox(),
+                document_id: "p1".into(),
+                srid: TreeSrid::WGS84,
+                sys_from: 5,
+            }),
         })),
         UndoEntry::FtsDocument(Box::new(FtsDocUndo {
             database_id: 0,
@@ -436,7 +447,7 @@ fn frames() -> crate::engine::sparse::inverted::SyncedTextMark {
 #[test]
 fn every_spilled_variant_round_trips() {
     let entries = plain_entries(frames());
-    assert_eq!(entries.len(), 36, "one entry per plain-data variant");
+    assert_eq!(entries.len(), 37, "one entry per plain-data variant");
     for (index, entry) in entries.into_iter().enumerate() {
         let bytes = encoded(&spilled(entry));
         let decoded: SpilledUndo = zerompk::from_msgpack(&bytes).expect("decode spilled undo");

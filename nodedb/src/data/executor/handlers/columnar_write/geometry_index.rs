@@ -17,12 +17,15 @@ use super::geometry_remove::RemovedSpatialEntry;
 
 /// What one geometry-index pass changed, for a transactional caller to
 /// reverse: the entries it removed (a re-indexed row's prior geometry), the
-/// entries it inserted, and the indexes whose SRID it fixed.
+/// entries it inserted, the indexes whose SRID it fixed, and the ended entries
+/// it added to a tree's history.
 #[derive(Default)]
 pub(in crate::data::executor) struct GeometryIndexDelta {
     pub removed: Vec<RemovedSpatialEntry>,
     pub inserted: Vec<(SpatialIndexKey, u64)>,
     pub fixed: Vec<SpatialIndexKey>,
+    /// Each ended entry as `(tree, entry id, end ordinal)`.
+    pub ended: Vec<(SpatialIndexKey, u64, i64)>,
 }
 
 /// The indexable geometry a columnar cell holds, in every form the
@@ -241,10 +244,11 @@ impl CoreLoop {
     }
 
     /// Record a geometry-index pass on `undo_log` so a rollback reverses
-    /// it: the removed entries re-insert, the inserted entries delete, and a
-    /// newly fixed SRID is released. The entries are pushed removed-first,
-    /// then fixed, so the reverse-order rollback deletes the fresh entries,
-    /// releases the SRID, then re-inserts the prior ones.
+    /// it: the removed entries re-insert, the inserted entries delete, a newly
+    /// fixed SRID is released, and the added ended entries leave the history.
+    /// The entries are pushed removed-first, then fixed, so the reverse-order
+    /// rollback deletes the fresh entries, releases the SRID, then re-inserts
+    /// the prior ones.
     pub(in crate::data::executor) fn push_geometry_index_undo(
         undo_log: &mut Vec<crate::data::executor::handlers::transaction::undo::UndoEntry>,
         delta: GeometryIndexDelta,
@@ -258,6 +262,13 @@ impl CoreLoop {
         }
         for (key, entry_id) in delta.inserted {
             undo_log.push(UndoEntry::SpatialInsert { key, entry_id });
+        }
+        for (key, entry_id, sys_to) in delta.ended {
+            undo_log.push(UndoEntry::SpatialEndedInsert {
+                key,
+                entry_id,
+                sys_to,
+            });
         }
     }
 }

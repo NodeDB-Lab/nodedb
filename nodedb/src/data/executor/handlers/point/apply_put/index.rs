@@ -269,6 +269,7 @@ impl CoreLoop {
                 continue;
             };
             let srid = rtree.tree_srid();
+            let sys_from = rtree.live_start(entry_id);
             if let Some(bbox) = rtree.end_at(entry_id, &doc, sys_to) {
                 spatial_deletes.push(RemovedSpatialEntry {
                     key: skey,
@@ -276,6 +277,7 @@ impl CoreLoop {
                     bbox,
                     document_id: doc,
                     srid,
+                    sys_from,
                     sys_to,
                 });
             }

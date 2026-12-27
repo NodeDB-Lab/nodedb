@@ -74,7 +74,7 @@ pub(in crate::data::executor) struct RowIngestOutcome {
     /// order. Empty unless `collect_stored_rows` was set.
     pub stored_rows: Vec<Vec<Value>>,
     pub event_rows: Vec<ColumnarIngestEventRow>,
-    pub(super) geometry_rows: Vec<(PreparedGeometryRow, i64)>,
+    pub(super) geometry_rows: Vec<(PreparedGeometryRow, i64, Option<i64>)>,
     pub(super) search_rows: Vec<ColumnarSearchRow>,
 }
 
@@ -194,7 +194,7 @@ impl CoreLoop {
             };
             accepted += 1;
             if let Some(geometry) = geometry {
-                accepted_geometry.push((geometry, sys_from));
+                accepted_geometry.push((geometry, sys_from, None));
             }
             ColumnarSearchRow::push_if_enabled(
                 &mut search_rows,

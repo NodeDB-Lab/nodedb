@@ -119,8 +119,7 @@ impl CoreLoop {
                 if !skipped {
                     seen.insert(pk);
                 }
-                candidates
-                    .push((!skipped && version.sys_to.is_none()).then_some(values.as_slice()));
+                candidates.push((!skipped).then_some(values.as_slice()));
             }
             self.prepare_columnar_geometry(task, schema, &engine_key.2, candidates)
                 .map_err(|error| self.response_error(task, error))?
@@ -194,7 +193,7 @@ impl CoreLoop {
                 stored_rows.push(values);
             }
             if let Some(geometry) = geometry {
-                accepted_geometry.push((geometry, sys_from));
+                accepted_geometry.push((geometry, sys_from, version.sys_to));
             }
         }
 

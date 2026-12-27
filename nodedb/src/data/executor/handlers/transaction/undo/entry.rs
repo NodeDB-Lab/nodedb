@@ -206,6 +206,13 @@ pub(in crate::data::executor) enum UndoEntry {
     /// write's entries, so the reverse-order undo releases the SRID after the
     /// entry that fixed it is gone.
     SpatialSridFix { key: SpatialIndexKey },
+    /// Undo an ended entry added to a tree's history by dropping it. The
+    /// live entry of the row and its reverse record stay.
+    SpatialEndedInsert {
+        key: SpatialIndexKey,
+        entry_id: u64,
+        sys_to: i64,
+    },
     /// Undo a spatial R-tree removal by re-inserting the entry (with its
     /// captured bounding box) into the per-field R-tree and re-populating the
     /// reverse `spatial_doc_map` record.
@@ -214,6 +221,7 @@ pub(in crate::data::executor) enum UndoEntry {
     /// (the R-tree `delete` does not return it); `document_id` is the reverse
     /// map value removed by the forward cascade. `srid` is the SRID of the
     /// tree the entry left, which the re-insert binds the tree back to.
+    /// `sys_from` is the ordinal the entry started at, and starts at again.
     /// `sys_to` is the ordinal the forward removal ended the entry at: the
     /// undo takes the ended entry out of the tree's history.
     SpatialDelete {
@@ -222,6 +230,7 @@ pub(in crate::data::executor) enum UndoEntry {
         bbox: nodedb_types::BoundingBox,
         document_id: String,
         srid: crate::engine::spatial::TreeSrid,
+        sys_from: i64,
         sys_to: i64,
     },
     /// Undo a graph edge write: remove the version it added and put the CSR

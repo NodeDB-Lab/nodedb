@@ -9,7 +9,7 @@
 //! a version id, so a read at a cut finds them by bbox. A current read never
 //! touches the history.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use nodedb_types::BoundingBox;
 
@@ -72,8 +72,9 @@ pub(crate) struct SpatialHistory {
     live_from: HashMap<EntryId, i64>,
     /// Ended entries by version id.
     ended: HashMap<u64, EndedEntry>,
-    /// The version id of each ended entry by its live id and end ordinal.
-    by_end: HashMap<(EntryId, i64), u64>,
+    /// Each ended entry as `(live id, end ordinal, version id)`. Two entries
+    /// of one live id can end at one ordinal.
+    by_end: BTreeSet<(EntryId, i64, u64)>,
     /// The ended entries' bboxes, keyed by version id. Created with the
     /// first ended entry, in the live tree's SRID.
     ended_tree: Option<Box<RTree>>,
@@ -96,7 +97,7 @@ impl SpatialHistory {
         use std::mem::size_of;
         let live = self.live_from.len() * (size_of::<EntryId>() + size_of::<i64>());
         let ended = self.ended.len() * (size_of::<u64>() + size_of::<EndedEntry>());
-        let by_end = self.by_end.len() * (size_of::<(EntryId, i64)>() + size_of::<u64>());
+        let by_end = self.by_end.len() * size_of::<(EntryId, i64, u64)>();
         let tree = self.ended_tree.as_ref().map_or(0, |t| t.nodes_bytes());
         live + ended + self.doc_id_bytes + by_end + tree
     }
@@ -124,6 +125,11 @@ impl SpatialHistory {
         }
     }
 
+    /// The start of live entry `id`, [`UNVERSIONED`] when none is recorded.
+    pub(crate) fn live_start(&self, id: EntryId) -> i64 {
+        self.live_from.get(&id).copied().unwrap_or(UNVERSIONED)
+    }
+
     /// Remove and return the start of live entry `id`.
     pub(crate) fn take_live(&mut self, id: EntryId) -> i64 {
         self.live_from.remove(&id).unwrap_or(UNVERSIONED)
@@ -146,21 +152,26 @@ impl SpatialHistory {
             id: version,
             bbox: entry.bbox,
         });
-        self.by_end.insert((entry.entry_id, entry.sys_to), version);
+        self.by_end.insert((entry.entry_id, entry.sys_to, version));
         self.doc_id_bytes += entry.document_id.len();
         self.ended.insert(version, entry);
     }
 
     /// Remove and return the ended entry `id` that a write ended at `sys_to`.
+    /// Of several, the last one kept leaves first, so a reverse-order undo
+    /// takes each entry its own write added.
     pub(crate) fn take_ended(&mut self, id: EntryId, sys_to: i64) -> Option<EndedEntry> {
-        let version = *self.by_end.get(&(id, sys_to))?;
+        let (_, _, version) = *self
+            .by_end
+            .range((id, sys_to, u64::MIN)..=(id, sys_to, u64::MAX))
+            .next_back()?;
         self.drop_version(version)
     }
 
     fn drop_version(&mut self, version: u64) -> Option<EndedEntry> {
         let entry = self.ended.remove(&version)?;
         self.doc_id_bytes -= entry.document_id.len();
-        self.by_end.remove(&(entry.entry_id, entry.sys_to));
+        self.by_end.remove(&(entry.entry_id, entry.sys_to, version));
         if let Some(tree) = self.ended_tree.as_mut() {
             tree.delete(version);
         }
