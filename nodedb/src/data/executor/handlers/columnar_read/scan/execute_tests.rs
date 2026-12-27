@@ -686,3 +686,72 @@ fn a_plain_collection_reads_the_version_at_its_cut() {
         vec![5, 10, 20]
     );
 }
+
+#[test]
+fn columnar_scan_with_limit_and_staged_tombstone_returns_full_limit() {
+    let (mut core, _dir) = make_core();
+    let coll = "cf_limit_overlay";
+    let key = engine_key(coll);
+    let mut engine = MutationEngine::new(coll.to_string(), schema());
+    for (id, sur) in [(1, 501), (2, 502), (3, 503)] {
+        engine
+            .insert_with_surrogate(&row(id, "ok"), Surrogate(sur), id)
+            .expect("insert");
+    }
+    core.columnar_engines.insert(key, engine);
+
+    let txn_id = crate::types::TxnId::new(42);
+    let coll_key = (DatabaseId::DEFAULT, TenantId::new(1), coll.to_string());
+    // Stage a tombstone for the first base row (surrogate 501, pk = 1).
+    let ov = core.txn_overlay_mut(txn_id);
+    ov.insert_tombstone(
+        coll_key.clone(),
+        501,
+        &nodedb_types::RowIdentity::from_user_key("1"),
+    )
+    .expect("stage delete");
+    ov.note_base_pk(
+        &coll_key,
+        501,
+        nodedb_types::value_to_msgpack(&Value::Integer(1)).expect("encode pk"),
+    )
+    .expect("note base pk");
+
+    let mut params = scan_params(coll, None);
+    params.limit = 1;
+    params.txn_id = Some(txn_id);
+    let resp = core.execute_columnar_scan(&make_task(), params);
+    assert_eq!(resp.status, crate::bridge::envelope::Status::Ok);
+    let rows = decode_rows(resp.payload.as_bytes());
+    assert_eq!(rows.len(), 1, "must still return 1 live row past tombstone");
+    assert_ne!(ids(&rows), vec![1]);
+}
+
+#[test]
+fn only_an_overlay_that_stages_the_collection_lifts_the_base_limit() {
+    let (mut core, _dir) = make_core();
+    let coll = "cf_limit_scope";
+    let txn_id = crate::types::TxnId::new(43);
+    let here = (DatabaseId::DEFAULT, TenantId::new(1), coll.to_string());
+    let elsewhere = (
+        DatabaseId::DEFAULT,
+        TenantId::new(1),
+        "cf_other".to_string(),
+    );
+
+    assert!(!core.txn_stages_collection(None, &here));
+    assert!(!core.txn_stages_collection(Some(txn_id), &here));
+
+    core.txn_overlay_mut(txn_id)
+        .insert_tombstone(
+            elsewhere.clone(),
+            601,
+            &nodedb_types::RowIdentity::from_user_key("1"),
+        )
+        .expect("stage delete elsewhere");
+    assert!(
+        !core.txn_stages_collection(Some(txn_id), &here),
+        "a write to another collection keeps the base scan bounded"
+    );
+    assert!(core.txn_stages_collection(Some(txn_id), &elsewhere));
+}
