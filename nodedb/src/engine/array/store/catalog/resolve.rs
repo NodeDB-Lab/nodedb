@@ -14,17 +14,26 @@
 //! and decoded again.
 
 use nodedb_array::query::ceiling::CeilingParams;
-use nodedb_array::query::region::ArrayRegion;
+use nodedb_array::query::region::{ArrayRegion, PreparedRegion};
 use nodedb_array::segment::TilePayload;
 use nodedb_array::tile::cell_payload::{CellPayload, is_cell_sentinel};
 use nodedb_array::tile::sparse_tile::{RowKind, SparseRow, SparseTile, SparseTileBuilder};
 use nodedb_array::types::TileId;
 use nodedb_array::types::coord::value::CoordValue;
 use nodedb_array::{ArrayError, ArrayResult};
+use nodedb_types::SurrogateBitmap;
 use rustc_hash::FxHashSet;
 
 use super::{ArrayStore, CellVersion};
 use crate::engine::array::memtable::{Memtable, TileBuffer};
+
+/// Predicates pushed into all-versions scans so non-matching prefixes,
+/// segment tiles, and cells are skipped before decoding or allocation.
+pub struct AllVersionsFilter<'a> {
+    pub valid_at_ms: Option<i64>,
+    pub region: Option<&'a PreparedRegion<'a>>,
+    pub cell_filter: Option<&'a SurrogateBitmap>,
+}
 
 /// Where one tile version of a prefix is held.
 enum VersionSource<'a> {
@@ -208,78 +217,139 @@ impl ArrayStore {
         Ok(Some(builder.build()))
     }
 
-    /// Every live cell version of `prefix` inside the valid-time point, each
-    /// as `(prefix, coord, system_from_ms, payload)`.
-    pub(super) fn prefix_live_versions(
+    /// Stream every live cell version of `prefix` matching `filter` and having
+    /// `system_from_ms <= *max_sys_ms` (when `Some`), invoking `emit` for each
+    /// surviving [`CellVersion`] and updating `*max_sys_ms` from its return value.
+    pub(super) fn visit_prefix_live_versions<E: From<ArrayError>>(
         &self,
         prefix: u64,
-        valid_at_ms: Option<i64>,
-        out: &mut Vec<CellVersion>,
-    ) -> ArrayResult<()> {
+        filter: &AllVersionsFilter<'_>,
+        max_sys_ms: &mut Option<i64>,
+        emit: &mut impl FnMut(CellVersion) -> Result<Option<i64>, E>,
+    ) -> Result<(), E> {
         let params = CeilingParams {
             system_as_of: i64::MAX,
-            valid_at_ms,
+            valid_at_ms: filter.valid_at_ms,
         };
-        for version in self.prefix_versions(prefix)? {
-            let system_from_ms = version.tile_id.system_from_ms;
-            match &version.source {
-                VersionSource::Memtable(buf) => {
-                    for (key, bytes) in buf.iter_raw() {
-                        if is_cell_sentinel(bytes) {
-                            continue;
-                        }
-                        let payload = CellPayload::decode(bytes)?;
-                        if !valid_at(&params, payload.valid_from_ms, payload.valid_until_ms) {
-                            continue;
-                        }
-                        out.push((
-                            prefix,
-                            Memtable::decode_coord_key(key)?,
-                            system_from_ms,
-                            payload,
-                        ));
-                    }
+        let memtable_as_of = max_sys_ms.unwrap_or(i64::MAX);
+        for (tile_id, buf) in self.memtable.iter_tile_versions(prefix, memtable_as_of) {
+            let system_from_ms = tile_id.system_from_ms;
+            if max_sys_ms.is_some_and(|ceil| system_from_ms > ceil) {
+                continue;
+            }
+            for (key, bytes) in buf.iter_raw() {
+                if is_cell_sentinel(bytes) {
+                    continue;
                 }
-                VersionSource::Segment(tile) => {
-                    let mut live = 0usize;
-                    for row in 0..tile.row_count() {
-                        if tile.row_kind(row)? != RowKind::Live {
-                            continue;
-                        }
-                        let live_row = live;
-                        live += 1;
-                        let (from, until) = row_valid_time(tile, row)?;
-                        if !valid_at(&params, from, until) {
-                            continue;
-                        }
-                        let attrs = tile
-                            .attr_cols
-                            .iter()
-                            .map(|col| {
-                                col.get(live_row).cloned().ok_or_else(|| {
-                                    corrupt(format!(
-                                        "tile live row {live_row} has no value in an attr column"
-                                    ))
-                                })
-                            })
-                            .collect::<ArrayResult<Vec<_>>>()?;
-                        out.push((
-                            prefix,
-                            row_coord(tile, row)?,
-                            system_from_ms,
-                            CellPayload {
-                                valid_from_ms: from,
-                                valid_until_ms: until,
-                                attrs,
-                                surrogate: tile.live_surrogate(row)?,
-                            },
-                        ));
-                    }
+                let payload = CellPayload::decode(bytes)?;
+                if !valid_at(&params, payload.valid_from_ms, payload.valid_until_ms) {
+                    continue;
                 }
+                if let Some(cell_filter) = filter.cell_filter
+                    && !cell_filter.contains(payload.surrogate)
+                {
+                    continue;
+                }
+                let coord = Memtable::decode_coord_key(key)?;
+                if let Some(region) = filter.region
+                    && !region.contains(&coord)
+                {
+                    continue;
+                }
+                *max_sys_ms = emit((prefix, coord, system_from_ms, payload))?;
+            }
+        }
+        for h in self.segments.values() {
+            let reader = h.reader();
+            let tiles = reader.tiles();
+            let first = tiles.partition_point(|e| e.tile_id.hilbert_prefix < prefix);
+            let end = tiles.partition_point(|e| e.tile_id.hilbert_prefix <= prefix);
+            for (idx, entry) in (first..end).zip(&tiles[first..end]) {
+                let system_from_ms = entry.tile_id.system_from_ms;
+                if max_sys_ms.is_some_and(|ceil| system_from_ms > ceil) {
+                    break;
+                }
+                if let Some(region) = filter.region
+                    && !region.region().tile_may_contain(&entry.mbr)
+                {
+                    continue;
+                }
+                let TilePayload::Sparse(tile) = reader.read_tile(idx)? else {
+                    continue;
+                };
+                visit_sparse_tile_live_versions(
+                    prefix,
+                    system_from_ms,
+                    &tile,
+                    filter,
+                    max_sys_ms,
+                    emit,
+                )?;
             }
         }
         Ok(())
     }
+}
+
+fn visit_sparse_tile_live_versions<E: From<ArrayError>>(
+    prefix: u64,
+    system_from_ms: i64,
+    tile: &SparseTile,
+    filter: &AllVersionsFilter<'_>,
+    max_sys_ms: &mut Option<i64>,
+    emit: &mut impl FnMut(CellVersion) -> Result<Option<i64>, E>,
+) -> Result<(), E> {
+    let params = CeilingParams {
+        system_as_of: i64::MAX,
+        valid_at_ms: filter.valid_at_ms,
+    };
+    let mut live = 0usize;
+    for row in 0..tile.row_count() {
+        if tile.row_kind(row)? != RowKind::Live {
+            continue;
+        }
+        let live_row = live;
+        live += 1;
+        let (from, until) = row_valid_time(tile, row)?;
+        if !valid_at(&params, from, until) {
+            continue;
+        }
+        let surrogate = tile.live_surrogate(row)?;
+        if let Some(cell_filter) = filter.cell_filter
+            && !cell_filter.contains(surrogate)
+        {
+            continue;
+        }
+        let coord = row_coord(tile, row)?;
+        if let Some(region) = filter.region
+            && !region.contains(&coord)
+        {
+            continue;
+        }
+        let attrs = tile
+            .attr_cols
+            .iter()
+            .map(|col| {
+                col.get(live_row).cloned().ok_or_else(|| {
+                    corrupt(format!(
+                        "tile live row {live_row} has no value in an attr column"
+                    ))
+                })
+            })
+            .collect::<ArrayResult<Vec<_>>>()?;
+        *max_sys_ms = emit((
+            prefix,
+            coord,
+            system_from_ms,
+            CellPayload {
+                valid_from_ms: from,
+                valid_until_ms: until,
+                attrs,
+                surrogate,
+            },
+        ))?;
+    }
+    Ok(())
 }
 
 /// The cells already settled by an earlier version of the prefix. A prefix

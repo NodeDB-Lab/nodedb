@@ -15,4 +15,5 @@ mod store;
 mod versions;
 
 pub use error::{ArrayStoreError, CellVersion};
+pub use resolve::AllVersionsFilter;
 pub use store::ArrayStore;

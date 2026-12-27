@@ -10,11 +10,16 @@
 //! contract documented on `ArrayOp::Slice::slice_msgpack`. Each emitted
 //! row is the named map `slice_row::named_cell_row` builds.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use nodedb_array::query::physical::{physical_cells, physical_sparse};
 use nodedb_array::query::project::{Projection, project_sparse};
 use nodedb_array::query::region::{ArrayRegion, PolygonZone};
 use nodedb_array::query::slice::{Slice, filter_sparse, slice_sparse_owned};
 use nodedb_array::types::ArrayId;
+use nodedb_array::types::cell_value::value::CellValue;
+use nodedb_array::types::coord::value::CoordValue;
 use nodedb_types::array_route::shard_bucket_admits;
 use nodedb_types::{ShardBucket, SurrogateBitmap, SystemTimeScope, Value};
 
@@ -48,8 +53,10 @@ pub(in crate::data::executor) struct SliceParams<'a> {
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::transaction::overlay::ArrayOverlayMergeParams;
 use crate::data::executor::task::ExecutionTask;
+use crate::engine::array::store::catalog::{AllVersionsFilter, CellVersion};
 
 use super::convert::{cell_value_to_value, coord_value_to_value, sparse_tile_to_array_cells};
 use super::encode::encode_slice_rows;
@@ -106,7 +113,6 @@ impl CoreLoop {
         // The slice box and the zone prune together. The zone's transformer
         // is built once for the whole scan.
         let region = ArrayRegion::new(slice.clone(), zone);
-        let zone = region.zone.as_ref().map(PolygonZone::prepare);
 
         let schema = match self.array_engine.store(array_id) {
             Ok(store) => store.schema().clone(),
@@ -131,7 +137,13 @@ impl CoreLoop {
 
         match system_time {
             SystemTimeScope::AllVersions => {
-                // Audit-log path: emit one row per live cell-version.
+                // Audit-log path: push predicates, bounded top-K, or scan budget
+                // directly into the store visit so non-matching tiles stay unread.
+                let budget_bytes = if cap.is_none() {
+                    self.effective_scan_budget_bytes()
+                } else {
+                    0
+                };
                 let store = match self.array_engine.store(array_id) {
                     Ok(s) => s,
                     Err(e) => {
@@ -146,46 +158,65 @@ impl CoreLoop {
                 if cap == Some(0) {
                     return encode_slice_rows(self, task, Vec::new(), false);
                 }
-                let mut versions = match store.scan_tiles_all_versions(valid_at_ms, shard_bucket) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return self.response_error(
+                let prepared_region = region.prepare();
+                let filter = AllVersionsFilter {
+                    valid_at_ms,
+                    region: Some(&prepared_region),
+                    cell_filter,
+                };
+                let mut heap: BinaryHeap<AuditEntry> =
+                    BinaryHeap::with_capacity(cap.map_or(0, |cap| cap.min(1024)));
+                let mut unbounded: Vec<CellVersion> = Vec::new();
+                let mut budget = RowBudget::new(budget_bytes);
+
+                if let Err(err) = store.visit_shard_versions_all::<AllVersionsScanError>(
+                    shard_bucket,
+                    &filter,
+                    |version| {
+                        if let Some(cap) = cap {
+                            let entry = AuditEntry(version);
+                            if heap.len() < cap {
+                                heap.push(entry);
+                            } else if let Some(mut top) = heap.peek_mut()
+                                && entry < *top
+                            {
+                                *top = entry;
+                            }
+                            Ok((heap.len() >= cap).then(|| heap.peek().expect("non-empty").0.2))
+                        } else {
+                            budget
+                                .charge(cell_version_bytes(&version))
+                                .map_err(AllVersionsScanError::Budget)?;
+                            unbounded.push(version);
+                            Ok(None)
+                        }
+                    },
+                ) {
+                    return match err {
+                        AllVersionsScanError::Array(e) => self.response_error(
                             task,
                             ErrorCode::Internal {
                                 detail: format!("array audit-log scan: {e}"),
                             },
-                        );
-                    }
+                        ),
+                        AllVersionsScanError::Budget(code) => self.response_error(task, code),
+                    };
+                }
+
+                let versions: Vec<CellVersion> = if cap.is_some() {
+                    heap.into_sorted_vec().into_iter().map(|e| e.0).collect()
+                } else {
+                    unbounded.sort_by(|(_, coord_a, sys_a, _), (_, coord_b, sys_b, _)| {
+                        sys_a
+                            .cmp(sys_b)
+                            .then_with(|| coord_a.partial_cmp(coord_b).unwrap_or(Ordering::Equal))
+                    });
+                    unbounded
                 };
 
-                // Apply the shard bucket, slice coord and zone filters.
-                versions.retain(|(hp, coord, _sys_ms, _payload)| {
-                    if !shard_bucket_admits(shard_bucket, *hp) {
-                        return false;
-                    }
-                    // Check coord against slice predicate dim-by-dim.
-                    slice_coord_matches(coord, &slice)
-                        && zone.as_ref().is_none_or(|z| z.contains(coord))
-                });
-
-                // Sort ascending by system_from_ms, ties by coord lexicographic order.
-                versions.sort_by(|(_, coord_a, sys_a, _), (_, coord_b, sys_b, _)| {
-                    sys_a.cmp(sys_b).then_with(|| {
-                        coord_a
-                            .partial_cmp(coord_b)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                });
-
                 // Collect rows.
-                let mut rows: Vec<Vec<u8>> = Vec::new();
-                'av_outer: for (_, coord, sys_ms, payload) in versions {
-                    // Apply cell_filter via surrogate.
-                    if let Some(f) = cell_filter
-                        && !f.contains(payload.surrogate)
-                    {
-                        continue;
-                    }
+                let mut rows: Vec<Vec<u8>> = Vec::with_capacity(versions.len());
+                for (_, coord, sys_ms, payload) in versions {
                     // Build coords from CoordValue.
                     let coords: Vec<Value> = coord.iter().map(coord_value_to_value).collect();
                     // Build attrs from payload, applying projection.
@@ -216,9 +247,6 @@ impl CoreLoop {
                             );
                         }
                     }
-                    if cap.is_some_and(|cap| rows.len() >= cap) {
-                        break 'av_outer;
-                    }
                 }
 
                 encode_slice_rows(self, task, rows, false)
@@ -228,6 +256,7 @@ impl CoreLoop {
             | SystemTimeScope::AsOf(_)
             | SystemTimeScope::Pinned { .. }
             | SystemTimeScope::TxnSnapshot { .. } => {
+                let zone = region.zone.as_ref().map(PolygonZone::prepare);
                 // Point-in-time / live path — the Ceiling resolver at the
                 // scope's system-time ordinal. Tile versions are keyed by
                 // ordinal: a pinned scope reads exactly at its ordinal.
@@ -373,49 +402,65 @@ impl CoreLoop {
     }
 }
 
-/// Check whether a coordinate tuple matches a slice predicate.
-///
-/// Returns `true` if for every constrained dimension the coord value falls
-/// within `[lo, hi]`. Unconstrained dims (None) are always included.
-fn slice_coord_matches(
-    coord: &[nodedb_array::types::coord::value::CoordValue],
-    slice: &Slice,
-) -> bool {
-    for (i, dr_opt) in slice.dim_ranges.iter().enumerate() {
-        let Some(dr) = dr_opt else { continue };
-        let Some(cv) = coord.get(i) else { return false };
-        // Compare coord value against [lo, hi] domain bounds.
-        if !coord_in_dim_range(cv, dr) {
-            return false;
-        }
-    }
-    true
+enum AllVersionsScanError {
+    Array(nodedb_array::ArrayError),
+    Budget(ErrorCode),
 }
 
-fn coord_in_dim_range(
-    cv: &nodedb_array::types::coord::value::CoordValue,
-    dr: &nodedb_array::query::slice::DimRange,
-) -> bool {
-    // Convert DomainBound to CoordValue for comparison.
-    let lo_cv = domain_bound_to_coord_value(&dr.lo);
-    let hi_cv = domain_bound_to_coord_value(&dr.hi);
-    let (Some(lo), Some(hi)) = (lo_cv, hi_cv) else {
-        return true;
-    };
-    cv >= &lo && cv <= &hi
+impl From<nodedb_array::ArrayError> for AllVersionsScanError {
+    fn from(e: nodedb_array::ArrayError) -> Self {
+        Self::Array(e)
+    }
 }
 
-fn domain_bound_to_coord_value(
-    b: &nodedb_array::types::domain::DomainBound,
-) -> Option<nodedb_array::types::coord::value::CoordValue> {
-    use nodedb_array::types::coord::value::CoordValue;
-    use nodedb_array::types::domain::DomainBound;
-    match b {
-        DomainBound::Int64(v) => Some(CoordValue::Int64(*v)),
-        DomainBound::Float64(v) => Some(CoordValue::Float64(*v)),
-        DomainBound::TimestampMs(v) => Some(CoordValue::TimestampMs(*v)),
-        DomainBound::String(v) => Some(CoordValue::String(v.clone())),
+struct AuditEntry(CellVersion);
+
+impl PartialEq for AuditEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.2 == other.0.2 && self.0.1 == other.0.1
     }
+}
+
+impl Eq for AuditEntry {}
+
+impl Ord for AuditEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .2
+            .cmp(&other.0.2)
+            .then_with(|| self.0.1.partial_cmp(&other.0.1).unwrap_or(Ordering::Equal))
+    }
+}
+
+impl PartialOrd for AuditEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn cell_version_bytes((_, coord, _, payload): &CellVersion) -> usize {
+    let coord_bytes: usize = coord
+        .iter()
+        .map(|c| match c {
+            CoordValue::Int64(_) | CoordValue::Float64(_) | CoordValue::TimestampMs(_) => 8,
+            CoordValue::String(s) => s.len().max(8),
+        })
+        .sum();
+    let attr_bytes: usize = payload
+        .attrs
+        .iter()
+        .map(|a| match a {
+            CellValue::Int64(_) | CellValue::Float64(_) => 8,
+            CellValue::Int32(_) | CellValue::UInt32(_) | CellValue::Float32(_) => 4,
+            CellValue::Int16(_) | CellValue::UInt16(_) => 2,
+            CellValue::Int8(_) | CellValue::UInt8(_) | CellValue::Null => 1,
+            CellValue::String(s) => s.len().max(8),
+            CellValue::Bytes(b) => b.len().max(8),
+        })
+        .sum();
+    28usize
+        .saturating_add(coord_bytes)
+        .saturating_add(attr_bytes)
 }
 
 #[cfg(test)]

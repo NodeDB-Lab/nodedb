@@ -10,6 +10,7 @@ use nodedb_array::types::coord::value::CoordValue;
 use nodedb_types::ShardBucket;
 use nodedb_types::array_route::shard_bucket_admits;
 
+use super::resolve::AllVersionsFilter;
 use super::{ArrayStore, CellVersion};
 
 impl ArrayStore {
@@ -113,6 +114,33 @@ impl ArrayStore {
         Ok((out, truncated_before_horizon))
     }
 
+    /// Stream every **live** cell-version across all system times matching
+    /// `filter` and admitted by `shard_bucket`, pruning prefixes and segment
+    /// tiles before decoding.
+    ///
+    /// `emit` receives each matching [`CellVersion`] and returns the updated
+    /// inclusive `system_from_ms` ceiling so bounded scans can skip newer tiles.
+    pub fn visit_shard_versions_all<E: From<nodedb_array::ArrayError>>(
+        &self,
+        shard_bucket: Option<ShardBucket>,
+        filter: &AllVersionsFilter<'_>,
+        mut emit: impl FnMut(CellVersion) -> Result<Option<i64>, E>,
+    ) -> Result<(), E> {
+        let mut max_sys_ms: Option<i64> = None;
+        for prefix in self.all_hilbert_prefixes() {
+            if !shard_bucket_admits(shard_bucket, prefix) {
+                continue;
+            }
+            if let Some(region) = filter.region
+                && !self.prefix_may_hold(prefix, max_sys_ms.unwrap_or(i64::MAX), region.region())
+            {
+                continue;
+            }
+            self.visit_prefix_live_versions(prefix, filter, &mut max_sys_ms, &mut emit)?;
+        }
+        Ok(())
+    }
+
     /// Audit-log scan: return every **live** cell-version across all system times.
     ///
     /// Each returned entry is `(hilbert_prefix, coord, system_from_ms, payload)`.
@@ -130,11 +158,19 @@ impl ArrayStore {
         shard_bucket: Option<ShardBucket>,
     ) -> Result<Vec<CellVersion>, nodedb_array::ArrayError> {
         let mut out: Vec<CellVersion> = Vec::new();
-        for prefix in self.all_hilbert_prefixes() {
-            if shard_bucket_admits(shard_bucket, prefix) {
-                self.prefix_live_versions(prefix, valid_at_ms, &mut out)?;
-            }
-        }
+        let filter = AllVersionsFilter {
+            valid_at_ms,
+            region: None,
+            cell_filter: None,
+        };
+        self.visit_shard_versions_all::<nodedb_array::ArrayError>(
+            shard_bucket,
+            &filter,
+            |version| {
+                out.push(version);
+                Ok(None)
+            },
+        )?;
         Ok(out)
     }
 
