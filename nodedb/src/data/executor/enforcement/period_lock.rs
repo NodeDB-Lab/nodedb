@@ -279,7 +279,14 @@ fn extract_field_string_for(
         | nodedb_types::Value::Uuid(value)
         | nodedb_types::Value::Ulid(value)
         | nodedb_types::Value::Regex(value) => Some(value.clone()),
-        _ => None,
+        nodedb_types::Value::Integer(value) => Some(value.to_string()),
+        nodedb_types::Value::Null => None,
+        // No period can be read from the value, so the lock cannot be checked.
+        _ => {
+            return Err(ErrorCode::DataException {
+                detail: format!("column '{field_name}' holds no period key"),
+            });
+        }
     })
 }
 
