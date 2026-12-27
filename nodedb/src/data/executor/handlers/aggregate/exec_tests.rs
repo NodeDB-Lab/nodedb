@@ -6,6 +6,7 @@ use nodedb_physical::physical_plan::VectorOp;
 use super::*;
 use crate::bridge::envelope::{Admission, ExemptReason, PhysicalPlan, Priority, Request, Status};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::response_codec::{RowContext, decode_row_payload_to_json};
 use crate::engine::kv::KvPutParams;
 use crate::types::{DatabaseId, ReadConsistency, RequestId, TenantId, TraceId, VShardId};
 
@@ -250,5 +251,120 @@ fn a_snapshot_aggregate_reads_the_engine_scan_at_its_scope() {
     assert!(
         core.aggregate_cache.is_empty(),
         "a snapshot aggregate never fills the current-state cache"
+    );
+}
+
+/// Two `oslo` rows, one with no `notes`, and one `rome` row, with an index on
+/// `city`.
+fn seed_indexed_docs(core: &mut CoreLoop) {
+    use nodedb_types::{StorageKey, Surrogate};
+
+    use crate::engine::sparse::btree_versioned::VersionedIndexEntry;
+
+    for (id, city, body) in [
+        (
+            1,
+            "oslo",
+            serde_json::json!({ "city": "oslo", "notes": "a" }),
+        ),
+        (
+            2,
+            "oslo",
+            serde_json::json!({ "city": "oslo", "notes": null }),
+        ),
+        (
+            3,
+            "rome",
+            serde_json::json!({ "city": "rome", "notes": "b" }),
+        ),
+    ] {
+        let key = StorageKey::for_surrogate(Surrogate::new(id));
+        let body = nodedb_types::json_to_msgpack(&body).expect("encode");
+        core.sparse
+            .put(0, 1, "docs", &key, &body, 10)
+            .expect("store the row");
+        core.sparse
+            .versioned_index_put(VersionedIndexEntry {
+                database_id: 0,
+                tenant: 1,
+                coll: "docs",
+                field: "city",
+                value: city,
+                doc_id: &key,
+                sys_from: 10,
+            })
+            .expect("index the row");
+    }
+}
+
+/// `(city, n)` of each answered group, in answer order.
+fn city_counts(response: &Response) -> Vec<(String, i64)> {
+    assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
+    let text = decode_row_payload_to_json(response.payload.as_ref(), RowContext::Flat)
+        .expect("decode the rows");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&text).expect("rows");
+    rows.iter()
+        .map(|row| {
+            (
+                row["city"].as_str().expect("city").to_string(),
+                row["n"].as_i64().expect("count"),
+            )
+        })
+        .collect()
+}
+
+fn count_of(field: &str) -> AggregateSpec {
+    AggregateSpec {
+        user_alias: Some("n".to_string()),
+        field: field.to_string(),
+        ..count_star()
+    }
+}
+
+/// `COUNT(column)` over an indexed group key skips the row whose column is
+/// NULL. The index holds that row, so it answers `COUNT(*)` only.
+#[test]
+fn a_grouped_count_of_a_column_skips_nulls() {
+    let (mut core, _dir) = open_core();
+    seed_indexed_docs(&mut core);
+    let task = make_task();
+    let group_by = [GroupKeySpec::column("city")];
+    for (field, oslo) in [("*", 2), ("notes", 1)] {
+        let aggregates = vec![count_of(field)];
+        let mut inputs = count_star_inputs(&task, &aggregates);
+        inputs.collection = "docs";
+        inputs.group_by = &group_by;
+        let mut groups = city_counts(&core.execute_aggregate(inputs));
+        groups.sort();
+        assert_eq!(
+            groups,
+            [("oslo".to_string(), oslo), ("rome".to_string(), 1)],
+            "COUNT({field})"
+        );
+    }
+}
+
+/// A plan that sorts its groups answers them in that order, with the limit
+/// taken after the sort.
+#[test]
+fn a_sorted_grouped_count_keeps_the_order_of_the_plan() {
+    let (mut core, _dir) = open_core();
+    seed_indexed_docs(&mut core);
+    let task = make_task();
+    let group_by = [GroupKeySpec::column("city")];
+    let sort_keys = [nodedb_physical::physical_plan::SortKeySpec {
+        expr: nodedb_query::expr::SqlExpr::Column("city".into()),
+        ascending: false,
+        nulls_first: false,
+    }];
+    let aggregates = vec![count_of("*")];
+    let mut inputs = count_star_inputs(&task, &aggregates);
+    inputs.collection = "docs";
+    inputs.group_by = &group_by;
+    inputs.sort_keys = &sort_keys;
+    inputs.limit = 1;
+    assert_eq!(
+        city_counts(&core.execute_aggregate(inputs)),
+        [("rome".to_string(), 1)]
     );
 }
