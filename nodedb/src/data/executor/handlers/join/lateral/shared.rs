@@ -11,6 +11,7 @@ use nodedb_query::join_match::ProbeScratch;
 use nodedb_types::object_msgpack::ObjectView;
 
 use super::on_subquery::OnSubqueryTests;
+use super::outer_filter::{column_comparison, inner_field};
 
 pub(super) const MAX_RESULT_ROWS: usize = 100_000;
 
@@ -114,17 +115,23 @@ pub(super) fn correlation_value(
 /// Strip table-alias qualifiers from filter field names without binding
 /// outer-row values. Used for base inner filters in LateralTopK where no
 /// outer-correlated `*Column` ops are present but field names may still be
-/// qualified (e.g. `"e.score"` → `"score"`).
+/// qualified (e.g. `"e.score"` → `"score"`). A column comparison names its
+/// second column in `value`, which loses its qualifier too. An expression
+/// filter names its columns bare already.
 pub(super) fn strip_filter_qualifiers(filters: Vec<ScanFilter>) -> Vec<ScanFilter> {
     filters
         .into_iter()
         .map(|f| {
-            let unqualified = f
-                .field
-                .find('.')
-                .map_or(f.field.clone(), |dot| f.field[dot + 1..].to_string());
+            let value = match f.value {
+                nodedb_types::Value::String(column) if column_comparison(f.op).is_some() => {
+                    nodedb_types::Value::String(inner_field(&column).to_string())
+                }
+                value => value,
+            };
             ScanFilter {
-                field: unqualified,
+                field: inner_field(&f.field).to_string(),
+                value,
+                clauses: f.clauses.into_iter().map(strip_filter_qualifiers).collect(),
                 ..f
             }
         })
