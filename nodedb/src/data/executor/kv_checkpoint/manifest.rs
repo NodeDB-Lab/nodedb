@@ -5,7 +5,7 @@
 
 use super::format::{KV_CKPT_FORMAT_VERSION, KvCheckpointManifest};
 use super::paths::KV_CKPT_MANIFEST;
-use crate::data::executor::checkpoint_decode_error::CheckpointDecodeError;
+use crate::data::executor::checkpoint_decode_error::{CheckpointDecodeError, checkpoint_exists};
 use crate::data::executor::core_loop::CoreLoop;
 
 impl CoreLoop {
@@ -21,7 +21,7 @@ impl CoreLoop {
         ckpt_dir: &std::path::Path,
     ) -> Result<Option<KvCheckpointManifest>, CheckpointDecodeError> {
         let path = ckpt_dir.join(KV_CKPT_MANIFEST);
-        if !path.exists() {
+        if !checkpoint_exists(&path)? {
             return Ok(None);
         }
         let bytes = nodedb_wal::segment::read_checkpoint_framed(&path).map_err(|source| {

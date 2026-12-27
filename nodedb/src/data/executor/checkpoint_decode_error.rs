@@ -9,7 +9,9 @@
 //! what was expected leaves an operator staring at a full WAL replay with no way
 //! to tell a truncated write from a format skew from a hand-edited data dir.
 
-use std::path::PathBuf;
+use std::fs::DirEntry;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use crate::bridge::envelope::ErrorCode;
 
@@ -184,6 +186,44 @@ pub(crate) enum CheckpointDecodeError {
     FieldPositionOutOfRange { field: String, position: u64 },
 }
 
+/// Whether something is at `path`. Only a missing path answers `false`: a path
+/// that cannot be looked up may hold the one copy of the data the log no
+/// longer has.
+pub(crate) fn checkpoint_exists(path: &Path) -> Result<bool, CheckpointDecodeError> {
+    path.try_exists()
+        .map_err(|source| CheckpointDecodeError::ReadFile {
+            path: path.to_path_buf(),
+            source: source.into(),
+        })
+}
+
+/// The directories directly under `dir`. A `dir` that is absent holds none.
+pub(crate) fn checkpoint_subdirectories(
+    dir: &Path,
+) -> Result<Vec<DirEntry>, CheckpointDecodeError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(CheckpointDecodeError::ScanDir {
+                dir: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| CheckpointDecodeError::DirEntry { source })?;
+        match std::fs::metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => found.push(entry),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(source) => return Err(CheckpointDecodeError::DirEntry { source }),
+        }
+    }
+    Ok(found)
+}
+
 impl From<CheckpointDecodeError> for crate::Error {
     fn from(e: CheckpointDecodeError) -> Self {
         crate::Error::SegmentCorrupted {
@@ -191,3 +231,7 @@ impl From<CheckpointDecodeError> for crate::Error {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoint_exists_tests.rs"]
+mod tests;

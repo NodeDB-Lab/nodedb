@@ -7,7 +7,7 @@ use tracing::info;
 
 use super::format::{SYNC_HWM_CKPT_FORMAT_VERSION, SyncHwmCheckpointFile};
 use super::paths::{sync_hwm_ckpt_dir, sync_hwm_ckpt_state_path};
-use crate::data::executor::checkpoint_decode_error::CheckpointDecodeError;
+use crate::data::executor::checkpoint_decode_error::{CheckpointDecodeError, checkpoint_exists};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::types::Lsn;
 
@@ -25,7 +25,7 @@ impl CoreLoop {
     pub fn load_sync_hwm_checkpoint(&mut self) -> crate::Result<()> {
         let ckpt_dir = sync_hwm_ckpt_dir(&self.data_dir, self.core_id);
         let path = sync_hwm_ckpt_state_path(&ckpt_dir);
-        if !path.exists() {
+        if !checkpoint_exists(&path)? {
             return Ok(());
         }
 

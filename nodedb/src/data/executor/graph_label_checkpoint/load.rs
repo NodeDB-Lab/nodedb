@@ -8,7 +8,7 @@ use tracing::{error, info, warn};
 
 use super::format::{GRAPH_LABEL_CKPT_FORMAT_VERSION, GraphLabelCheckpointFile};
 use super::paths::{graph_label_ckpt_dir, graph_label_ckpt_state_path};
-use crate::data::executor::checkpoint_decode_error::CheckpointDecodeError;
+use crate::data::executor::checkpoint_decode_error::{CheckpointDecodeError, checkpoint_exists};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::types::Lsn;
 
@@ -32,7 +32,7 @@ impl CoreLoop {
     pub fn load_graph_label_checkpoint(&mut self) -> crate::Result<()> {
         let ckpt_dir = graph_label_ckpt_dir(&self.data_dir, self.core_id);
         let path = graph_label_ckpt_state_path(&ckpt_dir);
-        if !path.exists() {
+        if !checkpoint_exists(&path)? {
             return Ok(());
         }
 

@@ -22,6 +22,9 @@
 
 use tracing::info;
 
+use crate::data::executor::checkpoint_decode_error::{
+    CheckpointDecodeError, checkpoint_exists, checkpoint_subdirectories,
+};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::engine::timeseries::columnar_memtable::{ColumnarMemtable, ColumnarMemtableConfig};
 use crate::engine::timeseries::partition_registry::{PartitionEntry, PartitionRegistry};
@@ -42,12 +45,9 @@ impl CoreLoop {
     /// behind it may already be gone.
     pub fn load_ts_registries(&mut self) -> crate::Result<()> {
         let ts_root = self.data_dir.join("ts");
-        if !ts_root.exists() {
-            return Ok(());
-        }
         let mut loaded = 0usize;
         let mut partitions = 0usize;
-        for (database_id, tenant_id, collection) in enumerate_ts_collections(&ts_root) {
+        for (database_id, tenant_id, collection) in enumerate_ts_collections(&ts_root)? {
             self.ensure_ts_registry(tenant_id, database_id, &collection)?;
             let key = (database_id, tenant_id, collection);
             if let Some(reg) = self.ts_registries.get(&key) {
@@ -88,7 +88,7 @@ impl CoreLoop {
             tid.as_u64(),
             collection,
         );
-        if !ts_dir.exists() {
+        if !checkpoint_exists(&ts_dir)? {
             return Ok(());
         }
 
@@ -151,74 +151,47 @@ impl CoreLoop {
 /// Unparseable directory names are skipped: the layout is written only by
 /// `ts_collection_dir`, so a name that is not a `u64` at the database or tenant
 /// level was not put there by this engine.
-fn enumerate_ts_collections(ts_root: &std::path::Path) -> Vec<(DatabaseId, TenantId, String)> {
-    let mut out = Vec::new();
-    let Ok(db_dirs) = std::fs::read_dir(ts_root) else {
-        return out;
-    };
-    for db_dir in db_dirs.flatten() {
-        let Some(database_id) = db_dir
+fn enumerate_ts_collections(
+    ts_root: &std::path::Path,
+) -> Result<Vec<(DatabaseId, TenantId, String)>, CheckpointDecodeError> {
+    let numbered = |entry: &std::fs::DirEntry| {
+        entry
             .file_name()
             .to_str()
-            .and_then(|n| n.parse::<u64>().ok())
-        else {
+            .and_then(|name| name.parse::<u64>().ok())
+    };
+    let mut out = Vec::new();
+    for db_dir in checkpoint_subdirectories(ts_root)? {
+        let Some(database_id) = numbered(&db_dir) else {
             continue;
         };
-        let Ok(tenant_dirs) = std::fs::read_dir(db_dir.path()) else {
-            continue;
-        };
-        for tenant_dir in tenant_dirs.flatten() {
-            let Some(tenant_id) = tenant_dir
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u64>().ok())
-            else {
+        let database = DatabaseId::new(database_id);
+        for tenant_dir in checkpoint_subdirectories(&db_dir.path())? {
+            let Some(tenant_id) = numbered(&tenant_dir).map(TenantId::new) else {
                 continue;
             };
-            let Ok(coll_dirs) = std::fs::read_dir(tenant_dir.path()) else {
-                continue;
-            };
-            for coll_dir in coll_dirs.flatten() {
-                if !coll_dir.path().is_dir() {
-                    continue;
-                }
-                let Some(collection) = coll_dir.file_name().to_str().map(|s| s.to_string()) else {
+            for coll_dir in checkpoint_subdirectories(&tenant_dir.path())? {
+                let Some(collection) = coll_dir.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
                 // A non-default database qualifies its collections as
                 // `{database_id}/{name}`, so their directories sit one level
                 // deeper, under the database id.
-                let database = DatabaseId::new(database_id);
                 if database != DatabaseId::DEFAULT && collection == database_id.to_string() {
-                    for name in qualified_collections(&coll_dir.path()) {
-                        out.push((
-                            database,
-                            TenantId::new(tenant_id),
-                            nodedb_types::QualifiedCollection::new(database, &name)
-                                .as_str()
-                                .to_string(),
-                        ));
+                    for entry in checkpoint_subdirectories(&coll_dir.path())? {
+                        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                            continue;
+                        };
+                        let qualified = nodedb_types::QualifiedCollection::new(database, &name);
+                        out.push((database, tenant_id, qualified.as_str().to_string()));
                     }
                     continue;
                 }
-                out.push((database, TenantId::new(tenant_id), collection));
+                out.push((database, tenant_id, collection));
             }
         }
     }
-    out
-}
-
-/// The bare names of the collection directories under `dir`, the directory a
-/// non-default database's qualified collections live in.
-fn qualified_collections(dir: &std::path::Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-        .collect()
+    Ok(out)
 }
 
 /// Build a registry from every committed partition directory under `ts_dir`.
@@ -229,20 +202,16 @@ fn read_registry(
     let mut registry =
         PartitionRegistry::new(nodedb_types::timeseries::TieredPartitionConfig::origin_defaults());
 
-    let entries = std::fs::read_dir(ts_dir).map_err(|e| crate::Error::Storage {
-        engine: "timeseries".to_string(),
-        detail: format!("read partition dir {}: {e}", ts_dir.display()),
-    })?;
-    for entry in entries.flatten() {
+    for entry in checkpoint_subdirectories(ts_dir)? {
         let name = entry.file_name();
         let Some(dir_name) = name.to_str() else {
             continue;
         };
-        if !dir_name.starts_with("ts-") || !entry.path().is_dir() {
+        if !dir_name.starts_with("ts-") {
             continue;
         }
         let meta_path = entry.path().join("partition.meta");
-        if !meta_path.exists() {
+        if !checkpoint_exists(&meta_path)? {
             // Not committed: the meta write is the commit point, so this
             // directory is the remains of an interrupted flush.
             continue;

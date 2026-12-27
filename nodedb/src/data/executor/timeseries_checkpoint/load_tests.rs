@@ -10,7 +10,7 @@ fn enumerate_walks_database_tenant_collection() {
     // rather than mis-attributed to some tenant.
     std::fs::create_dir_all(ts_root.join("not-a-db").join("1").join("x")).expect("mkdir");
 
-    let mut found = enumerate_ts_collections(&ts_root);
+    let mut found = enumerate_ts_collections(&ts_root).expect("enumerate");
     found.sort_by_key(|entry| (entry.1.as_u64(), entry.2.clone()));
     assert_eq!(
         found,
@@ -30,7 +30,7 @@ fn enumerate_yields_qualified_collections_of_a_non_default_database() {
     let qualified = ts_root.join("1025").join("1").join("1025");
     std::fs::create_dir_all(qualified.join("metrics")).expect("mkdir");
 
-    let found = enumerate_ts_collections(&ts_root);
+    let found = enumerate_ts_collections(&ts_root).expect("enumerate");
     assert_eq!(
         found,
         vec![(

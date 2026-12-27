@@ -52,9 +52,6 @@ impl CoreLoop {
     /// `Ok(())`.
     pub fn load_spatial_checkpoints(&mut self) -> crate::Result<()> {
         let ckpt_dir = spatial_ckpt_dir(&self.data_dir, self.core_id);
-        if !ckpt_dir.exists() {
-            return Ok(());
-        }
         let Some(manifest) = read_spatial_manifest_at(&ckpt_dir)? else {
             return Ok(());
         };
