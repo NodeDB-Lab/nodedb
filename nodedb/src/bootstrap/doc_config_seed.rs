@@ -110,3 +110,7 @@ where
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "doc_config_seed_tests.rs"]
+mod tests;

@@ -55,18 +55,37 @@ impl IndexPath {
     /// `DocumentOp::Register`. Parses the optional partial-index
     /// predicate eagerly so every write-path invocation reuses the
     /// same parsed AST.
-    pub fn from_registered(spec: &nodedb_physical::physical_plan::RegisteredIndex) -> Self {
+    ///
+    /// `None` for a predicate that does not parse. `CREATE INDEX` refuses
+    /// such a text, so only an older catalog or WAL record holds one. As a
+    /// full index the path would hold entries, and judge UNIQUE, for rows the
+    /// partial index excludes. An error would stop replay, and the node could
+    /// not start to run the `DROP INDEX` that repairs it.
+    pub fn from_registered(spec: &nodedb_physical::physical_plan::RegisteredIndex) -> Option<Self> {
         let is_array = spec.path.ends_with("[]");
         let path = spec
             .path
             .strip_suffix("[]")
             .unwrap_or(&spec.path)
             .to_string();
-        let predicate = spec
-            .predicate
-            .as_deref()
-            .and_then(crate::engine::document::predicate::IndexPredicate::parse);
-        Self {
+        let predicate = match spec.predicate.as_deref() {
+            Some(text) => {
+                let parsed = crate::engine::document::predicate::IndexPredicate::parse(text);
+                if parsed.is_none() {
+                    tracing::warn!(
+                        index = %spec.name,
+                        path = %spec.path,
+                        predicate = %text,
+                        "index left out: its predicate does not parse; run DROP INDEX and \
+                         create it again"
+                    );
+                    return None;
+                }
+                parsed
+            }
+            None => None,
+        };
+        Some(Self {
             name: spec.name.clone(),
             path,
             is_array,
@@ -74,6 +93,10 @@ impl IndexPath {
             case_insensitive: spec.case_insensitive,
             state: spec.state,
             predicate,
-        }
+        })
     }
 }
+
+#[cfg(test)]
+#[path = "index_path_tests.rs"]
+mod tests;
