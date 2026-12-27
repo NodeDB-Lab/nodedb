@@ -362,6 +362,7 @@ mod orchestrated_returning_paged;
 mod otlp_metrics_export;
 mod owner_to_tenant_scope;
 mod period_lock;
+mod period_lock_integer_key;
 mod period_lock_shapes;
 mod permission_tree_database_scope;
 mod permission_tree_fence;
