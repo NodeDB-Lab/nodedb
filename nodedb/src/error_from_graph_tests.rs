@@ -15,3 +15,12 @@ fn an_exhausted_id_space_is_a_graph_storage_fault() {
         Error::Storage { ref engine, .. } if engine == "graph"
     ));
 }
+
+#[test]
+fn a_refused_algorithm_parameter_is_a_bad_request() {
+    let refused = AlgoParamError::Zero { param: "SAMPLE" };
+    assert!(matches!(
+        Error::from(refused),
+        Error::BadRequest { ref detail } if detail == "SAMPLE must be at least 1"
+    ));
+}

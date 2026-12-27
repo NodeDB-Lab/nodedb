@@ -156,6 +156,7 @@ pub async fn run_graph_algo(
     linearizable: bool,
 ) -> crate::Result<Payload> {
     super::read_scope::check_walk_scope(&scope)?;
+    params.validate(algorithm)?;
     let deadline_ms = StatementDeadline::of_statement(state).hop_budget_ms();
     // A BSP run pins its read cut from a Calvin cut marker (`read_cut::run_marker`),
     // capped at a historical run's own ordinal.

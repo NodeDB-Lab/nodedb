@@ -349,7 +349,7 @@ GRAPH ALGO DIAMETER ON 'web';
 | **Degree**            | Connection count per node                                                    | `DIRECTION` (in/out/both)                                                                  |
 | **Louvain**           | Community detection via modularity optimization                              | `ITERATIONS` (10), `RESOLUTION` (1.0)                                                      |
 | **Triangles**         | Triangle count (per-node or global)                                          | `MODE` (global/per_node)                                                                   |
-| **Diameter**          | Longest shortest path in the graph                                           | —                                                                                          |
+| **Diameter**          | Longest shortest path in the graph                                           | `MODE` (`APPROXIMATE` default, or `EXACT`)                                                 |
 | **k-Core**            | Coreness decomposition (peeling algorithm)                                   | —                                                                                          |
 
 ---
@@ -431,7 +431,7 @@ RETURN DISTINCT related.id, related.description;
 
 ## Distributed Execution (BSP)
 
-In multi-shard deployments, graph algorithms and pattern matching execute via Bulk Synchronous Parallel (BSP) coordination. There is no separate distributed syntax — the same `GRAPH ALGO` and `MATCH` statements run single-node or distributed transparently; the coordinator picks the BSP pipeline when the graph is partitioned. Distributed PageRank (including `PERSONALIZATION`), WCC, and cross-shard MATCH are supported; results are globally correct (e.g., PageRank sums to ≈1.0 across shards).
+In multi-shard deployments, graph algorithms and pattern matching execute via Bulk Synchronous Parallel (BSP) coordination. There is no separate distributed syntax — the same `GRAPH ALGO` and `MATCH` statements run single-node or distributed transparently; the coordinator picks the BSP pipeline when the graph is partitioned. Distributed PageRank (including `PERSONALIZATION`), WCC, and cross-shard MATCH run via BSP supersteps; results are globally correct (e.g., PageRank sums to ≈1.0 across shards). The other 11 algorithms gather edges across shards into a single-core CSR bounded by `graph.max_gathered_algo_edges` (default `10_000_000`).
 
 ### Distributed PageRank
 

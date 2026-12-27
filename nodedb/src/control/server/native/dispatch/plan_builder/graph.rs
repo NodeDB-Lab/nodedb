@@ -293,7 +293,9 @@ pub(crate) async fn build_algo(
     let algorithm = match algo_name.to_lowercase().as_str() {
         "pagerank" => crate::engine::graph::algo::params::GraphAlgorithm::PageRank,
         "wcc" => crate::engine::graph::algo::params::GraphAlgorithm::Wcc,
-        "label_propagation" => crate::engine::graph::algo::params::GraphAlgorithm::LabelPropagation,
+        "community" | "label_propagation" => {
+            crate::engine::graph::algo::params::GraphAlgorithm::LabelPropagation
+        }
         "lcc" => crate::engine::graph::algo::params::GraphAlgorithm::Lcc,
         "sssp" => crate::engine::graph::algo::params::GraphAlgorithm::Sssp,
         "betweenness" => crate::engine::graph::algo::params::GraphAlgorithm::Betweenness,
@@ -311,9 +313,7 @@ pub(crate) async fn build_algo(
         }
     };
 
-    let personalization_vector = parse_algo_personalization(fields.algo_params.as_ref())?;
-
-    let params = crate::engine::graph::algo::params::AlgoParams {
+    let mut params = crate::engine::graph::algo::params::AlgoParams {
         collection: collection.to_string(),
         edge_label: None,
         source_node: fields.start_node.clone(),
@@ -324,8 +324,10 @@ pub(crate) async fn build_algo(
         direction: fields.direction.clone(),
         resolution: None,
         mode: None,
-        personalization_vector,
+        personalization_vector: None,
     };
+    algo_params::apply_algo_params(&mut params, fields.algo_params.as_ref())?;
+    params.validate(algorithm)?;
 
     // The native dispatch runs the algorithm over every partition
     // (`graph_owner`); the stage it builds from is chosen there.
@@ -339,37 +341,8 @@ pub(crate) async fn build_algo(
     }))
 }
 
-/// Extract the Personalized PageRank seed map from the raw-protocol
-/// `algo_params` object (`{"personalization_vector": {"alice": 1.0, …}}`).
-///
-/// Returns `Ok(None)` when absent or empty. A present-but-malformed value
-/// (not an object, or a non-numeric weight) surfaces a structured
-/// `BadRequest` rather than being silently dropped. Parses the JSON object
-/// directly (no runtime JSON de/serialization functions).
-fn parse_algo_personalization(
-    algo_params: Option<&serde_json::Value>,
-) -> crate::Result<Option<std::collections::HashMap<String, f64>>> {
-    let Some(pv) = algo_params.and_then(|p| p.get("personalization_vector")) else {
-        return Ok(None);
-    };
-    if pv.is_null() {
-        return Ok(None);
-    }
-    let obj = pv.as_object().ok_or_else(|| crate::Error::BadRequest {
-        detail: "personalization_vector must be a JSON object of node_id → weight".to_string(),
-    })?;
-    let mut map = std::collections::HashMap::with_capacity(obj.len());
-    for (node, weight) in obj {
-        let w = weight.as_f64().ok_or_else(|| crate::Error::BadRequest {
-            detail: format!("personalization_vector weight for '{node}' must be a number"),
-        })?;
-        map.insert(node.clone(), w);
-    }
-    if map.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(map))
-}
+#[path = "graph_algo_params.rs"]
+mod algo_params;
 
 /// A native MATCH: the query text, its `AS OF` clauses split off and its
 /// pattern compiled, as the `MatchQuery` the Data Plane executes.

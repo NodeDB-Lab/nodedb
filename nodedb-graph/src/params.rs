@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::params_error::AlgoParamError;
+
 /// Supported graph algorithms.
 ///
 /// Each variant maps to a standalone algorithm implementation under
@@ -121,9 +123,8 @@ pub enum AlgoColumnType {
 
 /// Generic parameter bag for all graph algorithms.
 ///
-/// Each algorithm validates and extracts the parameters it needs,
-/// ignoring the rest. Unknown parameters are silently ignored rather
-/// than rejected — this allows forward-compatible DDL extensions.
+/// [`AlgoParams::validate`] enforces algorithm compatibility and domain bounds
+/// at every entry point (SQL DDL, native binary protocol, and dispatch).
 #[derive(
     Debug,
     Clone,
@@ -153,7 +154,7 @@ pub struct AlgoParams {
     /// Source node for SSSP.
     pub source_node: Option<String>,
 
-    /// Sample size for approximate centrality (betweenness, closeness).
+    /// Sample size for approximate centrality (betweenness, closeness, harmonic).
     /// `None` = exact computation.
     pub sample_size: Option<usize>,
 
@@ -176,35 +177,213 @@ pub struct AlgoParams {
     pub personalization_vector: Option<std::collections::HashMap<String, f64>>,
 }
 
+/// Hard ceiling for iterative graph algorithms (`ITERATIONS`).
+pub const MAX_ITERATIONS_CAP: usize = 1_000;
+
+/// Hard ceiling for sampled centrality algorithms (`SAMPLE`).
+pub const MAX_SAMPLE_CAP: usize = 1_000_000;
+
 impl AlgoParams {
+    /// Validate every supplied parameter against `algorithm`.
+    ///
+    /// Every graph algorithm entry point (SQL DDL and native binary protocol)
+    /// calls this single validator so invalid values and cross-algorithm
+    /// options are refused consistently instead of silently clamped or dropped.
+    pub fn validate(&self, algorithm: GraphAlgorithm) -> Result<(), AlgoParamError> {
+        if let Some(d) = self.damping {
+            if algorithm != GraphAlgorithm::PageRank {
+                return Err(AlgoParamError::NotSupported {
+                    param: "DAMPING",
+                    supported: "PAGERANK",
+                });
+            }
+            if !d.is_finite() || d <= 0.0 || d >= 1.0 {
+                return Err(AlgoParamError::DampingOutOfRange { got: d });
+            }
+        }
+        if let Some(t) = self.tolerance {
+            if algorithm != GraphAlgorithm::PageRank {
+                return Err(AlgoParamError::NotSupported {
+                    param: "TOLERANCE",
+                    supported: "PAGERANK",
+                });
+            }
+            if !t.is_finite() || t <= 0.0 {
+                return Err(AlgoParamError::NotPositive {
+                    param: "TOLERANCE",
+                    got: t,
+                });
+            }
+        }
+        if let Some(r) = self.resolution {
+            if algorithm != GraphAlgorithm::Louvain {
+                return Err(AlgoParamError::NotSupported {
+                    param: "RESOLUTION",
+                    supported: "LOUVAIN",
+                });
+            }
+            if !r.is_finite() || r <= 0.0 {
+                return Err(AlgoParamError::NotPositive {
+                    param: "RESOLUTION",
+                    got: r,
+                });
+            }
+        }
+        if let Some(iters) = self.max_iterations {
+            if !algorithm.is_iterative() {
+                return Err(AlgoParamError::NotSupported {
+                    param: "ITERATIONS",
+                    supported: "PAGERANK, LABEL_PROPAGATION and LOUVAIN",
+                });
+            }
+            if iters == 0 {
+                return Err(AlgoParamError::Zero {
+                    param: "ITERATIONS",
+                });
+            }
+            if iters > MAX_ITERATIONS_CAP {
+                return Err(AlgoParamError::AboveCap {
+                    param: "ITERATIONS",
+                    got: iters,
+                    max: MAX_ITERATIONS_CAP,
+                });
+            }
+        }
+        if let Some(sample) = self.sample_size {
+            if !matches!(
+                algorithm,
+                GraphAlgorithm::Betweenness | GraphAlgorithm::Closeness | GraphAlgorithm::Harmonic
+            ) {
+                return Err(AlgoParamError::NotSupported {
+                    param: "SAMPLE",
+                    supported: "BETWEENNESS, CLOSENESS and HARMONIC",
+                });
+            }
+            if sample == 0 {
+                return Err(AlgoParamError::Zero { param: "SAMPLE" });
+            }
+            if sample > MAX_SAMPLE_CAP {
+                return Err(AlgoParamError::AboveCap {
+                    param: "SAMPLE",
+                    got: sample,
+                    max: MAX_SAMPLE_CAP,
+                });
+            }
+        }
+        if let Some(raw) = self.direction.as_deref() {
+            if algorithm != GraphAlgorithm::Degree {
+                return Err(AlgoParamError::NotSupported {
+                    param: "DIRECTION",
+                    supported: "DEGREE",
+                });
+            }
+            if !(raw.eq_ignore_ascii_case("IN")
+                || raw.eq_ignore_ascii_case("OUT")
+                || raw.eq_ignore_ascii_case("BOTH"))
+            {
+                return Err(AlgoParamError::UnknownWord {
+                    param: "DEGREE DIRECTION",
+                    got: raw.to_owned(),
+                    expected: "IN, OUT or BOTH",
+                });
+            }
+        }
+        if let Some(raw) = self.mode.as_deref() {
+            match algorithm {
+                GraphAlgorithm::Triangles => {
+                    if !(raw.eq_ignore_ascii_case("PER_NODE") || raw.eq_ignore_ascii_case("GLOBAL"))
+                    {
+                        return Err(AlgoParamError::UnknownWord {
+                            param: "TRIANGLES MODE",
+                            got: raw.to_owned(),
+                            expected: "PER_NODE or GLOBAL",
+                        });
+                    }
+                }
+                GraphAlgorithm::Diameter => {
+                    if !(raw.eq_ignore_ascii_case("APPROXIMATE")
+                        || raw.eq_ignore_ascii_case("EXACT"))
+                    {
+                        return Err(AlgoParamError::UnknownWord {
+                            param: "DIAMETER MODE",
+                            got: raw.to_owned(),
+                            expected: "APPROXIMATE or EXACT",
+                        });
+                    }
+                }
+                _ => {
+                    return Err(AlgoParamError::NotSupported {
+                        param: "MODE",
+                        supported: "TRIANGLES and DIAMETER",
+                    });
+                }
+            }
+        }
+        if self.source_node.is_some() && algorithm != GraphAlgorithm::Sssp {
+            return Err(AlgoParamError::NotSupported {
+                param: "FROM/SOURCE",
+                supported: "SSSP",
+            });
+        }
+        if self.source_node.is_none() && algorithm == GraphAlgorithm::Sssp {
+            return Err(AlgoParamError::MissingSourceNode);
+        }
+        if let Some(seeds) = self.personalization_vector.as_ref() {
+            if algorithm != GraphAlgorithm::PageRank {
+                return Err(AlgoParamError::NotSupported {
+                    param: "PERSONALIZATION",
+                    supported: "PAGERANK",
+                });
+            }
+            let mut sum = 0.0f64;
+            for (node, &weight) in seeds {
+                if !weight.is_finite() || weight < 0.0 {
+                    return Err(AlgoParamError::InvalidSeedWeight {
+                        node: node.clone(),
+                        weight,
+                    });
+                }
+                sum += weight;
+            }
+            if !sum.is_finite() {
+                return Err(AlgoParamError::SeedSumNotFinite);
+            }
+        }
+        Ok(())
+    }
+
     /// PageRank damping factor, validated to (0.0, 1.0).
     pub fn damping_factor(&self) -> f64 {
-        self.damping.unwrap_or(0.85).clamp(0.01, 0.99)
+        match self.damping {
+            Some(d) if d.is_finite() && d > 0.0 && d < 1.0 => d,
+            _ => 0.85,
+        }
     }
 
     /// Max iterations with sensible default per algorithm.
     ///
-    /// Defence-in-depth: the pgwire handler clamps `ITERATIONS` to
-    /// `MAX_ITERATIONS_CAP` before dispatch, but any alternate entry
-    /// point (native protocol, internal dispatch) also lands here, so
-    /// we enforce the ceiling at the engine boundary too.
+    /// Defence-in-depth: [`AlgoParams::validate`] enforces `1..=MAX_ITERATIONS_CAP`
+    /// at every entry point, and the engine boundary enforces the same ceiling.
     pub fn iterations(&self, default: usize) -> usize {
-        const ITERATIONS_HARD_CAP: usize = 1_000;
         self.max_iterations
             .unwrap_or(default)
-            .clamp(1, ITERATIONS_HARD_CAP)
+            .clamp(1, MAX_ITERATIONS_CAP)
     }
 
-    /// Convergence tolerance, validated to positive.
+    /// Convergence tolerance, validated to positive finite.
     pub fn convergence_tolerance(&self) -> f64 {
-        let t = self.tolerance.unwrap_or(1e-7);
-        if t > 0.0 { t } else { 1e-7 }
+        match self.tolerance {
+            Some(t) if t.is_finite() && t > 0.0 => t,
+            _ => 1e-7,
+        }
     }
 
-    /// Louvain resolution parameter, validated to positive.
+    /// Louvain resolution parameter, validated to positive finite.
     pub fn louvain_resolution(&self) -> f64 {
-        let r = self.resolution.unwrap_or(1.0);
-        if r > 0.0 { r } else { 1.0 }
+        match self.resolution {
+            Some(r) if r.is_finite() && r > 0.0 => r,
+            _ => 1.0,
+        }
     }
 
     /// Personalization vector for Personalized PageRank.
@@ -217,76 +396,5 @@ impl AlgoParams {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use sonic_rs;
-
-    #[test]
-    fn algorithm_names() {
-        assert_eq!(GraphAlgorithm::PageRank.name(), "pagerank");
-        assert_eq!(GraphAlgorithm::Wcc.name(), "wcc");
-        assert_eq!(GraphAlgorithm::KCore.name(), "kcore");
-    }
-
-    #[test]
-    fn iterative_algorithms() {
-        assert!(GraphAlgorithm::PageRank.is_iterative());
-        assert!(GraphAlgorithm::LabelPropagation.is_iterative());
-        assert!(GraphAlgorithm::Louvain.is_iterative());
-        assert!(!GraphAlgorithm::Wcc.is_iterative());
-        assert!(!GraphAlgorithm::Sssp.is_iterative());
-    }
-
-    #[test]
-    fn result_schema_columns() {
-        let schema = GraphAlgorithm::PageRank.result_schema();
-        assert_eq!(schema.len(), 2);
-        assert_eq!(schema[0], ("node_id", AlgoColumnType::Text));
-        assert_eq!(schema[1], ("rank", AlgoColumnType::Float64));
-    }
-
-    #[test]
-    fn louvain_schema_has_three_columns() {
-        let schema = GraphAlgorithm::Louvain.result_schema();
-        assert_eq!(schema.len(), 3);
-    }
-
-    #[test]
-    fn params_defaults() {
-        let p = AlgoParams::default();
-        assert_eq!(p.damping_factor(), 0.85);
-        assert_eq!(p.iterations(20), 20);
-        assert_eq!(p.convergence_tolerance(), 1e-7);
-        assert_eq!(p.louvain_resolution(), 1.0);
-    }
-
-    #[test]
-    fn params_clamping() {
-        let p = AlgoParams {
-            damping: Some(2.0),
-            tolerance: Some(-1.0),
-            resolution: Some(0.0),
-            ..Default::default()
-        };
-        assert_eq!(p.damping_factor(), 0.99);
-        assert_eq!(p.convergence_tolerance(), 1e-7);
-        assert_eq!(p.louvain_resolution(), 1.0);
-    }
-
-    #[test]
-    fn params_serde_roundtrip() {
-        let p = AlgoParams {
-            collection: "users".into(),
-            damping: Some(0.9),
-            max_iterations: Some(30),
-            source_node: Some("alice".into()),
-            ..Default::default()
-        };
-        let json = sonic_rs::to_string(&p).unwrap();
-        let p2: AlgoParams = sonic_rs::from_str(&json).unwrap();
-        assert_eq!(p2.collection, "users");
-        assert_eq!(p2.damping, Some(0.9));
-        assert_eq!(p2.max_iterations, Some(30));
-        assert_eq!(p2.source_node, Some("alice".into()));
-    }
-}
+#[path = "params_tests.rs"]
+mod tests;

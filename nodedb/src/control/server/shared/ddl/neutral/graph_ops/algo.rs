@@ -15,9 +15,6 @@ use super::super::super::result::{DdlError, DdlResult};
 use super::super::refuse_gate::RefusingReadGate;
 use super::support::ddl_err;
 
-const MAX_ITERATIONS_CAP: usize = 1_000;
-const MAX_SAMPLE_CAP: usize = 1_000_000;
-
 /// Names the algorithm family in the refusal a read policy raises: an
 /// algorithm's result is derived from every row of the collection, including
 /// the ones the policy hides, and carries no row for a filter to apply to.
@@ -86,10 +83,6 @@ pub async fn algo(
         &collection,
     )
     .await?;
-    validate_resolution(algorithm, resolution)?;
-
-    let max_iterations = clamp_opt(max_iterations, "ITERATIONS", MAX_ITERATIONS_CAP)?;
-    let sample_size = clamp_opt(sample_size, "SAMPLE", MAX_SAMPLE_CAP)?;
     let personalization_vector = parse_personalization(personalization.as_deref())?;
 
     let params = crate::engine::graph::algo::AlgoParams {
@@ -105,6 +98,11 @@ pub async fn algo(
         mode,
         personalization_vector,
     };
+    // A missing `FROM` is a syntax error, so it is refused before the values.
+    if algorithm == GraphAlgorithm::Sssp && params.source_node.is_none() {
+        return Err(ddl_err("42601", "SSSP requires FROM '<source_node>'"));
+    }
+    validate_algo_params(algorithm, &params)?;
 
     let tenant_id = identity.tenant_id;
     let history = crate::control::server::graph_dispatch::GraphHistory {
@@ -192,40 +190,16 @@ fn parse_personalization(
             format!("invalid PERSONALIZATION object (expected JSON node→weight map): {e}"),
         )
     })?;
-    if map.is_empty() {
-        return Ok(None);
-    }
     Ok(Some(map))
 }
 
-fn validate_resolution(algorithm: GraphAlgorithm, resolution: Option<f64>) -> Result<(), DdlError> {
-    let Some(r) = resolution else {
-        return Ok(());
-    };
-    if algorithm != GraphAlgorithm::Louvain {
-        return Err(ddl_err("22023", "RESOLUTION is only supported for LOUVAIN"));
-    }
-    if !r.is_finite() || r <= 0.0 {
-        return Err(ddl_err(
-            "22023",
-            format!("RESOLUTION must be a positive finite number; got {r}"),
-        ));
-    }
-    Ok(())
-}
-
-fn clamp_opt(
-    value: Option<usize>,
-    field: &'static str,
-    cap: usize,
-) -> Result<Option<usize>, DdlError> {
-    match value {
-        Some(v) if v > cap => Err(ddl_err(
-            "22023",
-            format!("{field} {v} exceeds maximum allowed value {cap}"),
-        )),
-        other => Ok(other),
-    }
+fn validate_algo_params(
+    algorithm: GraphAlgorithm,
+    params: &crate::engine::graph::algo::AlgoParams,
+) -> Result<(), DdlError> {
+    params
+        .validate(algorithm)
+        .map_err(|e| ddl_err("22023", e.to_string()))
 }
 
 /// Render an algorithm result payload into a protocol-neutral row set.
