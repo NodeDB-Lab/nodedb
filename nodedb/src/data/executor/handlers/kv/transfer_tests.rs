@@ -3,6 +3,7 @@ use nodedb_types::{QualifiedCollection, RlsWriteCheck, Surrogate};
 
 use super::*;
 use crate::bridge::envelope::{PhysicalPlan, Status};
+use crate::data::executor::core_loop::newest_ordinals::SliceKey;
 use crate::data::executor::core_loop::tests::make_core_with_dir;
 use crate::engine::kv::current_ms;
 use crate::types::{DatabaseId, TenantId, VShardId};
@@ -297,4 +298,107 @@ fn transfer_keeps_each_rows_expiry_and_gives_a_new_row_none() {
             "expiry of {key:?}"
         );
     }
+}
+
+fn ordered_task(lsn: u64) -> ExecutionTask {
+    ExecutionTask::with_wal_lsn(task(2).request, Some(crate::types::Lsn::new(lsn)))
+}
+
+/// Cache that `collection` holds no version, so a note is visible as a raise.
+fn know_empty(core: &mut CoreLoop, collection: &str) -> SliceKey {
+    let slice = SliceKey {
+        vshard: collection_vshard(DatabaseId::DEFAULT, collection).expect("vshard"),
+        db: DatabaseId::DEFAULT,
+        tenant: TenantId::new(2),
+        collection: collection.into(),
+    };
+    core.newest_ordinals.set_slice(slice.clone(), None);
+    slice
+}
+
+/// A committed move is noted in both collections, so a transaction that read
+/// either one sees the change at its commit.
+#[test]
+fn a_transfer_item_notes_its_write_in_both_collections() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    // The stored row is older than the move, as it is in a running server.
+    let scope = core.kv_engine.open_write_scope(Some(10));
+    seed_expiring(&mut core, "inventory", b"sword", 0);
+    core.kv_engine.close_write_scope(scope);
+    let slices = ["inventory", "dest_coll"].map(|name| know_empty(&mut core, name));
+
+    let scope = core.kv_engine.open_write_scope(Some(70));
+    move_item(&mut core, &ordered_task(9), b"sword", b"moved");
+    core.kv_engine.close_write_scope(scope);
+
+    for slice in &slices {
+        assert_eq!(
+            core.newest_ordinals.slice(slice),
+            Some(Some(70)),
+            "{}",
+            slice.collection
+        );
+    }
+    assert_eq!(core.watermark, crate::types::Lsn::new(9));
+}
+
+#[test]
+fn a_transfer_notes_its_write_and_refuses_a_foreign_collection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let body = nodedb_types::json_to_msgpack(&serde_json::json!({ "bal": 100.0 })).expect("body");
+    // The stored rows are older than the transfer, as they are in a running server.
+    let scope = core.kv_engine.open_write_scope(Some(10));
+    for collection in ["wallets", "db_999/wallets"] {
+        core.kv_engine
+            .put(crate::engine::kv::KvPutParams {
+                database_id: 0,
+                tenant_id: 2,
+                collection,
+                key: b"a",
+                value: &body,
+                ttl_ms: 0,
+                now_ms: current_ms(),
+                surrogate: crate::engine::kv::test_support::row_surrogate(b"a"),
+            })
+            .expect("seed");
+    }
+    core.kv_engine.close_write_scope(scope);
+    let slice = know_empty(&mut core, "wallets");
+    let transfer = |core: &mut CoreLoop, collection: &str| {
+        core.execute_kv_transfer(
+            &ordered_task(9),
+            TransferParams {
+                did: 0,
+                tid: 2,
+                collection,
+                source_key: b"a",
+                dest_key: b"b",
+                field: "bal",
+                amount: nodedb_physical::physical_plan::TransferAmount::Float(10.0),
+                debit_surrogate: crate::engine::kv::test_support::row_surrogate(b"a"),
+                credit_surrogate: crate::engine::kv::test_support::row_surrogate(b"b"),
+                rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+                declared: &[],
+            },
+        )
+    };
+
+    let refused = transfer(&mut core, "db_999/wallets");
+    assert_eq!(refused.status, Status::Error);
+    assert_eq!(
+        core.kv_engine
+            .get(0, 2, "db_999/wallets", b"a", current_ms()),
+        Some(body),
+        "a refused transfer debits nothing"
+    );
+    assert_eq!(core.watermark, crate::types::Lsn::ZERO);
+
+    let scope = core.kv_engine.open_write_scope(Some(70));
+    let applied = transfer(&mut core, "wallets");
+    core.kv_engine.close_write_scope(scope);
+    assert_eq!(applied.status, Status::Ok, "{:?}", applied.error_code);
+    assert_eq!(core.newest_ordinals.slice(&slice), Some(Some(70)));
+    assert_eq!(core.watermark, crate::types::Lsn::new(9));
 }

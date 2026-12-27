@@ -8,6 +8,7 @@ use super::super::search_index::KvSearchTarget;
 use super::types::KvDeleteParams;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::handlers::returning_rows::KvStoredRow;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
@@ -63,6 +64,12 @@ impl CoreLoop {
             pre_images.push((key.as_slice(), body));
         }
 
+        // Each removed key is noted under the collection's vShard. A name with
+        // no vShard is refused before any key is removed.
+        if let Err(e) = collection_vshard(crate::types::DatabaseId::new(did), collection) {
+            return self.response_error(task, e);
+        }
+
         let search_target = KvSearchTarget::new(did, tid, collection);
         let search_surrogates: Vec<_> = if self.kv_needs_search_index(did, tid, collection) {
             seen.iter()
@@ -90,6 +97,13 @@ impl CoreLoop {
         }
         if let Some(ref m) = self.metrics {
             m.record_kv_delete();
+        }
+        if count > 0 {
+            for key in keys {
+                if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
+                    return self.response_error(task, e);
+                }
+            }
         }
 
         // One delete event per removed row, carrying the row it removed.
