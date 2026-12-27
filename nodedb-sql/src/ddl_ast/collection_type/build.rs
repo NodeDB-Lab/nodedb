@@ -188,7 +188,11 @@ fn validate_collection_options(
     };
 
     for (key, _) in options {
-        if key.eq_ignore_ascii_case("engine") {
+        if key.eq_ignore_ascii_case("engine")
+            || key.eq_ignore_ascii_case("append_only")
+            || key.eq_ignore_ascii_case("hash_chain")
+            || key.eq_ignore_ascii_case("signed_deltas")
+        {
             continue;
         }
         if effective_engine == "timeseries" && key.eq_ignore_ascii_case("retention") {
@@ -616,6 +620,25 @@ mod tests {
             false,
         )
         .expect("valid vector WITH options must pass");
+        assert!(matches!(
+            ct,
+            nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
+        ));
+
+        // Collection modifier flags parsed into `flags` by the WITH reader must be accepted.
+        let (ct, _) = build_collection_type(
+            Some("document_schemaless"),
+            &cols(&[("id", "TEXT PRIMARY KEY")]),
+            &opts(&[
+                ("crdt", "true"),
+                ("signed_deltas", "true"),
+                ("append_only", "true"),
+                ("hash_chain", "true"),
+            ]),
+            false,
+            false,
+        )
+        .expect("valid modifier flag WITH options must pass");
         assert!(matches!(
             ct,
             nodedb_types::CollectionType::Document(nodedb_types::DocumentMode::Schemaless)
