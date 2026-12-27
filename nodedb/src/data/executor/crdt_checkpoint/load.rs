@@ -46,9 +46,6 @@ impl CoreLoop {
     pub fn load_crdt_checkpoints(&mut self) -> crate::Result<()> {
         let crs = self.crs_context();
         let ckpt_dir = crdt_ckpt_dir(&self.data_dir, self.core_id);
-        if !ckpt_dir.exists() {
-            return Ok(());
-        }
         let Some(manifest) = read_crdt_manifest_at(&ckpt_dir)? else {
             return Ok(());
         };

@@ -40,9 +40,6 @@ impl CoreLoop {
     /// everything.
     pub fn load_kv_checkpoints(&mut self) -> crate::Result<()> {
         let ckpt_dir = kv_ckpt_dir(&self.data_dir, self.core_id);
-        if !ckpt_dir.exists() {
-            return Ok(());
-        }
         let Some(manifest) = self.read_kv_manifest(&ckpt_dir)? else {
             return Ok(());
         };

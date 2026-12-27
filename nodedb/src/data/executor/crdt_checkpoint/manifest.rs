@@ -5,7 +5,7 @@
 
 use super::format::{CRDT_CKPT_FORMAT_VERSION, CrdtCheckpointManifest};
 use super::paths::CRDT_CKPT_MANIFEST;
-use crate::data::executor::checkpoint_decode_error::CheckpointDecodeError;
+use crate::data::executor::checkpoint_decode_error::{CheckpointDecodeError, checkpoint_exists};
 
 /// Read the live manifest under `ckpt_dir`, or `Ok(None)` when the file is
 /// genuinely absent.
@@ -24,7 +24,7 @@ pub(crate) fn read_crdt_manifest_at(
     ckpt_dir: &std::path::Path,
 ) -> Result<Option<CrdtCheckpointManifest>, CheckpointDecodeError> {
     let path = ckpt_dir.join(CRDT_CKPT_MANIFEST);
-    if !path.exists() {
+    if !checkpoint_exists(&path)? {
         return Ok(None);
     }
     let bytes = nodedb_wal::segment::read_checkpoint_framed(&path).map_err(|source| {

@@ -6,7 +6,7 @@
 
 use super::format::{SPARSE_VECTOR_CKPT_FORMAT_VERSION, SparseVectorCheckpointManifest};
 use super::paths::SPARSE_VECTOR_CKPT_MANIFEST;
-use crate::data::executor::checkpoint_decode_error::CheckpointDecodeError;
+use crate::data::executor::checkpoint_decode_error::{CheckpointDecodeError, checkpoint_exists};
 
 /// Read the live manifest under `ckpt_dir`, or `Ok(None)` when the file is
 /// genuinely absent.
@@ -27,7 +27,7 @@ pub(crate) fn read_sparse_vector_manifest_at(
     _core_id: usize,
 ) -> Result<Option<SparseVectorCheckpointManifest>, CheckpointDecodeError> {
     let path = ckpt_dir.join(SPARSE_VECTOR_CKPT_MANIFEST);
-    if !path.exists() {
+    if !checkpoint_exists(&path)? {
         return Ok(None);
     }
     let bytes = nodedb_wal::segment::read_checkpoint_framed(&path).map_err(|source| {

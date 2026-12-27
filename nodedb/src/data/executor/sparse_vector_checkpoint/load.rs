@@ -46,9 +46,6 @@ impl CoreLoop {
     /// replay reconstructs everything.
     pub fn load_sparse_vector_checkpoints(&mut self) -> crate::Result<()> {
         let ckpt_dir = sparse_vector_ckpt_dir(&self.data_dir, self.core_id);
-        if !ckpt_dir.exists() {
-            return Ok(());
-        }
         let Some(manifest) = read_sparse_vector_manifest_at(&ckpt_dir, self.core_id)? else {
             return Ok(());
         };

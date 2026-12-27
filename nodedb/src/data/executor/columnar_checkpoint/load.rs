@@ -42,9 +42,6 @@ impl CoreLoop {
     /// is not an error — WAL replay reconstructs everything.
     pub fn load_columnar_checkpoints(&mut self) -> crate::Result<()> {
         let ckpt_dir = columnar_ckpt_dir(&self.data_dir, self.core_id);
-        if !ckpt_dir.exists() {
-            return Ok(());
-        }
         let Some(manifest) = self.read_columnar_manifest(&ckpt_dir)? else {
             return Ok(());
         };
