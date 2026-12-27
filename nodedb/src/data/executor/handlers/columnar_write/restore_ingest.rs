@@ -121,6 +121,18 @@ impl CoreLoop {
                 }
                 candidates.push((!skipped).then_some(values.as_slice()));
             }
+            self.prepare_columnar_search(
+                engine_key.0.as_u64(),
+                engine_key.1.as_u64(),
+                &engine_key.2,
+                schema,
+                // Ended versions are restored but never indexed.
+                candidates
+                    .iter()
+                    .zip(restored_versions)
+                    .map(|(candidate, version)| candidate.filter(|_| version.sys_to.is_none())),
+            )
+            .map_err(|error| self.response_error(task, error))?;
             self.prepare_columnar_geometry(task, schema, &engine_key.2, candidates)
                 .map_err(|error| self.response_error(task, error))?
         };
@@ -131,6 +143,13 @@ impl CoreLoop {
             &engine_key.2,
             schema,
         );
+        let insert_undo = collect_search.then(|| {
+            self.capture_columnar_insert_undo(
+                engine_key,
+                rows.iter().map(Vec::as_slice),
+                params.intent,
+            )
+        });
         let Some(engine) = self.columnar_engines.get_mut(engine_key) else {
             return Err(self.response_error(
                 task,
@@ -203,6 +222,7 @@ impl CoreLoop {
             event_rows: Vec::new(),
             geometry_rows: accepted_geometry,
             search_rows,
+            insert_undo,
         })
     }
 }

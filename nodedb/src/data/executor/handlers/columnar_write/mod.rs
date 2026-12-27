@@ -19,6 +19,7 @@ pub mod read_prior;
 pub mod replaced_row;
 pub mod restore_ingest;
 pub mod row_ingest;
+mod row_ingest_merge;
 pub mod schema;
 pub mod schema_adopt;
 pub mod search_index;

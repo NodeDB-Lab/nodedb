@@ -11,7 +11,7 @@ use nodedb_types::value::Value;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::bitemporal_time::KeyStamps;
-use crate::data::executor::handlers::upsert::apply_on_conflict_updates;
+use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::ingest_valid_time::{IngestTemporal, RowOrigin, check_merged_interval};
 use crate::data::executor::task::ExecutionTask;
 use nodedb_physical::physical_plan::ColumnarInsertIntent;
@@ -21,7 +21,6 @@ use super::geometry_prepare::PreparedGeometryRow;
 use super::keep_fresh_system_stamp;
 use super::replaced_row::ColumnarReplacedRowCheck;
 use super::restore_ingest::schema_row_values;
-use super::schema::{ndb_field_to_value, row_values_to_object};
 use super::search_index::ColumnarSearchRow;
 use super::system_stamp::RowStampInput;
 
@@ -76,6 +75,7 @@ pub(in crate::data::executor) struct RowIngestOutcome {
     pub event_rows: Vec<ColumnarIngestEventRow>,
     pub(super) geometry_rows: Vec<(PreparedGeometryRow, i64, Option<i64>)>,
     pub(super) search_rows: Vec<ColumnarSearchRow>,
+    pub(super) insert_undo: Option<UndoEntry>,
 }
 
 impl CoreLoop {
@@ -145,6 +145,14 @@ impl CoreLoop {
                 };
                 candidates.push((!skipped).then_some(row.values.as_slice()));
             }
+            self.prepare_columnar_search(
+                engine_key.0.as_u64(),
+                engine_key.1.as_u64(),
+                &engine_key.2,
+                params.schema,
+                candidates.iter().copied(),
+            )
+            .map_err(|error| self.response_error(task, error))?;
             self.prepare_columnar_geometry(task, params.schema, &engine_key.2, candidates)
                 .map_err(|error| self.response_error(task, error))?
         };
@@ -155,6 +163,13 @@ impl CoreLoop {
             &engine_key.2,
             params.schema,
         );
+        let insert_undo = collect_search.then(|| {
+            self.capture_columnar_insert_undo(
+                engine_key,
+                resolved.iter().map(|r| r.values.as_slice()),
+                params.intent,
+            )
+        });
         let Some(engine) = self.columnar_engines.get_mut(engine_key) else {
             return Err(self.response_error(
                 task,
@@ -227,6 +242,7 @@ impl CoreLoop {
             event_rows,
             geometry_rows: accepted_geometry,
             search_rows,
+            insert_undo,
         })
     }
 
@@ -448,46 +464,6 @@ impl CoreLoop {
             });
         }
         Ok(resolved)
-    }
-
-    /// Merge an incoming row into its prior row by the ON CONFLICT DO UPDATE
-    /// assignments.
-    fn merge_on_conflict(
-        &self,
-        task: &ExecutionTask,
-        schema: &ColumnarSchema,
-        prior: &[Value],
-        values: &[Value],
-        on_conflict_updates: &[(String, UpdateValue)],
-    ) -> Result<Vec<Value>, Response> {
-        let existing_val = row_values_to_object(schema, prior);
-        let excluded_val = row_values_to_object(schema, values);
-        let merged = match apply_on_conflict_updates(
-            existing_val,
-            &excluded_val,
-            on_conflict_updates,
-            &self.crs_context(),
-        ) {
-            Ok(v) => v,
-            Err(e) => return Err(self.response_error(task, e)),
-        };
-        let merged_obj = match merged {
-            nodedb_types::Value::Object(m) => m,
-            _ => {
-                return Err(self.response_error(
-                    task,
-                    ErrorCode::Internal {
-                        detail: "merged ON CONFLICT value was not an object".into(),
-                    },
-                ));
-            }
-        };
-        schema
-            .columns
-            .iter()
-            .map(|col| ndb_field_to_value(merged_obj.get(&col.name), col))
-            .collect::<Result<Vec<Value>, crate::Error>>()
-            .map_err(|e| self.response_error(task, ErrorCode::from(e)))
     }
 }
 

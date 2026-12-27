@@ -124,6 +124,75 @@ fn extract_columnar_fts_text(
 }
 
 impl CoreLoop {
+    /// Validate every registered vector search field across `rows` before mutating storage.
+    pub(in crate::data::executor) fn prepare_columnar_search<'a>(
+        &self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        schema: &ColumnarSchema,
+        rows: impl IntoIterator<Item = Option<&'a [Value]>>,
+    ) -> crate::Result<()> {
+        let vector_fields =
+            self.columnar_registered_vector_fields(database_id, tid, collection, schema);
+        if vector_fields.is_empty() {
+            return Ok(());
+        }
+        let prepared: Vec<_> = vector_fields
+            .into_iter()
+            .map(|(params_key, field_name, col_dim)| {
+                let store_key = Self::vector_index_key(database_id, tid, collection, &field_name);
+                let cell_idx = schema
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.name == field_name);
+                (params_key, store_key, field_name, col_dim, cell_idx)
+            })
+            .collect();
+        let mut batch_dims: Vec<Option<usize>> = vec![None; prepared.len()];
+        for row in rows {
+            let Some(values) = row else {
+                continue;
+            };
+            for (field_pos, (params_key, store_key, field_name, col_dim, cell_idx)) in
+                prepared.iter().enumerate()
+            {
+                let Some((idx, col)) = *cell_idx else {
+                    continue;
+                };
+                let Some(val) = values.get(idx) else {
+                    continue;
+                };
+                let Some(floats) = columnar_cell_floats(collection, col, val)? else {
+                    continue;
+                };
+                let len = floats.len();
+                self.check_vector_width(store_key, field_name, len)?;
+                if params_key != store_key {
+                    self.check_vector_width(params_key, field_name, len)?;
+                }
+                if !self.vector_collections.contains_key(store_key) {
+                    let config = self.effective_vector_index_config(params_key);
+                    crate::data::executor::handlers::vector_settle::check_ivf_dim(&config, len)?;
+                }
+                if let Some(dim) = *col_dim
+                    && len != dim
+                {
+                    return Err(field_dimension_mismatch(field_name, dim, len));
+                }
+                if let Some(expected) = batch_dims[field_pos] {
+                    if len != expected {
+                        return Err(field_dimension_mismatch(field_name, expected, len));
+                    }
+                } else {
+                    batch_dims[field_pos] = Some(len);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a columnar write needs to maintain any FTS or vector index.
     pub(in crate::data::executor) fn columnar_needs_search_index(
         &self,
@@ -423,6 +492,12 @@ impl CoreLoop {
     ) -> crate::Result<()> {
         for row in rows {
             self.index_columnar_row_search(target, row, undo.as_deref_mut())?;
+            // A test fails the batch here, once a row is in its indexes.
+            crate::fail_point_err!(
+                self.fail_scope,
+                "columnar_write::search_row_indexed",
+                |detail: String| crate::Error::Internal { detail }
+            );
         }
         Ok(())
     }

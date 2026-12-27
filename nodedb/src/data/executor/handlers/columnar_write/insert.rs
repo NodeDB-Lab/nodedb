@@ -9,6 +9,7 @@ use nodedb_types::sync::wire::{AckStatus, SyncProvenance};
 use crate::bridge::envelope::{ErrorCode, Payload, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
+use crate::data::executor::handlers::transaction::undo::memory::abort_error;
 use crate::data::executor::response_codec;
 use crate::data::executor::sync_gate::{SyncAdmit, ack_status_from_admit};
 use crate::data::executor::task::ExecutionTask;
@@ -140,7 +141,7 @@ impl CoreLoop {
         };
 
         let emit_events = self.columnar_emits_events(task, collection);
-        let outcome = match self.insert_columnar_rows(
+        let mut outcome = match self.insert_columnar_rows(
             task,
             RowIngestParams {
                 engine_key: &engine_key,
@@ -166,11 +167,19 @@ impl CoreLoop {
         let accepted = outcome.accepted;
         let geometry_deltas =
             self.publish_columnar_geometry(task, collection, outcome.geometry_rows);
-        let mut spatial_undo = spatial_undo;
-        if let Some(undo_log) = spatial_undo.as_deref_mut() {
-            for delta in geometry_deltas {
-                Self::push_geometry_index_undo(undo_log, delta);
+        let has_caller_undo = spatial_undo.is_some();
+        let mut local_undo = Vec::new();
+        let undo_log = match spatial_undo {
+            Some(undo_log) => undo_log,
+            None => {
+                if let Some(entry) = outcome.insert_undo.take() {
+                    local_undo.push(entry);
+                }
+                &mut local_undo
             }
+        };
+        for delta in geometry_deltas {
+            Self::push_geometry_index_undo(undo_log, delta);
         }
         if !outcome.search_rows.is_empty()
             && let Err(e) = self.publish_columnar_search_rows(
@@ -181,45 +190,29 @@ impl CoreLoop {
                     schema: &schema,
                 },
                 &outcome.search_rows,
-                spatial_undo,
+                Some(undo_log),
             )
         {
-            return self.response_error(task, e);
-        }
-
-        if let Err(response) = self.flush_columnar_memtable_if_needed(task, &engine_key, collection)
-        {
-            return response;
-        }
-
-        tracing::debug!(
-            core = self.core_id,
-            %collection,
-            accepted,
-            total = ndb_rows.len(),
-            "columnar insert complete"
-        );
-
-        // Invalidate cached aggregate results for this collection so that
-        // COUNT(*) and GROUP BY queries see the newly written rows.
-        if accepted > 0 {
-            self.invalidate_aggregate_cache_for_collection(
-                task.request.database_id.as_u64(),
-                task.request.tenant_id.as_u64(),
+            if has_caller_undo {
+                return self.response_error(task, e);
+            }
+            let reversal =
+                self.undo_memory_effects(task.request.database_id.as_u64(), tid, local_undo);
+            return self.sync_or_error_response(
+                task,
+                ErrorCode::from(abort_error(e, reversal)),
                 collection,
+                sync_prov,
             );
         }
 
-        self.checkpoint_coordinator
-            .mark_dirty("columnar", accepted as usize);
-
-        // Note this committed columnar write.
-        if accepted > 0
-            && let Err(e) = self.note_collection_write(task, collection)
-        {
+        if let Err(e) = self.finish_columnar_insert_bookkeeping(task, collection, accepted) {
             return self.response_error(task, e);
         }
 
+        // The rows are applied, so their events and the sync mark are owed even
+        // when the flush below fails. Without the mark the producer sends an
+        // applied frame again.
         if accepted > 0 && emit_events {
             for ev in &outcome.event_rows {
                 let op = if ev.prior.is_some() {
@@ -240,9 +233,25 @@ impl CoreLoop {
             }
         }
 
-        // On the sync path, advance the HWM and return SyncAckResult payload.
         if let Some(prov) = provenance {
             self.sync_commit(prov);
+        }
+
+        if let Err(response) = self.flush_columnar_memtable_if_needed(task, &engine_key, collection)
+        {
+            return response;
+        }
+
+        tracing::debug!(
+            core = self.core_id,
+            %collection,
+            accepted,
+            total = ndb_rows.len(),
+            "columnar insert complete"
+        );
+
+        // The sync path returns the SyncAckResult payload.
+        if let Some(prov) = provenance {
             let applied_seq = self.sync_hwm_value(prov.producer_id, prov.stream_id);
             return self.sync_ack_response(task, AckStatus::Applied, applied_seq);
         }
@@ -283,6 +292,27 @@ impl CoreLoop {
             read_vshards: crate::types::ReadShards::new(),
             write_set: Vec::new(),
         }
+    }
+
+    fn finish_columnar_insert_bookkeeping(
+        &mut self,
+        task: &ExecutionTask,
+        collection: &str,
+        accepted: u64,
+    ) -> crate::Result<()> {
+        if accepted > 0 {
+            self.invalidate_aggregate_cache_for_collection(
+                task.request.database_id.as_u64(),
+                task.request.tenant_id.as_u64(),
+                collection,
+            );
+        }
+        self.checkpoint_coordinator
+            .mark_dirty("columnar", accepted as usize);
+        if accepted > 0 {
+            self.note_collection_write(task, collection)?;
+        }
+        Ok(())
     }
 }
 

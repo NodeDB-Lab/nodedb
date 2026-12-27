@@ -5,6 +5,7 @@
 use nodedb_columnar::pk_index::RowLocation;
 use nodedb_physical::physical_plan::ColumnarInsertIntent;
 
+use super::UndoEntry;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::types::TenantId;
 
@@ -13,6 +14,27 @@ use crate::types::TenantId;
 pub(in crate::data::executor) type ColumnarUndoState = (Vec<Vec<u8>>, Vec<(Vec<u8>, RowLocation)>);
 
 impl CoreLoop {
+    /// Capture an [`UndoEntry::ColumnarInsert`] for `rows` before mutating `collection_key`.
+    pub(in crate::data::executor) fn capture_columnar_insert_undo<'a>(
+        &self,
+        collection_key: &(nodedb_types::DatabaseId, TenantId, String),
+        rows: impl IntoIterator<Item = &'a [nodedb_types::Value]>,
+        intent: ColumnarInsertIntent,
+    ) -> UndoEntry {
+        let row_count_before = self
+            .columnar_engines
+            .get(collection_key)
+            .map_or(0, |engine| engine.memtable().row_count());
+        let (inserted_pks, displaced) =
+            self.columnar_insert_undo_state_iter(collection_key, rows, intent);
+        UndoEntry::ColumnarInsert {
+            collection_key: collection_key.clone(),
+            row_count_before,
+            inserted_pks,
+            displaced,
+        }
+    }
+
     /// The PK bytes a columnar insert of `rows` (schema-ordered values) will
     /// bind, and the memtable rows it will displace, captured before the
     /// insert runs.
@@ -20,6 +42,15 @@ impl CoreLoop {
         &self,
         collection_key: &(nodedb_types::DatabaseId, TenantId, String),
         rows: &[Vec<nodedb_types::Value>],
+        intent: ColumnarInsertIntent,
+    ) -> ColumnarUndoState {
+        self.columnar_insert_undo_state_iter(collection_key, rows.iter().map(Vec::as_slice), intent)
+    }
+
+    fn columnar_insert_undo_state_iter<'a>(
+        &self,
+        collection_key: &(nodedb_types::DatabaseId, TenantId, String),
+        rows: impl IntoIterator<Item = &'a [nodedb_types::Value]>,
         intent: ColumnarInsertIntent,
     ) -> ColumnarUndoState {
         let mut inserted_pks: Vec<Vec<u8>> = Vec::new();

@@ -570,3 +570,365 @@ fn write_policy_blocks_owner_takeover_on_insert_and_on_conflict_but_allows_own_r
     );
     assert!(res.is_err());
 }
+
+#[test]
+fn flush_budget_exhausted_keeps_rows_and_runs_bookkeeping() {
+    use nodedb_mem::{EngineLimits, GovernorConfig, MemoryGovernor};
+    use nodedb_physical::physical_plan::AggregateSpec;
+
+    use crate::data::executor::handlers::aggregate::exec::AggregateExecInputs;
+    use crate::data::executor::response_codec::{RowContext, decode_row_payload_value};
+    use crate::types::Lsn;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    core.query_tuning.columnar_flush_threshold = 2;
+
+    let task_at = |lsn: u64| {
+        CoreLoop::replay_task(
+            TenantId::new(TID),
+            DatabaseId::DEFAULT,
+            crate::types::VShardId::new(0),
+            crate::bridge::envelope::PhysicalPlan::Columnar(ColumnarOp::Truncate {
+                collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, COLLECTION),
+                restart_identity: false,
+                system_from: None,
+                erase_history: false,
+                provenance: None,
+            }),
+            Some(Lsn::new(lsn)),
+        )
+    };
+    let schema = schema_bytes();
+    let insert_one = |core: &mut CoreLoop, id: &str, lsn: u64| {
+        let payload = nodedb_types::value_to_msgpack(&Value::Array(vec![row(id)])).expect("encode");
+        core.execute_columnar_insert(
+            &task_at(lsn),
+            ColumnarInsertParams {
+                collection: COLLECTION,
+                payload: &payload,
+                format: "msgpack",
+                intent: ColumnarInsertIntent::Insert,
+                on_conflict_updates: &[],
+                surrogates: &[],
+                schema_bytes: &schema,
+                provenance: None,
+                system_from: None,
+                restored_versions: &[],
+                rls_write_check: &RlsWriteCheck::already_decided_elsewhere(),
+                returning: None,
+                rls_filters: &[],
+                spatial_undo: None,
+            },
+        )
+    };
+
+    let first = insert_one(&mut core, "a", 40);
+    assert_eq!(first.status, Status::Ok, "{:?}", first.error_code);
+
+    let aggs = [AggregateSpec {
+        function: "count".to_string(),
+        alias: "cnt".to_string(),
+        user_alias: Some("cnt".to_string()),
+        field: "*".to_string(),
+        expr: None,
+        param: None,
+    }];
+    let agg_task = task();
+    let cached = core.execute_aggregate(AggregateExecInputs {
+        task: &agg_task,
+        tid: TID,
+        collection: COLLECTION,
+        input: None,
+        system_time: nodedb_types::SystemTimeScope::Current,
+        group_by: &[],
+        aggregates: &aggs,
+        filters: &[],
+        rls_filters: &[],
+        having: &[],
+        limit: usize::MAX,
+        sub_group_by: &[],
+        sub_aggregates: &[],
+        grouping_sets: &[],
+        sort_keys: &[],
+    });
+    assert_eq!(cached.status, Status::Ok, "{:?}", cached.error_code);
+    assert_eq!(core.aggregate_cache.len(), 1);
+
+    let gov = MemoryGovernor::new(GovernorConfig {
+        global_ceiling: 1_000,
+        engine_limits: EngineLimits::uniform(1),
+    })
+    .expect("governor");
+    core.set_governor_for_testing(std::sync::Arc::new(gov));
+
+    let second = insert_one(&mut core, "b", 50);
+    assert_eq!(second.status, Status::Error);
+    assert!(matches!(
+        second.error_code.as_deref(),
+        Some(ErrorCode::Internal { .. })
+    ));
+    assert_eq!(live_rows(&core), 2);
+    assert!(
+        core.aggregate_cache.is_empty(),
+        "aggregate cache must be invalidated even when flush fails"
+    );
+    assert!(core.checkpoint_coordinator.total_dirty_pages() >= 2);
+    assert_eq!(core.watermark, Lsn::new(50));
+
+    let refreshed = core.execute_aggregate(AggregateExecInputs {
+        task: &agg_task,
+        tid: TID,
+        collection: COLLECTION,
+        input: None,
+        system_time: nodedb_types::SystemTimeScope::Current,
+        group_by: &[],
+        aggregates: &aggs,
+        filters: &[],
+        rls_filters: &[],
+        having: &[],
+        limit: usize::MAX,
+        sub_group_by: &[],
+        sub_aggregates: &[],
+        grouping_sets: &[],
+        sort_keys: &[],
+    });
+    assert_eq!(refreshed.status, Status::Ok, "{:?}", refreshed.error_code);
+    let Value::Array(rows) =
+        decode_row_payload_value(refreshed.payload.as_bytes(), RowContext::Flat).expect("decode")
+    else {
+        panic!("expected aggregate array payload");
+    };
+    let Value::Object(map) = &rows[0] else {
+        panic!("expected aggregate row object");
+    };
+    assert_eq!(map.get("cnt"), Some(&Value::Integer(2)));
+}
+
+#[test]
+fn registered_vector_mismatch_fails_before_insert_batch() {
+    use nodedb_types::Surrogate;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+    use nodedb_types::sync::wire::SyncProvenance;
+
+    use crate::types::Lsn;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ColumnDef::nullable("emb", ColumnType::Json),
+    ])
+    .expect("schema");
+    let schema_bytes = zerompk::to_msgpack_vec(&schema).expect("encode schema");
+
+    let vec_key = (
+        DatabaseId::DEFAULT,
+        TenantId::new(TID),
+        format!("{COLLECTION}:emb"),
+    );
+    core.declared_dims.insert(vec_key.clone(), 3);
+    core.vector_params
+        .insert(vec_key, nodedb_types::HnswParams::default());
+
+    let bad_row = Value::Object(std::collections::HashMap::from([
+        ("id".to_string(), Value::String("r1".into())),
+        (
+            "emb".to_string(),
+            Value::Array(vec![Value::Float(1.0), Value::Float(2.0)]),
+        ),
+    ]));
+    let payload = nodedb_types::value_to_msgpack(&Value::Array(vec![bad_row])).expect("encode");
+
+    let refused = core.execute_columnar_insert(
+        &task(),
+        ColumnarInsertParams {
+            collection: COLLECTION,
+            payload: &payload,
+            format: "msgpack",
+            intent: ColumnarInsertIntent::Insert,
+            on_conflict_updates: &[],
+            surrogates: &[Surrogate::new(10)],
+            schema_bytes: &schema_bytes,
+            provenance: None,
+            system_from: None,
+            restored_versions: &[],
+            rls_write_check: &RlsWriteCheck::already_decided_elsewhere(),
+            returning: None,
+            rls_filters: &[],
+            spatial_undo: None,
+        },
+    );
+    assert_eq!(refused.status, Status::Error);
+    assert_eq!(live_rows(&core), 0);
+    assert_eq!(core.checkpoint_coordinator.total_dirty_pages(), 0);
+    assert_eq!(core.watermark, Lsn::ZERO);
+
+    let prov = SyncProvenance {
+        producer_id: 9,
+        epoch: 1,
+        stream_id: 1,
+        seq: 1,
+    };
+    let sync_refused = core.execute_columnar_insert(
+        &task(),
+        ColumnarInsertParams {
+            collection: COLLECTION,
+            payload: &payload,
+            format: "msgpack",
+            intent: ColumnarInsertIntent::Insert,
+            on_conflict_updates: &[],
+            surrogates: &[Surrogate::new(11)],
+            schema_bytes: &schema_bytes,
+            provenance: Some(&prov),
+            system_from: None,
+            restored_versions: &[],
+            rls_write_check: &RlsWriteCheck::already_decided_elsewhere(),
+            returning: None,
+            rls_filters: &[],
+            spatial_undo: None,
+        },
+    );
+    assert!(
+        matches!(
+            sync_refused.error_code.as_deref(),
+            Some(ErrorCode::SyncRejected { applied_seq: 1, .. })
+        ),
+        "{:?}",
+        sync_refused.error_code
+    );
+    assert_eq!(live_rows(&core), 0);
+}
+
+/// Insert two rows into a collection with a text index and two vector
+/// indexes. The second row's `emb2` holds `emb2_len` numbers. The insert must
+/// be refused and leave no row, no vector and no text entry.
+fn assert_a_refused_batch_leaves_nothing(emb2_len: usize) {
+    use nodedb_types::Surrogate;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarSchema};
+
+    use crate::engine::vector::index_config::{IndexConfig, IndexType};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ColumnDef::required("body", ColumnType::String),
+        ColumnDef::nullable("emb1", ColumnType::Json),
+        ColumnDef::nullable("emb2", ColumnType::Json),
+    ])
+    .expect("schema");
+    let schema_bytes = zerompk::to_msgpack_vec(&schema).expect("encode schema");
+
+    crate::data::executor::core_loop::tests::declare_text_fields(
+        &mut core,
+        TID,
+        COLLECTION,
+        &["body"],
+    );
+    let emb1_key = (
+        DatabaseId::DEFAULT,
+        TenantId::new(TID),
+        format!("{COLLECTION}:emb1"),
+    );
+    let emb2_key = (
+        DatabaseId::DEFAULT,
+        TenantId::new(TID),
+        format!("{COLLECTION}:emb2"),
+    );
+    core.vector_params
+        .insert(emb1_key.clone(), nodedb_types::HnswParams::default());
+    core.index_configs.insert(
+        emb2_key,
+        IndexConfig {
+            index_type: IndexType::IvfPq,
+            pq_m: 4,
+            ..IndexConfig::default()
+        },
+    );
+
+    let row1 = Value::Object(std::collections::HashMap::from([
+        ("id".to_string(), Value::String("r1".into())),
+        ("body".to_string(), Value::String("alpha".into())),
+        (
+            "emb1".to_string(),
+            Value::Array(vec![
+                Value::Float(1.0),
+                Value::Float(2.0),
+                Value::Float(3.0),
+                Value::Float(4.0),
+            ]),
+        ),
+        ("emb2".to_string(), Value::Null),
+    ]));
+    let row2 = Value::Object(std::collections::HashMap::from([
+        ("id".to_string(), Value::String("r2".into())),
+        ("body".to_string(), Value::String("beta".into())),
+        (
+            "emb1".to_string(),
+            Value::Array(vec![
+                Value::Float(5.0),
+                Value::Float(6.0),
+                Value::Float(7.0),
+                Value::Float(8.0),
+            ]),
+        ),
+        (
+            "emb2".to_string(),
+            Value::Array(vec![Value::Float(1.0); emb2_len]),
+        ),
+    ]));
+    let payload = nodedb_types::value_to_msgpack(&Value::Array(vec![row1, row2])).expect("encode");
+
+    let refused = core.execute_columnar_insert(
+        &task(),
+        ColumnarInsertParams {
+            collection: COLLECTION,
+            payload: &payload,
+            format: "msgpack",
+            intent: ColumnarInsertIntent::Insert,
+            on_conflict_updates: &[],
+            surrogates: &[Surrogate::new(21), Surrogate::new(22)],
+            schema_bytes: &schema_bytes,
+            provenance: None,
+            system_from: None,
+            restored_versions: &[],
+            rls_write_check: &RlsWriteCheck::already_decided_elsewhere(),
+            returning: None,
+            rls_filters: &[],
+            spatial_undo: None,
+        },
+    );
+    assert_eq!(refused.status, Status::Error);
+    assert_eq!(live_rows(&core), 0);
+    assert_eq!(
+        core.vector_collections
+            .get(&emb1_key)
+            .map_or(0, |vectors| vectors.live_count()),
+        0
+    );
+    let fts_stats = core
+        .inverted
+        .corpus_stats(DatabaseId::DEFAULT.as_u64(), TenantId::new(TID), COLLECTION)
+        .expect("fts stats");
+    assert_eq!(fts_stats.0, 0);
+}
+
+/// `emb2` divides into 4 parts, so 3 numbers are refused before any row
+/// lands.
+#[test]
+fn a_wrong_vector_size_refuses_the_batch_before_a_row_lands() {
+    assert_a_refused_batch_leaves_nothing(3);
+}
+
+/// The first row is in the memtable and in both indexes when the publish
+/// fails. The rollback takes all three back.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_search_publish_rolls_back_the_rows_and_their_indexes() {
+    let _fail = nodedb_types::fail_point::FailGuard::fail(
+        "columnar_write::search_row_indexed",
+        "publish failed",
+    );
+    assert_a_refused_batch_leaves_nothing(4);
+}
