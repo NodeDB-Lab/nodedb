@@ -191,7 +191,14 @@ impl CoreLoop {
         );
         // An absent document yields NotFound; that is an expected idempotent
         // no-op on replay, not a failure.
-        let _ = self.execute_sparse_delete(&task, tenant_id, &collection, &field_name, &doc_id);
+        let response =
+            self.execute_sparse_delete(&task, tenant_id, &collection, &field_name, &doc_id);
+        if response.status == crate::bridge::envelope::Status::Error
+            && response.error_code.as_deref() != Some(&crate::bridge::envelope::ErrorCode::NotFound)
+        {
+            self.replay_record_rejected("vector", record_lsn, response.error_code, "sparse delete");
+            return false;
+        }
         true
     }
 }
