@@ -13,6 +13,7 @@ use super::search_index::KvSearchTarget;
 use super::transfer_compute::{TransferError, compute_transfer};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 
@@ -187,6 +188,12 @@ impl CoreLoop {
             }
         }
 
+        // Each written key is noted under the collection's vShard. A name with
+        // no vShard is refused before either row is written.
+        if let Err(e) = collection_vshard(crate::types::DatabaseId::new(did), collection) {
+            return self.response_error(task, e);
+        }
+
         // Step 4: Write both atomically (deterministic order for consistency).
         // Write lower key first to match the documented lock ordering.
         let debit = (
@@ -226,6 +233,12 @@ impl CoreLoop {
             if needs_search
                 && let Err(e) = self.sync_kv_key_search(search_target, key, Some(&mut undo))
             {
+                return self.rollback_kv_error(task, did, tid, undo, e);
+            }
+        }
+        // Commit validation compares a reader's snapshot with these notes.
+        for key in [source_key, dest_key] {
+            if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
                 return self.rollback_kv_error(task, did, tid, undo, e);
             }
         }
@@ -382,6 +395,14 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
+        // Both keys are noted under their collection's vShard. A name with no
+        // vShard is refused before the move.
+        for collection in [source_collection, dest_collection] {
+            if let Err(e) = collection_vshard(crate::types::DatabaseId::new(did), collection) {
+                return self.response_error(task, e);
+            }
+        }
+
         // Step 2: Delete from source, insert at dest — atomic (single core).
         let src_target = KvSearchTarget::new(did, tid, source_collection);
         let dst_target = KvSearchTarget::new(did, tid, dest_collection);
@@ -419,6 +440,11 @@ impl CoreLoop {
         undo.push(dst_prior);
         if let Err(e) = self.sync_kv_key_search(dst_target, dest_key, Some(&mut undo)) {
             return self.rollback_kv_error(task, did, tid, undo, e);
+        }
+        for (collection, key) in [(source_collection, item_key), (dest_collection, dest_key)] {
+            if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
+                return self.rollback_kv_error(task, did, tid, undo, e);
+            }
         }
 
         if let Some(ref m) = self.metrics {

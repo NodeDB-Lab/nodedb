@@ -182,3 +182,139 @@ fn put_and_insert_enforce_write_policy_on_new_and_replaced_rows() {
     assert_eq!(pending.status, Status::Error);
     assert_eq!(read_key(&core, b"k_pending"), None);
 }
+
+#[test]
+fn kv_insert_on_conflict_update_notes_write_and_rejects_foreign_db() {
+    use crate::data::executor::core_loop::tests::wal_task;
+    use crate::data::executor::handlers::kv::crud::KvInsertOnConflictUpdateParams;
+    use crate::types::Lsn;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let did = DatabaseId::DEFAULT.as_u64();
+
+    let foreign = core.execute_kv_insert_on_conflict_update(
+        &wal_task(10),
+        KvInsertOnConflictUpdateParams {
+            did,
+            tid: TID,
+            collection: "db_999/kv",
+            key: b"k1",
+            value: &doc("alice", "1"),
+            ttl_ms: 0,
+            zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Clear,
+            updates: &[],
+            surrogate: Surrogate::new(1),
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: &[],
+            declared: &[],
+        },
+    );
+    assert_eq!(foreign.status, Status::Error);
+    assert_eq!(core.watermark, Lsn::ZERO);
+
+    let ok = core.execute_kv_insert_on_conflict_update(
+        &wal_task(42),
+        KvInsertOnConflictUpdateParams {
+            did,
+            tid: TID,
+            collection: COLL,
+            key: b"k1",
+            value: &doc("alice", "1"),
+            ttl_ms: 0,
+            zero_ttl: nodedb_physical::physical_plan::KvZeroTtl::Clear,
+            updates: &[],
+            surrogate: Surrogate::new(1),
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: &[],
+            declared: &[],
+        },
+    );
+    assert_eq!(ok.status, Status::Ok, "{:?}", ok.error_code);
+    assert_eq!(core.watermark, Lsn::new(42));
+}
+
+/// A delete whose collection name has no vShard is refused before it removes
+/// a key: an error answer must leave the row stored.
+#[test]
+fn kv_delete_rejects_a_foreign_db_before_it_removes_a_key() {
+    use crate::data::executor::handlers::kv::crud::KvDeleteParams;
+
+    const FOREIGN: &str = "db_999/kv";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let did = DatabaseId::DEFAULT.as_u64();
+    let now_ms = crate::engine::kv::current_ms();
+    core.kv_engine
+        .put(crate::engine::kv::KvPutParams {
+            database_id: did,
+            tenant_id: TID,
+            collection: FOREIGN,
+            key: b"k1",
+            value: &doc("alice", "1"),
+            ttl_ms: 0,
+            now_ms,
+            surrogate: Surrogate::new(1),
+        })
+        .expect("seed");
+
+    let refused = core.execute_kv_delete(
+        &make_default_task(),
+        KvDeleteParams {
+            did,
+            tid: TID,
+            collection: FOREIGN,
+            keys: &[b"k1".to_vec()],
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: &[],
+        },
+    );
+
+    assert_eq!(refused.status, Status::Error);
+    assert!(
+        core.kv_engine
+            .get(did, TID, FOREIGN, b"k1", now_ms)
+            .is_some()
+    );
+}
+
+/// A delete that removes a key notes its write.
+#[test]
+fn kv_delete_notes_the_write() {
+    use crate::data::executor::core_loop::tests::wal_task;
+    use crate::data::executor::handlers::kv::crud::KvDeleteParams;
+    use crate::types::Lsn;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let did = DatabaseId::DEFAULT.as_u64();
+    core.kv_engine
+        .put(crate::engine::kv::KvPutParams {
+            database_id: did,
+            tenant_id: TID,
+            collection: COLL,
+            key: b"k1",
+            value: &doc("alice", "1"),
+            ttl_ms: 0,
+            now_ms: crate::engine::kv::current_ms(),
+            surrogate: Surrogate::new(1),
+        })
+        .expect("seed");
+    let deleted = core.execute_kv_delete(
+        &wal_task(42),
+        KvDeleteParams {
+            did,
+            tid: TID,
+            collection: COLL,
+            keys: &[b"k1".to_vec()],
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: &[],
+        },
+    );
+    assert_eq!(deleted.status, Status::Ok, "{:?}", deleted.error_code);
+    assert_eq!(core.watermark, Lsn::new(42));
+}

@@ -8,6 +8,7 @@ use super::super::search_index::KvSearchTarget;
 use super::types::KvInsertOnConflictUpdateParams;
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::task::ExecutionTask;
 
 impl CoreLoop {
@@ -81,6 +82,9 @@ impl CoreLoop {
         if let Err(e) = self.check_kv_constraints(did, tid, collection, &stored_bytes, key) {
             return self.response_error(task, e);
         }
+        if let Err(e) = collection_vshard(crate::types::DatabaseId::new(did), collection) {
+            return self.response_error(task, e);
+        }
 
         let search_target = KvSearchTarget::new(did, tid, collection);
         let undo = self.begin_kv_search_undo(search_target, key);
@@ -105,6 +109,9 @@ impl CoreLoop {
         }
         if let Some(ref m) = self.metrics {
             m.record_kv_put();
+        }
+        if let Err(e) = self.note_kv_write(task, did, tid, collection, key) {
+            return self.response_error(task, e);
         }
 
         // `ON CONFLICT DO UPDATE` onto an existing row is an Update from
