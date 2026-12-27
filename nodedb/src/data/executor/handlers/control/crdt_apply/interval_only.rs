@@ -15,6 +15,8 @@ use nodedb_types::sync::wire::{AckStatus, SyncProvenance};
 
 use crate::bridge::envelope::{ErrorCode, Response, SyncHold};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::fail_stop::FailStopCause;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::handlers::control::crdt_materialize::MergedProjection;
 use crate::data::executor::task::ExecutionTask;
 
@@ -57,9 +59,19 @@ impl CoreLoop {
         prov: &SyncProvenance,
         current_hwm: u64,
     ) -> Response {
+        if let Err(error) = collection_vshard(task.request.database_id, row.collection) {
+            return self.response_error(task, error);
+        }
         match self.project_interval_only(task, row) {
             Ok(()) => {
                 if let Err(error) = self.note_collection_write(task, row.collection) {
+                    self.fail_stop_core(
+                        FailStopCause::PostInstallFailed,
+                        &format!(
+                            "crdt interval-only apply for '{}' failed write note: {error}",
+                            row.collection
+                        ),
+                    );
                     return self.response_error(task, error);
                 }
                 self.sync_commit(prov);

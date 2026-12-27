@@ -18,12 +18,13 @@
 
 use tracing::{debug, warn};
 
-use nodedb_types::Surrogate;
 use nodedb_types::sync::violation::ViolationType;
 use nodedb_types::sync::wire::{AckStatus, SyncProvenance};
 
 use crate::bridge::envelope::{ErrorCode, Response, SyncHold};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::fail_stop::FailStopCause;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::sync_gate::SyncAdmit;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::crdt::tenant_state::{DeltaSigningAdmission, ValidatedApplyOutcome};
@@ -57,6 +58,10 @@ impl CoreLoop {
             provenance: _,
         } = params;
         let tenant_id = task.request.tenant_id;
+
+        if let Err(e) = collection_vshard(task.request.database_id, collection) {
+            return self.response_error(task, e);
+        }
 
         // A frontier fence is an admission precondition, not an apply-time
         // validation. Classify first without consuming a newer producer epoch;
@@ -98,34 +103,10 @@ impl CoreLoop {
             return self.sync_ack_response(task, status, current_hwm);
         }
 
-        // A delta must name the one document it writes. With no target the
-        // engine admits rows of any document and installs them before the
-        // write set is known, so the refusal comes before any state change.
-        if document_id.is_empty() {
-            return self.sync_reject_response(
-                task,
-                ViolationType::ConstraintViolation {
-                    detail: format!(
-                        "a CRDT sync delta into {collection} must name the one document its \
-                         delta writes; nothing was applied"
-                    ),
-                },
-                prov,
-            );
-        }
-        // A delta names a bound document. One carrying `Surrogate::ZERO` is
-        // refused before any state change.
-        if surrogate == Surrogate::ZERO {
-            return self.sync_reject_response(
-                task,
-                ViolationType::ConstraintViolation {
-                    detail: format!(
-                        "a CRDT sync delta into {collection} carries no surrogate; nothing was \
-                         applied"
-                    ),
-                },
-                prov,
-            );
+        if let Some(refused) =
+            self.refuse_unbound_sync_delta(task, collection, document_id, surrogate, prov)
+        {
+            return refused;
         }
         // An interval-only delta writes no field, so no constraint fence applies.
         if interval_only {
@@ -454,9 +435,13 @@ impl CoreLoop {
         // a checkpoint has to write.
         if imported_authoritative {
             self.checkpoint_coordinator.mark_dirty("crdt", 1);
-        }
-        if imported_authoritative && let Err(e) = self.note_collection_write(task, collection) {
-            return self.response_error(task, e);
+            if let Err(e) = self.note_collection_write(task, collection) {
+                self.fail_stop_core(
+                    FailStopCause::PostInstallFailed,
+                    &format!("crdt sync apply for '{collection}' failed write note: {e}"),
+                );
+                return self.response_error(task, e);
+            }
         }
 
         // The high-water-mark and the client-visible frame are decided
@@ -500,3 +485,7 @@ impl CoreLoop {
 #[cfg(test)]
 #[path = "gated_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "failpoints"))]
+#[path = "gated_fail_stop_tests.rs"]
+mod fail_stop_tests;

@@ -195,6 +195,11 @@ impl CoreLoop {
         task: &ExecutionTask,
         collection: &str,
     ) -> crate::Result<()> {
+        crate::fail_point_err!(
+            self.fail_scope,
+            "write_note::collection",
+            |detail: String| crate::Error::Internal { detail }
+        );
         if let Some(stamp) = self.task_write_stamp(task) {
             self.note_write(
                 task.request.database_id,

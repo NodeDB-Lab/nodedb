@@ -12,6 +12,8 @@ use tracing::warn;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::crdt_rejection;
+use crate::data::executor::core_loop::fail_stop::FailStopCause;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::handlers::control::crdt_materialize::MergedProjection;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::crdt::tenant_state::ValidatedApplyOutcome;
@@ -61,6 +63,9 @@ impl CoreLoop {
         } = params;
         let tenant_id = task.request.tenant_id;
 
+        if let Err(e) = collection_vshard(task.request.database_id, collection) {
+            return self.response_error(task, e);
+        }
         if let Some(expected) = expected_frontier_digest {
             let actual =
                 self.current_crdt_frontier_digest(task.request.database_id, tenant_id, collection);
@@ -218,6 +223,10 @@ impl CoreLoop {
                 if imported_authoritative
                     && let Err(e) = self.note_collection_write(task, collection)
                 {
+                    self.fail_stop_core(
+                        FailStopCause::PostInstallFailed,
+                        &format!("crdt apply for '{collection}' failed write note: {e}"),
+                    );
                     return self.response_error(task, e);
                 }
             }
