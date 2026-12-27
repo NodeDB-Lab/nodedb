@@ -601,3 +601,59 @@ fn put_with_zero_ttl_and_delete_insert_clear_prior_staged_ttl_and_rollback() {
         "committed k4 with Preserve zero_ttl must keep its TTL"
     );
 }
+
+#[test]
+fn stage_kv_pk_present_uses_doc_id_not_surrogate_slot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let txn_id = TxnId::new(91);
+    let stage_task = make_task(None);
+
+    // Stage key_a at surrogate slot 5.
+    let ctx_a = test_ctx(
+        &mut core,
+        &stage_task,
+        1,
+        txn_id,
+        "cache",
+        b"key_a",
+        Surrogate::new(5),
+    );
+    let resp = core.stage_kv_put(
+        &ctx_a,
+        b"key_a",
+        b"val_a",
+        0,
+        &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+    );
+    assert_eq!(resp.status, Status::Ok);
+
+    // Probe key_b with a StageCtx carrying the SAME surrogate 5: must be absent,
+    // and probing key_a with a different surrogate 99 must still be present.
+    let ctx_b_same_slot = StageCtx::new(
+        &stage_task,
+        1,
+        txn_id,
+        "cache",
+        kv_row_identity(b"key_b"),
+        Surrogate::new(5),
+    );
+    assert!(
+        !core
+            .stage_kv_pk_present(&ctx_b_same_slot, b"key_b")
+            .unwrap()
+    );
+
+    let ctx_a_other_slot = StageCtx::new(
+        &stage_task,
+        1,
+        txn_id,
+        "cache",
+        kv_row_identity(b"key_a"),
+        Surrogate::new(99),
+    );
+    assert!(
+        core.stage_kv_pk_present(&ctx_a_other_slot, b"key_a")
+            .unwrap()
+    );
+}
