@@ -405,6 +405,10 @@ impl CoreLoop {
                 && let Err(e) =
                     self.flush_ts_collection(tid, task.request.database_id, collection, now_ms)
             {
+                // The rows stay resident: charge and checkpoint them anyway.
+                self.checkpoint_coordinator
+                    .mark_dirty("timeseries", accepted);
+                self.recharge_ts_memtable_budget(tid, task.request.database_id, collection);
                 return self.response_error(task, ErrorCode::from(e));
             }
 
