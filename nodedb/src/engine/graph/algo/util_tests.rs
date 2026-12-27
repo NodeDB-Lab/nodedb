@@ -35,3 +35,20 @@ fn cmp_desc_nan_last_nan_vs_finite() {
         Ordering::Greater
     );
 }
+
+#[test]
+fn sample_nodes_handles_exact_and_sampled_bounds() {
+    assert_eq!(sample_nodes(10, None), None);
+    assert_eq!(sample_nodes(10, Some(0)), None);
+    assert_eq!(sample_nodes(10, Some(10)), None);
+    assert_eq!(sample_nodes(10, Some(25)), None);
+    assert_eq!(sample_nodes(0, Some(1)), None);
+
+    let first = sample_nodes(20, Some(5)).expect("sampled pivots");
+    let second = sample_nodes(20, Some(5)).expect("deterministic repeat");
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 5);
+    let unique: std::collections::HashSet<usize> = first.iter().copied().collect();
+    assert_eq!(unique.len(), 5);
+    assert!(first.iter().all(|&i| i < 20));
+}

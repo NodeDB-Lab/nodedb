@@ -13,14 +13,14 @@ use std::collections::VecDeque;
 
 use super::params::AlgoParams;
 use super::result::AlgoResultBatch;
-use super::util::{cmp_desc_nan_last, undirected_neighbors};
+use super::util::{cmp_desc_nan_last, sample_nodes, undirected_neighbors};
 use crate::engine::graph::algo::GraphAlgorithm;
 use crate::engine::graph::csr::CsrIndex;
 
 /// Run Betweenness Centrality on the CSR index.
 ///
-/// `params.sample_size`: if set, only sample that many source nodes
-/// (approximate). If `None`, compute exact centrality (all sources).
+/// `params.sample_size`: if set and `1 <= sample < n`, sample that many source
+/// nodes (approximate). Otherwise compute exact centrality over all sources.
 ///
 /// Returns `(node_id, centrality)` sorted by centrality descending.
 pub fn run(csr: &CsrIndex, params: &AlgoParams) -> AlgoResultBatch {
@@ -31,33 +31,12 @@ pub fn run(csr: &CsrIndex, params: &AlgoParams) -> AlgoResultBatch {
 
     let mut cb = vec![0.0f64; n];
 
-    // Determine source nodes: all or sampled subset.
-    let sources: Vec<usize> = match params.sample_size {
-        Some(sample) if sample < n => {
-            // Deterministic sampling via LCG.
-            let mut state: u64 = (n as u64).wrapping_mul(0x517cc1b727220a95).wrapping_add(1);
-            let mut selected = Vec::with_capacity(sample);
-            let mut used = vec![false; n];
-            while selected.len() < sample {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                let idx = (state >> 33) as usize % n;
-                if !used[idx] {
-                    used[idx] = true;
-                    selected.push(idx);
-                }
-            }
-            selected
+    let (sources, scale): (Vec<usize>, f64) = match sample_nodes(n, params.sample_size) {
+        Some(pivots) => {
+            let scale = n as f64 / pivots.len() as f64;
+            (pivots, scale)
         }
-        _ => (0..n).collect(),
-    };
-
-    let scale = if params.sample_size.is_some() && sources.len() < n {
-        // Scale approximate centrality to estimate full centrality.
-        n as f64 / sources.len() as f64
-    } else {
-        1.0
+        None => ((0..n).collect(), 1.0),
     };
 
     // Brandes' algorithm: BFS from each source, then reverse accumulation.

@@ -126,3 +126,25 @@ fn betweenness_sort_is_total_nan_goes_last() {
     assert!(scores[0].1 > scores[1].1);
     assert!(scores[1].1 > scores[2].1);
 }
+
+#[test]
+fn betweenness_sample_zero_falls_back_to_exact_without_non_finite_scale() {
+    let mut csr = CsrIndex::new(test_scoped_memory());
+    csr.add_edge("a", "L", "b").unwrap();
+    csr.add_edge("b", "L", "c").unwrap();
+    csr.add_edge("c", "L", "d").unwrap();
+    csr.compact()
+        .expect("test governor ceiling covers this reservation");
+
+    let exact = run(&csr, &AlgoParams::default()).to_json().unwrap();
+    let sample_zero = run(
+        &csr,
+        &AlgoParams {
+            sample_size: Some(0),
+            ..Default::default()
+        },
+    )
+    .to_json()
+    .unwrap();
+    assert_eq!(sample_zero, exact);
+}
