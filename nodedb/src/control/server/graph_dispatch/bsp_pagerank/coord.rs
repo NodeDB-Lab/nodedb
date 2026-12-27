@@ -108,20 +108,7 @@ pub async fn run_bsp_pagerank(
         return empty_payload();
     }
 
-    // Personalized-PageRank global seed sum: `Σ max(w, 0.0)` over the seed map.
-    // Personalization is active only when this is positive AND at least one
-    // seed name exists somewhere in the cluster graph (the count phase's
-    // `seed_hits`), matching single-node `build_personalization` returning
-    // `None` for unknown seeds.
-    let global_seed_sum: f64 = params
-        .personalization_vector()
-        .map(|seed| seed.values().map(|&w| w.max(0.0)).sum())
-        .unwrap_or(0.0);
-
-    let max_iterations = params
-        .max_iterations
-        .map(|m| m.clamp(1, u32::MAX as usize) as u32)
-        .unwrap_or(DEFAULT_MAX_ITERATIONS);
+    let max_iterations = params.iterations(DEFAULT_MAX_ITERATIONS as usize) as u32;
     let tolerance = params.convergence_tolerance();
     // `BspCoordinator` needs stable shard ids: node ids (cast to u32) serve.
     let shard_ids: Vec<u32> = targets.iter().map(|t| t.node_id as u32).collect();
@@ -190,12 +177,14 @@ pub async fn run_bsp_pagerank(
         return empty_payload();
     }
 
-    let global_seed_hits: usize = counts.iter().map(|c| c.result.seed_hits).sum();
-    let personalization_sum = if global_seed_sum > 0.0 && global_seed_hits > 0 {
-        global_seed_sum
-    } else {
-        0.0
-    };
+    // Sum only seed weights whose node names exist in the cluster graph so
+    // nonexistent seeds do not leak rank mass (matching single-node PageRank).
+    let personalization_sum = matched_personalization_sum(
+        &params,
+        counts
+            .iter()
+            .flat_map(|c| c.result.node_names.iter().map(String::as_str)),
+    );
 
     let mut shard_state: HashMap<u64, ShardRankState> = HashMap::with_capacity(targets.len());
     for (target, count) in targets.iter().zip(counts) {
@@ -358,9 +347,154 @@ fn assemble_result(shard_state: &HashMap<u64, ShardRankState>) -> crate::Result<
     Ok(Payload::from_vec(bytes))
 }
 
+/// Sum positive finite personalization weights for seed names that exist in the
+/// graph. Returns `0.0` when personalization is absent or no seed matches,
+/// matching single-node `build_personalization`.
+fn matched_personalization_sum<'a>(
+    params: &AlgoParams,
+    node_names: impl IntoIterator<Item = &'a str>,
+) -> f64 {
+    let Some(seed) = params.personalization_vector() else {
+        return 0.0;
+    };
+    let sum: f64 = node_names
+        .into_iter()
+        .filter_map(|name| seed.get(name).copied())
+        .filter(|&w| w.is_finite() && w > 0.0)
+        .sum();
+    if sum.is_finite() && sum > 0.0 {
+        sum
+    } else {
+        0.0
+    }
+}
+
 /// An empty PageRank result encoded the same way the single-node empty-CSR path
 /// encodes it (`AlgoResultBatch::new(...).to_msgpack()`).
 fn empty_payload() -> crate::Result<Payload> {
     let bytes = AlgoResultBatch::new(GraphAlgorithm::PageRank).to_msgpack()?;
     Ok(Payload::from_vec(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodedb_cluster::distributed_graph::{PageRankUpdate, ShardPageRankState};
+
+    #[test]
+    fn matched_seed_sum_ignores_unknown_seeds_and_conserves_cluster_mass() {
+        // 4-node directed ring split across two shards:
+        // shard 0 owns n_0 -> n_1 (ghost), n_2 -> n_3 (ghost)
+        // shard 1 owns n_1 -> n_2 (ghost), n_3 -> n_0 (ghost)
+        let shard_names = [vec!["n_0", "n_2"], vec!["n_1", "n_3"]];
+        let mut seed = HashMap::new();
+        seed.insert("n_0".to_string(), 1.0);
+        seed.insert("ghost".to_string(), 1.0);
+        let params = AlgoParams {
+            personalization_vector: Some(seed),
+            ..Default::default()
+        };
+
+        let p_sum = matched_personalization_sum(
+            &params,
+            shard_names.iter().flat_map(|s| s.iter().copied()),
+        );
+        assert!(
+            (p_sum - 1.0).abs() < 1e-12,
+            "unknown seed must not inflate personalization sum; got {p_sum}"
+        );
+
+        let build_p = |names: &[&str]| -> Vec<f64> {
+            let map = params.personalization_vector().unwrap();
+            names
+                .iter()
+                .map(|n| map.get(*n).copied().unwrap_or(0.0) / p_sum)
+                .collect()
+        };
+        let p0 = build_p(&shard_names[0]);
+        let p1 = build_p(&shard_names[1]);
+
+        let out0 = |local: u32| -> Vec<(String, bool, u16)> {
+            match local {
+                0 => vec![("n_1".to_string(), true, 1)],
+                _ => vec![("n_3".to_string(), true, 1)],
+            }
+        };
+        let out1 = |local: u32| -> Vec<(String, bool, u16)> {
+            match local {
+                0 => vec![("n_2".to_string(), true, 0)],
+                _ => vec![("n_0".to_string(), true, 0)],
+            }
+        };
+        let mut s0 = ShardPageRankState::init(2, vec![1, 1], |_| None, &out0);
+        let mut s1 = ShardPageRankState::init(2, vec![1, 1], |_| None, &out1);
+        s0.rank.copy_from_slice(&p0);
+        s1.rank.copy_from_slice(&p1);
+
+        let no_local = |_: u32| Vec::<u32>::new();
+        let to_local0 = |name: &str| match name {
+            "n_0" => Some(0),
+            "n_2" => Some(1),
+            _ => None,
+        };
+        let to_local1 = |name: &str| match name {
+            "n_1" => Some(0),
+            "n_3" => Some(1),
+            _ => None,
+        };
+
+        let d = params.damping_factor();
+        for _ in 0..30 {
+            let (d0, msg0) = s0.scatter(d);
+            let (d1, msg1) = s1.scatter(d);
+            let global_dangling = d0 + d1;
+            for (_, entries) in msg0 {
+                for (dst, val) in entries {
+                    s1.add_remote_contribution(dst, val);
+                }
+            }
+            for (_, entries) in msg1 {
+                for (dst, val) in entries {
+                    s0.add_remote_contribution(dst, val);
+                }
+            }
+            s0.update(PageRankUpdate {
+                damping: d,
+                global_n: 4,
+                global_dangling_sum: global_dangling,
+                personalization: Some(&p0),
+                local_edge_iter: &no_local,
+                node_id_to_local: &to_local0,
+            })
+            .unwrap();
+            s1.update(PageRankUpdate {
+                damping: d,
+                global_n: 4,
+                global_dangling_sum: global_dangling,
+                personalization: Some(&p1),
+                local_edge_iter: &no_local,
+                node_id_to_local: &to_local1,
+            })
+            .unwrap();
+        }
+
+        let total_mass: f64 = s0.rank.iter().chain(s1.rank.iter()).sum();
+        assert!(
+            (total_mass - 1.0).abs() < 1e-6,
+            "mixed real+unknown seed cluster ranks must sum to ~1.0; got {total_mass}"
+        );
+        assert!(s0.rank[0] > s1.rank[0], "seed n_0 must outrank n_1");
+
+        // All-unknown seeds return 0.0 (uniform fallback).
+        let mut only_ghost = HashMap::new();
+        only_ghost.insert("ghost".to_string(), 5.0);
+        let ghost_params = AlgoParams {
+            personalization_vector: Some(only_ghost),
+            ..Default::default()
+        };
+        assert_eq!(
+            matched_personalization_sum(&ghost_params, ["n_0", "n_1"]),
+            0.0
+        );
+    }
 }
