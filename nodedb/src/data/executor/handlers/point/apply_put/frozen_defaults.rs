@@ -12,13 +12,13 @@ use std::collections::HashMap;
 
 /// The strict collection a body fills, and whether this apply installs a
 /// logged record (`ApplyScope::applies_logged_record`).
-pub(super) struct StrictDefaults<'a> {
+pub(in crate::data::executor) struct StrictDefaults<'a> {
     pub collection: &'a str,
     pub schema: &'a StrictSchema,
     pub logged: bool,
 }
 
-pub(super) fn materialize_strict_defaults(
+pub(in crate::data::executor) fn materialize_strict_defaults(
     defaults: StrictDefaults<'_>,
     fields: &mut HashMap<String, Value>,
     crs: &nodedb_crs::CrsContext<'_>,
