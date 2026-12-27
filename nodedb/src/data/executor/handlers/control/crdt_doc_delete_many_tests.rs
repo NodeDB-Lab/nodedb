@@ -268,3 +268,46 @@ fn error_after_first_row_fail_stops_while_zero_landed_does_not() {
     assert!(core2.is_fail_stopped());
     assert!(!crdt_has(&mut core2, "n1") && !sparse_has(&core2, 7));
 }
+
+/// A stored body `RETURNING` cannot show fails the answer after the batch is
+/// deleted. The next checkpoint still owes the deleted documents.
+#[test]
+fn a_returning_decode_error_leaves_the_crdt_engine_dirty() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+    let task = make_default_task();
+    upsert(&mut core, &task, "n1", 7, r#"{"a":1}"#);
+    // The number 1: valid MessagePack, but no document object.
+    let ordinal = core.bitemporal_ordinal();
+    core.sparse
+        .put(
+            DB,
+            TID,
+            COLL,
+            &StorageKey::for_surrogate(Surrogate::new(7)),
+            &[1],
+            ordinal,
+        )
+        .expect("overwrite the stored body");
+    core.checkpoint_coordinator = crate::storage::checkpoint::CheckpointCoordinator::new(
+        crate::storage::checkpoint::CheckpointConfig::default(),
+    );
+
+    let resp = core.execute_crdt_doc_delete_many(
+        &task,
+        CrdtDocDeleteMany {
+            collection: COLL,
+            targets: &[target("n1", Some(7))],
+            returning: Some(&ReturningSpec {
+                columns: ReturningColumns::Star,
+                precommit: None,
+            }),
+            rls_filters: &[],
+        },
+    );
+
+    assert_eq!(resp.status, Status::Error);
+    assert!(!crdt_has(&mut core, "n1"));
+    let owed = core.checkpoint_coordinator.tick();
+    assert!(owed.iter().any(|(engine, _)| engine == "crdt"), "{owed:?}");
+}

@@ -85,6 +85,8 @@ impl CoreLoop {
         let mut landed = 0usize;
         let mut removed = 0usize;
         let mut docs: Vec<Value> = Vec::new();
+        // A RETURNING decode error answers after the batch, never mid-way.
+        let mut decode_error = None;
 
         for target in targets {
             let Some(surrogate) = target.surrogate else {
@@ -147,8 +149,7 @@ impl CoreLoop {
                     ) {
                         Ok(doc) => docs.push(doc),
                         Err(e) => {
-                            let code = refusal_after_rows(landed as u64, ErrorCode::from(e));
-                            return self.response_error(task, code);
+                            decode_error.get_or_insert(e);
                         }
                     }
                 }
@@ -157,6 +158,10 @@ impl CoreLoop {
 
         if removed > 0 {
             self.checkpoint_coordinator.mark_dirty("crdt", removed);
+        }
+        if let Some(e) = decode_error {
+            let code = refusal_after_rows(landed as u64, ErrorCode::from(e));
+            return self.response_error(task, code);
         }
 
         if let Some(spec) = returning {

@@ -126,12 +126,13 @@ impl CoreLoop {
         );
         // The removed rows' index values record no version, so the first
         // removal records a wipe that bounds every index read.
+        // The row is committed, so its indexes are removed before a failed
+        // note is reported.
+        let mut noted = Ok(());
         if progress.truncated == 0 {
-            self.note_task_collection_wipe(s.task, tid, collection)
-                .map_err(|e| refuse(progress.truncated, e))?;
+            noted = self.note_task_collection_wipe(s.task, tid, collection);
         }
-        self.note_surrogate_write(s.task, tid, collection, surrogate.as_u32())
-            .map_err(|e| refuse(progress.truncated, e))?;
+        noted = noted.and(self.note_surrogate_write(s.task, tid, collection, surrogate.as_u32()));
         // The row's text leaves the inverted index with every other row's,
         // in one purge once the statement's rows are removed.
         progress.removed.push(surrogate);
@@ -195,6 +196,6 @@ impl CoreLoop {
         progress
             .write_set
             .extend(write_hook::target_write_set(&outcome.target_writes));
-        Ok(())
+        noted.map_err(|e| refuse(progress.truncated, e))
     }
 }

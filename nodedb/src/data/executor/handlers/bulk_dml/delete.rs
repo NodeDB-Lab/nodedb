@@ -426,6 +426,15 @@ impl CoreLoop {
                     &mut returned_docs,
                 );
                 affected += 1;
+                // The row is committed: a later refusal must not leave a cached
+                // aggregate that still counts it.
+                if affected == 1 {
+                    self.invalidate_aggregate_cache_for_collection(
+                        task.request.database_id.as_u64(),
+                        tid,
+                        collection,
+                    );
+                }
                 pending_text.push(storage_key.surrogate());
                 if let Err(e) = cascaded {
                     let code = refusal_after_rows(affected, e);

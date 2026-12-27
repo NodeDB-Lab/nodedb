@@ -101,11 +101,15 @@ fn a_period_lock_on_any_matched_row_removes_no_row() {
 }
 
 fn delete_all(core: &mut CoreLoop, task: &ExecutionTask) -> Response {
+    delete_all_of(core, task, COLLECTION)
+}
+
+fn delete_all_of(core: &mut CoreLoop, task: &ExecutionTask, collection: &str) -> Response {
     core.execute_bulk_delete(
         task,
         TID,
         BulkDeleteParams {
-            collection: COLLECTION,
+            collection,
             filter_bytes: &[],
             returning: None,
             rls_filters: &[],
@@ -189,4 +193,50 @@ fn a_failed_bulk_delete_commit_stops_the_core() {
     let _fail = crate::fail_point::FailGuard::fail("bulk_delete::commit", "injected");
     assert_eq!(delete_all(&mut core, &task).status, Status::Error);
     assert!(core.is_fail_stopped(), "the core kept serving");
+}
+
+/// The write note of a collection another database owns fails after the first
+/// row is committed. The row stays removed, so no cached aggregate may still
+/// count it.
+#[test]
+fn a_partly_refused_bulk_delete_drops_the_cached_aggregates() {
+    const FOREIGN: &str = "db_999/rows";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+    let task = crate::data::executor::core_loop::tests::wal_task(9);
+    let database_id = task.request.database_id.as_u64();
+    let rows = [1, 2].map(|row| StorageKey::for_surrogate(Surrogate(row)));
+    for row in &rows {
+        let body = doc_format::encode_to_msgpack(&serde_json::json!({ "n": 1 }));
+        let ordinal = core.bitemporal_ordinal();
+        core.sparse
+            .put(database_id, TID, FOREIGN, row, &body, ordinal)
+            .expect("seed row");
+    }
+    core.aggregate_cache.insert(
+        (
+            DatabaseId::DEFAULT,
+            TenantId::new(TID),
+            format!("{FOREIGN}\0count(*)"),
+        ),
+        crate::data::executor::handlers::aggregate::AggregateCacheEntry {
+            kv_epoch: 0,
+            payload: vec![2],
+        },
+    );
+
+    let response = delete_all_of(&mut core, &task, FOREIGN);
+
+    assert_eq!(response.status, Status::Error);
+    let left = rows
+        .iter()
+        .filter(|row| {
+            core.sparse
+                .get(database_id, TID, FOREIGN, row)
+                .expect("read row")
+                .is_some()
+        })
+        .count();
+    assert_eq!(left, 1, "one row is removed before the refusal");
+    assert!(core.aggregate_cache.is_empty());
 }
