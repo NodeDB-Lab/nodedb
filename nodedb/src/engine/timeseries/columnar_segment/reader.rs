@@ -262,9 +262,8 @@ impl ColumnarSegmentReader {
             let target = block_indices[bi_pos];
 
             while current_block < target {
-                if iter.skip_block().is_err() {
-                    break;
-                }
+                iter.skip_block()
+                    .map_err(|e| SegmentError::Io(format!("block skip: {e}")))?;
                 current_block += 1;
             }
 
