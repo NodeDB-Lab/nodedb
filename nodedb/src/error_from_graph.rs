@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! `nodedb_graph::GraphError` into the crate error.
+//! `nodedb_graph::GraphError` and `AlgoParamError` into the crate error.
 //!
 //! A refused memory reservation is the graph engine's memory budget. A
 //! rebuild that holds the partition journal leaves the index busy. Every
-//! other graph error is a storage fault of the engine.
+//! other graph error is a storage fault of the engine. A refused algorithm
+//! parameter is a fault of the statement.
 
-use nodedb_graph::GraphError;
+use nodedb_graph::{AlgoParamError, GraphError};
 
 use crate::Error;
 
@@ -39,6 +40,14 @@ impl From<GraphError> for Error {
                 engine: "graph".to_string(),
                 detail: e.to_string(),
             },
+        }
+    }
+}
+
+impl From<AlgoParamError> for Error {
+    fn from(e: AlgoParamError) -> Self {
+        Self::BadRequest {
+            detail: e.to_string(),
         }
     }
 }
