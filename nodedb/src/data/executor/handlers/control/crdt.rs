@@ -9,6 +9,8 @@ use tracing::{debug, warn};
 use crate::bridge::envelope::{ErrorCode, Response};
 
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::fail_stop::FailStopCause;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::task::ExecutionTask;
 
 impl CoreLoop {
@@ -190,6 +192,9 @@ impl CoreLoop {
         let crs = self.crs_context();
         let tid = crate::types::TenantId::new(tenant_id);
         debug!(core = self.core_id, %tid, %collection, "crdt import snapshot");
+        if let Err(e) = collection_vshard(task.request.database_id, collection) {
+            return self.response_error(task, e);
+        }
         let engine = match self.get_crdt_engine(task.request.database_id, tid) {
             Ok(e) => e,
             Err(e) => {
@@ -207,6 +212,10 @@ impl CoreLoop {
             crate::engine::crdt::tenant_state::ValidatedApplyOutcome::Clean { .. } => {
                 self.checkpoint_coordinator.mark_dirty("crdt", 1);
                 if let Err(e) = self.note_collection_write(task, collection) {
+                    self.fail_stop_core(
+                        FailStopCause::PostInstallFailed,
+                        &format!("crdt snapshot import for '{collection}' failed write note: {e}"),
+                    );
                     return self.response_error(task, e);
                 }
                 self.response_ok(task)

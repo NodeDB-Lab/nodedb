@@ -375,3 +375,52 @@ fn a_schemaless_keyed_collection_delta_without_primary_key_applies_and_rejects_n
     assert_eq!(core.sync_hwm_value(9, 1), 2);
     assert_eq!(dead_letters(&mut core).len(), 1);
 }
+
+#[test]
+fn crdt_sync_apply_and_import_reject_foreign_database_collection_before_mutating() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) =
+        crate::data::executor::core_loop::tests::make_core_with_dir(dir.path());
+    let task = task_at(20);
+    let prov = SyncProvenance {
+        producer_id: 7,
+        epoch: 1,
+        stream_id: 1,
+        seq: 1,
+    };
+    let mut params = users_params("b", &[]);
+    params.collection = "db_999/users";
+    params.provenance = Some(&prov);
+    let resp = core.execute_crdt_apply(&task, params);
+    assert_eq!(resp.status, crate::bridge::envelope::Status::Error);
+    assert_eq!(core.sync_hwm_value(7, 1), 0);
+    assert!(
+        !core
+            .crdt_engines
+            .contains_key(&(task.request.database_id, task.request.tenant_id))
+    );
+
+    let mut params = users_params("b", &[]);
+    params.collection = "db_999/users";
+    params.provenance = None;
+    let resp = core.execute_crdt_apply(&task, params);
+    assert_eq!(resp.status, crate::bridge::envelope::Status::Error);
+    assert!(
+        !core
+            .crdt_engines
+            .contains_key(&(task.request.database_id, task.request.tenant_id))
+    );
+
+    let import_resp = core.execute_crdt_import_snapshot(
+        &task,
+        task.request.tenant_id.as_u64(),
+        "db_999/users",
+        &[],
+    );
+    assert_eq!(import_resp.status, crate::bridge::envelope::Status::Error);
+    assert!(
+        !core
+            .crdt_engines
+            .contains_key(&(task.request.database_id, task.request.tenant_id))
+    );
+}
