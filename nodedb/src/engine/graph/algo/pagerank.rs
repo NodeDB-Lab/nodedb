@@ -121,21 +121,23 @@ pub fn run(csr: &CsrIndex, params: &AlgoParams) -> AlgoResultBatch {
 ///
 /// Returns `None` (→ standard uniform PageRank) when no personalization vector
 /// is supplied, or when none of its seed nodes exist in the graph / all seed
-/// weights are non-positive — falling back to uniform rather than emitting an
-/// all-zero ranking. Negative weights are clamped to 0.0. The returned vector
-/// is indexed by CSR node ordinal and sums to 1.0.
+/// weights are non-positive or non-finite — falling back to uniform rather than
+/// emitting an all-zero ranking. The returned vector is indexed by CSR node
+/// ordinal and sums to 1.0.
 fn build_personalization(csr: &CsrIndex, params: &AlgoParams, n: usize) -> Option<Vec<f64>> {
     let seeds = params.personalization_vector()?;
     let mut p = vec![0.0f64; n];
     let mut sum = 0.0;
     for (i, slot) in p.iter_mut().enumerate() {
         if let Some(&w) = seeds.get(csr.node_name_raw(i as u32)) {
-            let w = w.max(0.0);
+            if !w.is_finite() || w <= 0.0 {
+                continue;
+            }
             *slot = w;
             sum += w;
         }
     }
-    if sum <= 0.0 {
+    if !sum.is_finite() || sum <= 0.0 {
         return None;
     }
     for v in &mut p {

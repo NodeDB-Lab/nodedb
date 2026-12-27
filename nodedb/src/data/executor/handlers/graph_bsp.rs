@@ -115,15 +115,18 @@ pub(super) fn run_bsp_superstep_core(
     let vertex_count = node_names.len();
 
     // `global_n == 0` is the COUNT-ONLY sentinel: `global_n` is not known yet,
-    // so no superstep runs. It returns the owned count and names, and the
-    // owned nodes that are positively-weighted seed keys, so the coordinator
-    // can decide whether personalization is active (mirroring single-node
-    // `build_personalization` returning `None` for unknown seeds).
+    // so no superstep runs. It returns the owned count and names, from which
+    // the coordinator sums the weights of the seeds that exist, and the number
+    // of owned nodes that are positively-weighted seed keys.
     if args.global_n == 0 {
         let seed_hits = match args.params.personalization_vector() {
             Some(seed) => node_names
                 .iter()
-                .filter(|name| seed.get(name.as_str()).copied().unwrap_or(0.0) > 0.0)
+                .filter(|name| {
+                    seed.get(name.as_str())
+                        .copied()
+                        .is_some_and(|w| w.is_finite() && w > 0.0)
+                })
                 .count(),
             None => 0,
         };
@@ -170,22 +173,27 @@ pub(super) fn run_bsp_superstep_core(
     // 1.0`. `personalization_sum > 0.0` activates PPR; `None` (== 0.0) recovers
     // standard uniform PageRank. `p[i] = max(seed[name_i], 0.0) / personalization_sum`,
     // positionally aligned with `state.rank` / `node_names`.
-    let personalization: Option<Vec<f64>> = if args.personalization_sum > 0.0 {
-        let seed = args.params.personalization_vector();
-        let p: Vec<f64> = node_names
-            .iter()
-            .map(|name| {
-                let w = seed
-                    .and_then(|m| m.get(name.as_str()).copied())
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                w / args.personalization_sum
-            })
-            .collect();
-        Some(p)
-    } else {
-        None
-    };
+    let personalization: Option<Vec<f64>> =
+        if args.personalization_sum.is_finite() && args.personalization_sum > 0.0 {
+            let seed = args.params.personalization_vector();
+            let p: Vec<f64> = node_names
+                .iter()
+                .map(|name| {
+                    let raw = seed
+                        .and_then(|m| m.get(name.as_str()).copied())
+                        .unwrap_or(0.0);
+                    let w = if raw.is_finite() && raw > 0.0 {
+                        raw
+                    } else {
+                        0.0
+                    };
+                    w / args.personalization_sum
+                })
+                .collect();
+            Some(p)
+        } else {
+            None
+        };
 
     let damping = args.params.damping_factor();
     let local_delta = if args.superstep == 0 {
