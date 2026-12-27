@@ -148,3 +148,29 @@ fn delete_then_insert_is_idempotent_and_keeps_every_vector() {
         .map(|coll| coll.live_count());
     assert_eq!(live, Some(3), "the document keeps all three vectors, once");
 }
+
+/// A row count and a width whose product wraps to the length of the data are
+/// refused.
+#[test]
+fn a_multi_vector_size_that_overflows_is_refused() {
+    let mut h = make_core();
+    let task = make_task_with_lsn(50);
+    let response = h.core.execute_multi_vector_insert(MultiVectorInsertParams {
+        task: &task,
+        tid: 1,
+        collection: "chunks",
+        field_name: "emb",
+        document_surrogate: Surrogate::new(12),
+        vectors_flat: &[],
+        count: usize::MAX / 2 + 1,
+        dim: 2,
+    });
+    assert!(
+        matches!(
+            response.error_code.as_deref(),
+            Some(ErrorCode::DataException { .. })
+        ),
+        "{:?}",
+        response.error_code
+    );
+}
