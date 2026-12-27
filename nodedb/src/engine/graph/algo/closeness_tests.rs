@@ -10,7 +10,7 @@ fn closeness_path() {
     csr.compact()
         .expect("test governor ceiling covers this reservation");
 
-    let batch = run(&csr);
+    let batch = run(&csr, &AlgoParams::default());
     let json = batch.to_json().unwrap();
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&json).unwrap();
     let map: std::collections::HashMap<&str, f64> = rows
@@ -44,7 +44,7 @@ fn closeness_complete_graph() {
     csr.compact()
         .expect("test governor ceiling covers this reservation");
 
-    let batch = run(&csr);
+    let batch = run(&csr, &AlgoParams::default());
     let json = batch.to_json().unwrap();
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&json).unwrap();
     let vals: Vec<f64> = rows
@@ -66,7 +66,7 @@ fn closeness_disconnected() {
     csr.compact()
         .expect("test governor ceiling covers this reservation");
 
-    let batch = run(&csr);
+    let batch = run(&csr, &AlgoParams::default());
     let json = batch.to_json().unwrap();
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&json).unwrap();
     let map: std::collections::HashMap<&str, f64> = rows
@@ -86,7 +86,118 @@ fn closeness_disconnected() {
 #[test]
 fn closeness_empty() {
     let csr = CsrIndex::new(test_scoped_memory());
-    assert!(run(&csr).is_empty());
+    assert!(run(&csr, &AlgoParams::default()).is_empty());
+}
+
+#[test]
+fn closeness_sampled_handles_single_and_multi_pivot_and_exact_fallback() {
+    let mut csr = CsrIndex::new(test_scoped_memory());
+    for i in 0..8 {
+        csr.add_edge(&format!("n{i}"), "L", &format!("n{}", i + 1))
+            .unwrap();
+    }
+    csr.compact()
+        .expect("test governor ceiling covers this reservation");
+
+    let exact = run(&csr, &AlgoParams::default()).to_json().unwrap();
+    let sample_zero = run(
+        &csr,
+        &AlgoParams {
+            sample_size: Some(0),
+            ..Default::default()
+        },
+    )
+    .to_json()
+    .unwrap();
+    assert_eq!(sample_zero, exact);
+
+    let sample_large = run(
+        &csr,
+        &AlgoParams {
+            sample_size: Some(100),
+            ..Default::default()
+        },
+    )
+    .to_json()
+    .unwrap();
+    assert_eq!(sample_large, exact);
+
+    for k in [1usize, 3] {
+        let sampled = run(
+            &csr,
+            &AlgoParams {
+                sample_size: Some(k),
+                ..Default::default()
+            },
+        );
+        assert_eq!(sampled.len(), 9);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&sampled.to_json().unwrap()).unwrap();
+        for row in &rows {
+            let c = row["centrality"].as_f64().unwrap();
+            assert!(c.is_finite() && c > 0.0, "k={k} row={row}");
+        }
+    }
+}
+
+#[test]
+fn closeness_sampled_pivot_in_small_disconnected_component_keeps_exact_score() {
+    // Place one sampled pivot + one non-pivot partner in a 2-node component
+    // and the remaining 6 nodes (including the other 2 pivots) in a separate
+    // path. The isolated pivot must keep its exact non-zero Wasserman-Faust
+    // closeness rather than collapsing to 0.
+    let pivots = super::super::util::sample_nodes(8, Some(3)).unwrap();
+    let solo_pivot = pivots[0];
+    let partner = (0..8).find(|i| !pivots.contains(i)).unwrap();
+    let other_nodes: Vec<usize> = (0..8)
+        .filter(|&i| i != solo_pivot && i != partner)
+        .collect();
+
+    let mut csr = CsrIndex::new(test_scoped_memory());
+    for i in 0..8 {
+        csr.add_node(&format!("n{i}")).unwrap();
+    }
+    csr.add_edge(&format!("n{solo_pivot}"), "L", &format!("n{partner}"))
+        .unwrap();
+    for pair in other_nodes.windows(2) {
+        csr.add_edge(&format!("n{}", pair[0]), "L", &format!("n{}", pair[1]))
+            .unwrap();
+    }
+    csr.compact()
+        .expect("test governor ceiling covers this reservation");
+
+    let target_name = format!("n{solo_pivot}");
+    let exact_rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&run(&csr, &AlgoParams::default()).to_json().unwrap()).unwrap();
+    let sampled_rows: Vec<serde_json::Value> = serde_json::from_slice(
+        &run(
+            &csr,
+            &AlgoParams {
+                sample_size: Some(3),
+                ..Default::default()
+            },
+        )
+        .to_json()
+        .unwrap(),
+    )
+    .unwrap();
+    let exact_score = exact_rows
+        .iter()
+        .find(|r| r["node_id"] == target_name)
+        .unwrap()["centrality"]
+        .as_f64()
+        .unwrap();
+    let sampled_score = sampled_rows
+        .iter()
+        .find(|r| r["node_id"] == target_name)
+        .unwrap()["centrality"]
+        .as_f64()
+        .unwrap();
+    assert!(exact_score > 0.0);
+    assert!(
+        (sampled_score - exact_score).abs() < 1e-12,
+        "pivot {target_name} expected {exact_score}, got {sampled_score}"
+    );
 }
 
 #[test]
@@ -99,4 +210,35 @@ fn closeness_sort_is_total_nan_goes_last() {
     assert!(!scores[2].1.is_nan());
     assert!(scores[3].1.is_nan());
     assert!(scores[0].1 > scores[1].1);
+}
+
+/// The score of a node that is no pivot comes from the pivots alone. The path
+/// has 9 nodes and the pivots of a sample of 3 are nodes 3, 6 and 7.
+#[test]
+fn closeness_sampled_scores_a_node_from_its_distance_to_the_pivots() {
+    let mut pivots = super::super::util::sample_nodes(9, Some(3)).unwrap();
+    pivots.sort_unstable();
+    assert_eq!(pivots, [3, 6, 7]);
+
+    let mut csr = CsrIndex::new(test_scoped_memory());
+    for i in 0..8 {
+        csr.add_edge(&format!("n{i}"), "L", &format!("n{}", i + 1))
+            .unwrap();
+    }
+    csr.compact()
+        .expect("test governor ceiling covers this reservation");
+    let params = AlgoParams {
+        sample_size: Some(3),
+        ..Default::default()
+    };
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&run(&csr, &params).to_json().unwrap()).unwrap();
+    for (node, expected) in [("n0", 3.0 / 16.0), ("n5", 3.0 / 5.0), ("n8", 3.0 / 8.0)] {
+        let row = rows.iter().find(|r| r["node_id"] == node).unwrap();
+        let got = row["centrality"].as_f64().unwrap();
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "{node}: {got} != {expected}"
+        );
+    }
 }
