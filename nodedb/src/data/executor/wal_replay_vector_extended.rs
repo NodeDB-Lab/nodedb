@@ -475,13 +475,22 @@ impl CoreLoop {
         // The delete is idempotent: an already-absent document answers Ok.
         // Advance the watermark regardless so a later checkpoint records the
         // removal and gates the record on the next run.
-        let _ = self.execute_multi_vector_delete(
+        let response = self.execute_multi_vector_delete(
             &task,
             tenant_id,
             &collection,
             &field_name,
             document_surrogate,
         );
+        if response.status == crate::bridge::envelope::Status::Error {
+            self.replay_record_rejected(
+                "vector",
+                record_lsn,
+                response.error_code,
+                "multi-vector delete",
+            );
+            return false;
+        }
         true
     }
 }
