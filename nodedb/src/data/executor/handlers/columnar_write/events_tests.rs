@@ -289,3 +289,60 @@ fn restart_replay_emits_nothing() {
 
     assert!(drain(&mut events).is_empty());
 }
+
+/// The rows of an insert whose flush fails are stored, so their events leave
+/// and the producer's sync mark advances.
+#[test]
+fn a_failed_flush_still_emits_the_rows_and_commits_the_sync_mark() {
+    use nodedb_mem::{EngineLimits, GovernorConfig, MemoryGovernor};
+    use nodedb_types::sync::wire::SyncProvenance;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let mut events = wire_events(&mut core, &[COLLECTION]);
+    core.query_tuning.columnar_flush_threshold = 2;
+    insert_rows(&mut core, 40, ColumnarInsertIntent::Insert, &[(1, 10)]);
+    assert_eq!(drain(&mut events).len(), 1);
+    let governor = MemoryGovernor::new(GovernorConfig {
+        global_ceiling: 1_000,
+        engine_limits: EngineLimits::uniform(1),
+    })
+    .expect("governor");
+    core.set_governor_for_testing(std::sync::Arc::new(governor));
+
+    let (_schema, schema_bytes) = test_schema();
+    let row = Value::Object(HashMap::from([
+        ("id".to_string(), Value::Integer(2)),
+        ("v".to_string(), Value::Integer(20)),
+    ]));
+    let payload = nodedb_types::value_to_msgpack(&Value::Array(vec![row])).expect("payload");
+    let provenance = SyncProvenance {
+        producer_id: 9,
+        epoch: 1,
+        stream_id: 1,
+        seq: 1,
+    };
+    let response = core.execute_columnar_insert(
+        &task_at(50),
+        ColumnarInsertParams {
+            collection: COLLECTION,
+            payload: &payload,
+            format: "msgpack",
+            intent: ColumnarInsertIntent::Insert,
+            on_conflict_updates: &[],
+            surrogates: &[],
+            schema_bytes: &schema_bytes,
+            provenance: Some(&provenance),
+            system_from: None,
+            restored_versions: &[],
+            rls_write_check: &RlsWriteCheck::NoPolicyApplies,
+            returning: None,
+            rls_filters: &[],
+            spatial_undo: None,
+        },
+    );
+
+    assert_eq!(response.status, Status::Error, "the flush fails");
+    assert_eq!(drain(&mut events).len(), 1);
+    assert_eq!(core.sync_hwm_value(9, 1), 1);
+}

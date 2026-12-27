@@ -303,16 +303,6 @@ impl CoreLoop {
         // install flushes once the whole record landed.
         if recording {
             self.note_redo_columnar_written(key.clone());
-        } else {
-            self.flush_columnar_memtable_if_needed(task, &key, collection)
-                .map_err(|response| {
-                    response.error_code.map_or_else(
-                        || ErrorCode::Internal {
-                            detail: format!("columnar flush of '{collection}' failed"),
-                        },
-                        |error| *error,
-                    )
-                })?;
         }
         let event_items = if emit_events {
             let mut items = Vec::with_capacity(rows.len());
@@ -404,6 +394,17 @@ impl CoreLoop {
                     old_row.as_deref(),
                 );
             }
+        }
+        if !recording {
+            self.flush_columnar_memtable_if_needed(task, &key, collection)
+                .map_err(|response| {
+                    response.error_code.map_or_else(
+                        || ErrorCode::Internal {
+                            detail: format!("columnar flush of '{collection}' failed"),
+                        },
+                        |error| *error,
+                    )
+                })?;
         }
         Ok(written)
     }

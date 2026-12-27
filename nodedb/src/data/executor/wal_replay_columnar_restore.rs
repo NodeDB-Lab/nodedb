@@ -272,16 +272,6 @@ impl CoreLoop {
         // install flushes once the whole record landed.
         if recording {
             self.note_redo_columnar_written(key.clone());
-        } else {
-            self.flush_columnar_memtable_if_needed(task, &key, collection)
-                .map_err(|response| {
-                    response.error_code.map_or_else(
-                        || ErrorCode::Internal {
-                            detail: format!("columnar flush of '{collection}' failed"),
-                        },
-                        |error| *error,
-                    )
-                })?;
         }
         // Every version enters the geometry index over its own interval, so a
         // spatial read at a past cut finds the version a plain scan does.
@@ -335,6 +325,17 @@ impl CoreLoop {
             self.checkpoint_coordinator.mark_dirty("columnar", written);
             self.note_collection_write(task, collection)
                 .map_err(ErrorCode::from)?;
+        }
+        if !recording {
+            self.flush_columnar_memtable_if_needed(task, &key, collection)
+                .map_err(|response| {
+                    response.error_code.map_or_else(
+                        || ErrorCode::Internal {
+                            detail: format!("columnar flush of '{collection}' failed"),
+                        },
+                        |error| *error,
+                    )
+                })?;
         }
         Ok(written)
     }
