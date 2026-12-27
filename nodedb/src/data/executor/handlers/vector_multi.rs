@@ -76,13 +76,13 @@ impl CoreLoop {
         {
             return self.response_error(task, refusal);
         }
-        if vectors_flat.len() != count * dim {
+        if count.checked_mul(dim) != Some(vectors_flat.len()) {
             return self.response_error(
                 task,
                 ErrorCode::DataException {
                     detail: format!(
                         "multi-vector data length mismatch: expected {} ({}×{}), got {}",
-                        count * dim,
+                        count.saturating_mul(dim),
                         count,
                         dim,
                         vectors_flat.len()
@@ -250,7 +250,7 @@ impl CoreLoop {
         // Over-fetch: we need enough candidates so that after grouping by doc_id,
         // we still have top_k distinct documents. Factor of 10 is conservative
         // for typical multi-vector docs with 50-500 tokens.
-        let over_fetch = (top_k * 10).clamp(100, 10_000);
+        let over_fetch = top_k.saturating_mul(10).clamp(100, 10_000);
         let ef = if ef_search > 0 {
             ef_search.max(over_fetch)
         } else {
