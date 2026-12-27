@@ -117,7 +117,7 @@ impl KvEngine {
             Some(-1)
         } else {
             let remaining = meta.expire_at_ms.saturating_sub(now_ms);
-            Some(remaining as i64)
+            Some(i64::try_from(remaining).unwrap_or(i64::MAX))
         }
     }
 

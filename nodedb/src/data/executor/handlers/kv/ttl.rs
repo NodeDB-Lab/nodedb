@@ -203,7 +203,7 @@ impl CoreLoop {
                         let ttl_ms = if expire_at_ms <= now_ms {
                             -2 // Already expired: staged-absent.
                         } else {
-                            (expire_at_ms - now_ms) as i64
+                            i64::try_from(expire_at_ms - now_ms).unwrap_or(i64::MAX)
                         };
                         return self.kv_get_ttl_response(task, ttl_ms);
                     }

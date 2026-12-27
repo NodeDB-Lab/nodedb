@@ -235,6 +235,18 @@ fn incr_with_ttl_new_key() {
     assert!(ttl.unwrap() > 0);
 }
 
+/// A TTL whose remaining milliseconds pass `i64::MAX` reads back as
+/// `i64::MAX`, never as a negative value.
+#[test]
+fn a_ttl_past_i64_reads_back_saturated() {
+    let mut engine = make_engine();
+    engine
+        .incr(ctx("counters", b"far"), 1, u64::MAX, &RAW, &admit_any, None)
+        .unwrap();
+    let ttl = engine.get_ttl_ms(0, 1, "counters", b"far", 1000);
+    assert_eq!(ttl, Some(i64::MAX));
+}
+
 #[test]
 fn incr_preserves_ttl_when_zero() {
     let mut engine = make_engine();
