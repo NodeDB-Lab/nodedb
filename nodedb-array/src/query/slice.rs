@@ -22,7 +22,8 @@ use crate::types::domain::DomainBound;
 
 /// Inclusive-by-default closed range on one dim. `lo`/`hi` variants
 /// must match the dim's type — mismatches are silently treated as
-/// "does not intersect" (the cell drops out).
+/// "does not intersect" (the cell drops out). A NaN bound compares with
+/// nothing, so its range matches no cell.
 #[derive(
     Debug,
     Clone,
@@ -78,11 +79,7 @@ pub fn tile_overlaps_slice(
         let Some(tile_max) = dim_maxs.get(i) else {
             return false;
         };
-        // Disjoint when bound variants mismatch or tile_max < range.lo OR tile_min > range.hi.
-        if !same_bound_variant(&r.lo, &[tile_min, tile_max, &r.hi])
-            || bound_lt(tile_max, &r.lo)
-            || bound_lt(&r.hi, tile_min)
-        {
+        if !(bound_le(&r.lo, tile_max) && bound_le(tile_min, &r.hi)) {
             return false;
         }
     }
@@ -102,10 +99,7 @@ pub fn tile_within_slice(
         let (Some(tile_min), Some(tile_max)) = (dim_mins.get(i), dim_maxs.get(i)) else {
             return false;
         };
-        if !same_bound_variant(&r.lo, &[tile_min, tile_max, &r.hi])
-            || bound_lt(tile_min, &r.lo)
-            || bound_lt(&r.hi, tile_max)
-        {
+        if !(bound_le(&r.lo, tile_min) && bound_le(tile_max, &r.hi)) {
             return false;
         }
     }
@@ -199,26 +193,21 @@ pub fn cell_in_slice(coord: &[CoordValue], slice: &Slice) -> bool {
             return false;
         };
         let cb = coord_to_bound(c);
-        if !same_bound_variant(&r.lo, &[&cb, &r.hi]) || bound_lt(&cb, &r.lo) || bound_lt(&r.hi, &cb)
-        {
+        if !(bound_le(&r.lo, &cb) && bound_le(&cb, &r.hi)) {
             return false;
         }
     }
     true
 }
 
-fn same_bound_variant(first: &DomainBound, rest: &[&DomainBound]) -> bool {
-    let tag = std::mem::discriminant(first);
-    rest.iter().all(|b| std::mem::discriminant(*b) == tag)
-}
-
-fn bound_lt(a: &DomainBound, b: &DomainBound) -> bool {
+/// True if `a` is at or below `b`. Bounds of two types, and a NaN, do not
+/// compare, so the answer is false.
+fn bound_le(a: &DomainBound, b: &DomainBound) -> bool {
     match (a, b) {
-        (DomainBound::Int64(x), DomainBound::Int64(y)) => x < y,
-        (DomainBound::Float64(x), DomainBound::Float64(y)) => x < y,
-        (DomainBound::TimestampMs(x), DomainBound::TimestampMs(y)) => x < y,
-        (DomainBound::String(x), DomainBound::String(y)) => x < y,
-        // Type-mismatched bounds never satisfy a less-than relation.
+        (DomainBound::Int64(x), DomainBound::Int64(y)) => x <= y,
+        (DomainBound::Float64(x), DomainBound::Float64(y)) => x <= y,
+        (DomainBound::TimestampMs(x), DomainBound::TimestampMs(y)) => x <= y,
+        (DomainBound::String(x), DomainBound::String(y)) => x <= y,
         _ => false,
     }
 }
@@ -426,5 +415,19 @@ mod tests {
         ]);
         let out = slice_sparse_owned(&s, t, &mismatch).unwrap();
         assert_eq!(out.nnz(), 0);
+    }
+
+    #[test]
+    fn a_nan_bound_matches_no_cell_and_no_tile() {
+        let float = DomainBound::Float64;
+        for (lo, hi) in [(f64::NAN, 9.0), (0.0, f64::NAN), (f64::NAN, f64::NAN)] {
+            let range = Slice::new(vec![Some(DimRange::new(float(lo), float(hi)))]);
+            assert!(!cell_in_slice(&[CoordValue::Float64(5.0)], &range));
+            assert!(!tile_overlaps_slice(&[float(4.0)], &[float(6.0)], &range));
+            assert!(!tile_within_slice(&[float(4.0)], &[float(6.0)], &range));
+        }
+        let closed = Slice::new(vec![Some(DimRange::new(float(5.0), float(6.0)))]);
+        assert!(cell_in_slice(&[CoordValue::Float64(5.0)], &closed));
+        assert!(cell_in_slice(&[CoordValue::Float64(6.0)], &closed));
     }
 }
