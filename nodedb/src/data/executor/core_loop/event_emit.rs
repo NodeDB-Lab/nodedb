@@ -175,6 +175,12 @@ impl CoreLoop {
         );
     }
 
+    /// Share the node's outcome floor with this core's heartbeat (called
+    /// after open, before the event loop).
+    pub fn set_outcome_floor_source(&mut self, floor: Arc<crate::bridge::dispatch::OutcomeFloor>) {
+        self.events.outcome_floor = Some(floor);
+    }
+
     /// Set the Event Plane producer (called after open, before event loop).
     /// The producer's fail points take this core's scope.
     pub fn set_event_producer(&mut self, producer: crate::event::bus::EventProducer) {
@@ -247,7 +253,7 @@ impl CoreLoop {
             collection: Arc::from(collection),
             op,
             row_id,
-            lsn: self.watermark,
+            lsn: task.wal_lsn().unwrap_or(self.watermark),
             record: task
                 .wal_lsn()
                 .map(crate::event::types::RecordPosition::first),
@@ -279,6 +285,8 @@ impl CoreLoop {
     }
 
     /// Number `event` with the next sequence and hand it to the Event Plane.
+    /// An event of a record applied after a higher record carries the
+    /// higher LSN, so its stream does not read it as late.
     /// A journalled task's events wait until its write set is stored (see
     /// `write_set_journal`). An event that cannot be held fail-stops the
     /// core: the journal drops every held event and answers its tasks with
@@ -298,6 +306,8 @@ impl CoreLoop {
         };
         self.events.sequence += 1;
         event.sequence = self.events.sequence;
+        self.events.lsn = self.events.lsn.max(event.lsn);
+        event.lsn = self.events.lsn;
         producer.emit(event);
     }
 
@@ -319,6 +329,8 @@ impl CoreLoop {
         };
 
         self.events.sequence += 1;
+        // A later write event carries at least this LSN, so it is not late.
+        self.events.lsn = self.events.lsn.max(heartbeat_lsn);
 
         let event = crate::event::WriteEvent {
             sequence: self.events.sequence,

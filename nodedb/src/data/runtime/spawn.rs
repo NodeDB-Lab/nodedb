@@ -41,6 +41,7 @@ pub fn spawn_core(
         compaction_config,
         system_metrics,
         event_producer,
+        outcome_floor,
         event_interest,
         governor,
         quiesce,
@@ -97,6 +98,7 @@ pub fn spawn_core(
                     spill_quota,
                     system_metrics,
                     event_producer,
+                    outcome_floor,
                     event_interest,
                     quiesce,
                     quarantine_registry,
@@ -204,6 +206,7 @@ struct WiredDependencies {
     spill_quota: Arc<crate::data::executor::handlers::spill::SpillQuotaTracker>,
     system_metrics: Option<Arc<crate::control::metrics::SystemMetrics>>,
     event_producer: Option<crate::event::bus::EventProducer>,
+    outcome_floor: Option<Arc<crate::bridge::dispatch::OutcomeFloor>>,
     event_interest: Arc<crate::event::interest::EventInterest>,
     quiesce: Option<Arc<crate::bridge::quiesce::CollectionQuiesce>>,
     quarantine_registry: Arc<crate::storage::quarantine::QuarantineRegistry>,
@@ -218,6 +221,7 @@ fn wire_core_dependencies(core: &mut CoreLoop, deps: WiredDependencies) {
         spill_quota,
         system_metrics,
         event_producer,
+        outcome_floor,
         event_interest,
         quiesce,
         quarantine_registry,
@@ -236,6 +240,9 @@ fn wire_core_dependencies(core: &mut CoreLoop, deps: WiredDependencies) {
         core.set_event_producer(ep);
     }
     core.set_event_interest(event_interest);
+    if let Some(floor) = outcome_floor {
+        core.set_outcome_floor_source(floor);
+    }
 
     // 2b. Wire the shared scan-quiesce registry so scan
     // handlers can refuse new scans against a draining
@@ -286,6 +293,7 @@ mod tests {
             compaction_config: crate::data::runtime::CoreCompactionConfig::default(),
             system_metrics: None,
             event_producer: None,
+            outcome_floor: None,
             event_interest: crate::event::interest::EventInterest::new(),
             governor: crate::data::executor::core_loop::test_governor(),
             quiesce: None,
