@@ -182,7 +182,7 @@ pub async fn plan_cluster_restore(
         let (_, scan) = scanner.scan(index).await?;
         wal.surrogate_hwm = wal.surrogate_hwm.max(scan.surrogate_hwm);
     }
-    wal.surrogate_hwm = wal.surrogate_hwm.max(surrogates.alloc_hwm);
+    wal.surrogate_hwm = wal.surrogate_hwm.max(surrogates.raised_to());
     plan_wal(&mut scanner, &mut wal, &dropped, env.alignment).await?;
     Ok(ClusterRestorePlan {
         restore_point,

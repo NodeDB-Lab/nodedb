@@ -85,7 +85,7 @@ fn the_sequencer_log_opens_at_its_epoch_floor() {
 /// too, so every node restores the same mark.
 #[tokio::test]
 async fn a_restore_with_no_wal_counts_each_surrogate_reservation_once() {
-    use super::super::metadata::{MetadataTail, SurrogateLog};
+    use super::super::metadata::{MetadataTail, SurrogateLog, SurrogateStep};
     use crate::ctl::restore::plan::RestorePlan;
     use crate::ctl::restore::plan::tests::{INC, NODE, env, life_with_base};
     use crate::data::snapshot::{SnapshotComponent, SnapshotFile};
@@ -129,8 +129,11 @@ async fn a_restore_with_no_wal_counts_each_surrogate_reservation_once() {
         },
         replayed_marks: Default::default(),
         surrogates: SurrogateLog {
-            alloc_hwm: Some(50_000),
-            reserves: [(5, 4_096)].into(),
+            steps: [
+                (5, SurrogateStep::Reserve(4_096)),
+                (6, SurrogateStep::Raise(50_000)),
+            ]
+            .into(),
         },
     };
 

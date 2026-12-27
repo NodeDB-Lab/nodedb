@@ -47,26 +47,48 @@ pub struct MetadataTail {
     pub entries: Vec<ArchivedLogEntry>,
 }
 
+/// What one metadata entry does to the surrogate high-water mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurrogateStep {
+    /// `SurrogateAlloc`: raise the mark to at least this value.
+    Raise(u32),
+    /// `SurrogateReserve`: carve a batch of this size above the mark.
+    Reserve(u32),
+}
+
 /// What the archived metadata log reserved in surrogates, at any index.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SurrogateLog {
-    /// The highest `SurrogateAlloc` high-water mark.
-    pub alloc_hwm: Option<u32>,
-    /// Batch size of each `SurrogateReserve` entry, by index.
-    pub reserves: BTreeMap<u64, u32>,
+    /// Each step, by the index of its entry.
+    pub steps: BTreeMap<u64, SurrogateStep>,
 }
 
 impl SurrogateLog {
     /// The highest surrogate ever issued, given the catalog's high-water
     /// mark `hwm` after it applied every reservation through `reserve_index`.
+    ///
+    /// The steps apply in log order, as a running node applies them: a batch
+    /// after a raise sits above the raised mark. A raise the catalog already
+    /// holds changes nothing.
     pub fn ceiling(&self, hwm: u32, reserve_index: u64) -> u32 {
-        let carved: u64 = self
-            .reserves
-            .range(reserve_index.saturating_add(1)..)
-            .map(|(_, batch)| u64::from(*batch))
-            .sum();
-        let reserved = u32::try_from(u64::from(hwm).saturating_add(carved)).unwrap_or(u32::MAX);
-        reserved.max(self.alloc_hwm.unwrap_or(0))
+        self.steps
+            .iter()
+            .fold(hwm, |mark, (index, step)| match step {
+                SurrogateStep::Raise(to) => mark.max(*to),
+                SurrogateStep::Reserve(_) if *index <= reserve_index => mark,
+                SurrogateStep::Reserve(batch) => mark.saturating_add(*batch),
+            })
+    }
+
+    /// The highest mark a `SurrogateAlloc` raised to.
+    pub fn raised_to(&self) -> Option<u32> {
+        self.steps
+            .values()
+            .filter_map(|step| match step {
+                SurrogateStep::Raise(to) => Some(*to),
+                SurrogateStep::Reserve(_) => None,
+            })
+            .max()
     }
 }
 
@@ -117,10 +139,10 @@ impl ArchivedMetadata {
         for (index, entry) in &self.entries {
             match decode_entry(&entry.data) {
                 Ok(MetadataEntry::SurrogateAlloc { hwm }) => {
-                    log.alloc_hwm = log.alloc_hwm.max(Some(hwm));
+                    log.steps.insert(*index, SurrogateStep::Raise(hwm));
                 }
                 Ok(MetadataEntry::SurrogateReserve { batch_size, .. }) => {
-                    log.reserves.insert(*index, batch_size);
+                    log.steps.insert(*index, SurrogateStep::Reserve(batch_size));
                 }
                 _ => {}
             }

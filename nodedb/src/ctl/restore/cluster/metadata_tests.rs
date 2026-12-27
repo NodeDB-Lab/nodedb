@@ -176,7 +176,7 @@ fn an_entry_stamped_at_or_after_the_watermark_is_dropped() {
 }
 
 #[test]
-fn the_surrogate_ceiling_counts_every_later_reservation() {
+fn the_surrogate_ceiling_applies_every_later_step_in_log_order() {
     let reserve = |batch_size| {
         encode_entry(&MetadataEntry::SurrogateReserve {
             node_id: 1,
@@ -195,11 +195,22 @@ fn the_surrogate_ceiling_counts_every_later_reservation() {
         entry(20, reserve(100)),
     ]);
     let log = archived.surrogates();
-    assert_eq!(log.alloc_hwm, Some(40));
+    assert_eq!(log.raised_to(), Some(40));
     assert_eq!(
         log.ceiling(30, 3),
-        146,
-        "reservations 9 and 20 follow the catalog's cursor"
+        156,
+        "the batches of 9 and 20 sit above the raise at 5"
     );
-    assert_eq!(log.ceiling(0, 20), 40, "an alloc above every carve wins");
+    assert_eq!(
+        log.ceiling(40, 3),
+        156,
+        "a base that holds the raise ends at the same mark"
+    );
+    assert_eq!(
+        log.ceiling(56, 9),
+        156,
+        "a base that holds batch 9 ends at the same mark"
+    );
+    assert_eq!(log.ceiling(0, 20), 40, "a raise above the mark wins");
+    assert_eq!(log.ceiling(u32::MAX - 1, 3), u32::MAX);
 }
