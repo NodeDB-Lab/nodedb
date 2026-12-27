@@ -19,7 +19,7 @@ use nodedb_types::calvin::VersionedReadEntry;
 use crate::wal::RedoSubRecord;
 use crate::wal::redo::frame::{RedoContentHeader, RedoFrameTag, RedoFrames, decode_frame};
 
-use super::sub_record::{sub_record_provenance, sub_record_writes_graph};
+use super::sub_record::{sub_record_provenance, sub_record_writes_crdt, sub_record_writes_graph};
 use super::summary::{DeclaredStreamKeys, RedoStreamKeys, RedoSyncStream};
 
 /// The keys walked so far.
@@ -29,6 +29,7 @@ pub struct StreamKeysWalk {
     sum_collections: BTreeSet<String>,
     sync_streams: BTreeSet<RedoSyncStream>,
     graph: bool,
+    crdt: bool,
 }
 
 impl StreamKeysWalk {
@@ -96,6 +97,9 @@ impl StreamKeysWalk {
         if !self.graph && sub_record_writes_graph(sub) {
             self.graph = true;
         }
+        if !self.crdt && sub_record_writes_crdt(sub) {
+            self.crdt = true;
+        }
     }
 
     /// The keys walked so far.
@@ -105,6 +109,7 @@ impl StreamKeysWalk {
             sum_collections: self.sum_collections.iter().cloned().collect(),
             sync_streams: self.sync_streams.iter().copied().collect(),
             graph: self.graph,
+            crdt: self.crdt,
         })
     }
 }

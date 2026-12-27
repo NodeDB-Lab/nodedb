@@ -133,6 +133,12 @@ impl<'s> KeySet<'s> {
         self
     }
 
+    /// The tenant-wide CRDT state of the request's tenant.
+    pub(super) fn crdt_tenant(self) -> Self {
+        let tenant = self.scope.tenant;
+        self.crdt_tenant_of(tenant)
+    }
+
     /// The tenant-wide CRDT state of `tenant` in the request's database.
     pub(super) fn crdt_tenant_of(mut self, tenant: TenantId) -> Self {
         self.keys.push(FenceKey::CrdtTenant {

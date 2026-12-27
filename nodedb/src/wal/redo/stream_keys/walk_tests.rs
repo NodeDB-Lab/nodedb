@@ -89,11 +89,30 @@ fn a_split_walk_names_the_keys_of_the_whole_content() {
             stream_id: 42,
         }],
         graph: true,
+        crdt: false,
     });
     assert_eq!(walk.keys(), expected);
     assert_eq!(
         StreamKeysWalk::of_frames(&runs.concat()).expect("walk"),
         expected
+    );
+}
+
+#[test]
+fn crdt_ops_mark_crdt_stream_key() {
+    let sub = RedoSubRecord {
+        record_type: RecordType::CrdtDocOp as u32,
+        payload: vec![1, 2, 3],
+    };
+    let mut frames = Vec::new();
+    push_frame(&mut frames, RedoFrameTag::Op, &sub).expect("op");
+    let keys = StreamKeysWalk::of_frames(&frames).expect("walk");
+    assert_eq!(
+        keys,
+        RedoStreamKeys::Declared(DeclaredStreamKeys {
+            crdt: true,
+            ..DeclaredStreamKeys::default()
+        })
     );
 }
 

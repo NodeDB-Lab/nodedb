@@ -88,17 +88,10 @@ impl RedoStreamKeys {
 
 /// What a stream marker's content touches beside its plan's collections.
 /// Each list is sorted and holds each item once.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    zerompk::ToMessagePack,
-    zerompk::FromMessagePack,
-)]
+///
+/// The MessagePack form is a positional array. A marker written before the
+/// `crdt` slot existed has four slots and decodes with `crdt` false.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeclaredStreamKeys {
     /// The collection each entry of the read set names. An empty name
     /// reads the whole vShard.
@@ -109,6 +102,53 @@ pub struct DeclaredStreamKeys {
     pub sync_streams: Vec<RedoSyncStream>,
     /// Whether an op writes an edge, an edge cut or a node label.
     pub graph: bool,
+    /// Whether an op writes the tenant's CRDT engine state.
+    #[serde(default)]
+    pub crdt: bool,
+}
+
+/// Slots of a marker written before the `crdt` slot.
+const PRE_CRDT_SLOTS: usize = 4;
+/// Slots of a marker that carries `crdt`.
+const SLOTS: usize = PRE_CRDT_SLOTS + 1;
+
+impl zerompk::ToMessagePack for DeclaredStreamKeys {
+    fn write<W: zerompk::Write>(&self, writer: &mut W) -> zerompk::Result<()> {
+        writer.write_array_len(SLOTS)?;
+        self.reads.write(writer)?;
+        self.sum_collections.write(writer)?;
+        self.sync_streams.write(writer)?;
+        writer.write_boolean(self.graph)?;
+        writer.write_boolean(self.crdt)
+    }
+}
+
+impl<'a> zerompk::FromMessagePack<'a> for DeclaredStreamKeys {
+    fn read<R: zerompk::Read<'a>>(reader: &mut R) -> zerompk::Result<Self> {
+        let slots = reader.read_array_len()?;
+        if slots != PRE_CRDT_SLOTS && slots != SLOTS {
+            return Err(zerompk::Error::ArrayLengthMismatch {
+                expected: SLOTS,
+                actual: slots,
+            });
+        }
+        let reads = Vec::<String>::read(reader)?;
+        let sum_collections = Vec::<String>::read(reader)?;
+        let sync_streams = Vec::<RedoSyncStream>::read(reader)?;
+        let graph = reader.read_boolean()?;
+        let crdt = if slots == SLOTS {
+            reader.read_boolean()?
+        } else {
+            false
+        };
+        Ok(Self {
+            reads,
+            sum_collections,
+            sync_streams,
+            graph,
+            crdt,
+        })
+    }
 }
 
 impl DeclaredStreamKeys {

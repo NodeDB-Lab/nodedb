@@ -3,7 +3,8 @@
 //! Footprints of the core's own ops and of cluster event reads.
 //!
 //! A meta op that drops, converts, purges or reindexes one named collection
-//! keys that collection, and the graph of its tenant when it clears edges.
+//! keys that collection, and the graph of its tenant when it clears edges. A
+//! drop also keys the CRDT state of its tenant.
 //! A read of a named collection's size, hash chain or last values keys that
 //! collection. A sync refusal keys its collection and its stream mark, as
 //! the frame's ingest does. An aggregate op keys the aggregate and the
@@ -31,12 +32,14 @@ use super::txn::{drop_overlay_footprint, resolve_footprint, stage_write_footprin
 pub(super) fn meta_footprint(op: &MetaOp, scope: &Scope) -> Footprint {
     match op {
         MetaOp::Cancel { .. } | MetaOp::ReadRedoStreamPage { .. } => Footprint::Keys(Vec::new()),
-        // A drop clears the collection's edges with its rows.
+        // A drop clears the collection's edges and its CRDT state with its
+        // rows.
         MetaOp::UnregisterCollection {
             tenant_id, name, ..
         } => KeySet::new(scope)
             .requested(name)
             .graph_of(TenantId::new(*tenant_id))
+            .crdt_tenant_of(TenantId::new(*tenant_id))
             .write(),
         MetaOp::TemporalPurgeEdgeStore {
             tenant_id,
