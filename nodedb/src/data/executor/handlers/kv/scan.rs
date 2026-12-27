@@ -2,13 +2,16 @@
 
 //! KV Scan handler and filter extraction.
 
+use nodedb_physical::physical_plan::KvOp;
+use nodedb_types::SurrogateBitmap;
 use tracing::debug;
 
-use super::scan_read::{KeptRows, KvScanRead};
+use super::scan_read::{KeptExtras, KeptRows, KvScanRead};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::bridge::scan_filter::{FilterOp, ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
+use crate::data::executor::dispatch::bitmap::hashjoin_inline::sub_plan_error;
 use crate::data::executor::task::ExecutionTask;
 
 /// Parameters for the KV SCAN handler.
@@ -127,7 +130,11 @@ impl CoreLoop {
             surrogate_ceiling,
             system_time,
             overlay_txn,
-            keep_keys: sync_envelopes,
+            extras: if sync_envelopes {
+                KeptExtras::Keys
+            } else {
+                KeptExtras::None
+            },
             budget_bytes: self.effective_scan_budget_bytes(),
             deadline: &deadline,
         }) {
@@ -137,6 +144,7 @@ impl CoreLoop {
         let KeptRows {
             rows: mut result_entries,
             keys: result_keys,
+            surrogates: _,
         } = kept;
 
         if deadline.expired_now() {
@@ -185,6 +193,77 @@ impl CoreLoop {
             m.record_kv_scan();
         }
         self.response_with_payload(task, payload)
+    }
+
+    /// The stored surrogates of the rows the KV scan `plan` reads, for a
+    /// bitmap. `None` when a row's surrogate is unknown, or when the plan
+    /// cuts a sorted result: the bitmap would then miss or add rows.
+    ///
+    /// Each row version names itself with the surrogate it was read with. A
+    /// second read by key would miss a row that ended after the scan's cut, a
+    /// key that is not UTF-8, and a row the transaction only staged.
+    pub(in crate::data::executor) fn kv_scan_surrogates(
+        &self,
+        task: &ExecutionTask,
+        plan: &KvOp,
+    ) -> crate::Result<Option<SurrogateBitmap>> {
+        let KvOp::Scan {
+            collection,
+            cursor,
+            count,
+            filters,
+            rls_filters,
+            match_pattern,
+            sort_keys,
+            surrogate_ceiling,
+            system_time,
+            ..
+        } = plan
+        else {
+            return Ok(None);
+        };
+        if !sort_keys.is_empty() && *count != usize::MAX {
+            return Ok(None);
+        }
+        let did = task.request.database_id.as_u64();
+        let tid = task.request.tenant_id.as_u64();
+        let collection = collection.as_str();
+        let _scan_guard = self
+            .acquire_scan_guard(task, tid, collection)
+            .map_err(sub_plan_error)?;
+        let rls = decode_scan_filters(rls_filters, "kv scan RLS filter")?;
+        let filters = decode_scan_filters(filters, "kv scan filter")?;
+        let deadline = DeadlineCheck::for_task(task);
+        let kept = self
+            .kv_scan_read(KvScanRead {
+                did,
+                tid,
+                collection,
+                cursor,
+                keep: *count,
+                now_ms: self.kv_read_now_ms(),
+                match_pattern: match_pattern.as_deref(),
+                rls: &rls,
+                filters: &filters,
+                surrogate_ceiling: *surrogate_ceiling,
+                system_time: *system_time,
+                overlay_txn: task
+                    .request
+                    .txn_id
+                    .filter(|_| system_time.merges_txn_overlay()),
+                extras: KeptExtras::Surrogates,
+                budget_bytes: self.effective_scan_budget_bytes(),
+                deadline: &deadline,
+            })
+            .map_err(crate::Error::DataPlane)?;
+        let mut bitmap = SurrogateBitmap::new();
+        for surrogate in kept.surrogates {
+            let Some(surrogate) = surrogate else {
+                return Ok(None);
+            };
+            bitmap.insert(surrogate);
+        }
+        Ok(Some(bitmap))
     }
 
     /// Answer a sync envelope scan: one stamped envelope per kept entry.

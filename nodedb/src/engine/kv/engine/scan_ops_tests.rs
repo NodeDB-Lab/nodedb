@@ -259,7 +259,7 @@ fn scan_visit_counts_only_the_rows_the_visitor_keeps() {
     let next = e
         .scan_visit(
             scan_params("c", 3, now()),
-            |_k, v| -> Result<bool, Infallible> {
+            |_k, v, _| -> Result<bool, Infallible> {
                 if kept.len() >= 3 {
                     visited_after_full += 1;
                 }
@@ -286,7 +286,7 @@ fn scan_visit_counts_only_the_rows_the_visitor_keeps() {
             cursor: &next,
             ..scan_params("c", usize::MAX, now())
         },
-        |_k, v| -> Result<bool, Infallible> {
+        |_k, v, _| -> Result<bool, Infallible> {
             let keep = v[0] >= 30;
             if keep {
                 rest.push(v[0]);
@@ -355,7 +355,7 @@ fn scan_visit_index_path_counts_only_kept_rows() {
             filter_value: Some(&probe),
             ..scan_params("sessions", 2, n)
         },
-        |k, _v| -> Result<bool, Infallible> {
+        |k, _v, _surrogate| -> Result<bool, Infallible> {
             let keep = k[1] % 2 == 1;
             if keep {
                 kept.push(k.to_vec());

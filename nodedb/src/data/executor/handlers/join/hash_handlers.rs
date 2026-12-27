@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use tracing::debug;
 
-use crate::bridge::envelope::{ErrorCode, Response};
+use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
@@ -157,6 +157,7 @@ impl CoreLoop {
         }
 
         let left_bm = match left_bitmap
+            .filter(|sub_plan| join_side_takes_bitmap(sub_plan))
             .map(|sub_plan| {
                 crate::data::executor::dispatch::bitmap::hashjoin_inline::run_bitmap_subplan(
                     self, join.task, sub_plan,
@@ -164,10 +165,12 @@ impl CoreLoop {
             })
             .transpose()
         {
-            Ok(bm) => bm,
+            // No bitmap means no prefilter: the join reads the whole side.
+            Ok(bm) => bm.flatten(),
             Err(e) => return self.response_error(join.task, e),
         };
         let right_bm = match right_bitmap
+            .filter(|sub_plan| join_side_takes_bitmap(sub_plan))
             .map(|sub_plan| {
                 crate::data::executor::dispatch::bitmap::hashjoin_inline::run_bitmap_subplan(
                     self, join.task, sub_plan,
@@ -175,7 +178,8 @@ impl CoreLoop {
             })
             .transpose()
         {
-            Ok(bm) => bm,
+            // No bitmap means no prefilter: the join reads the whole side.
+            Ok(bm) => bm.flatten(),
             Err(e) => return self.response_error(join.task, e),
         };
 
@@ -444,6 +448,14 @@ impl CoreLoop {
         let payload = super::super::super::response_codec::encode_binary_rows(&results);
         self.response_with_payload(join.task, payload)
     }
+}
+
+/// Whether the join applies the bitmap of `sub_plan` to its side.
+///
+/// The prefiltered side read is a document scan. A columnar or KV sub-plan
+/// names rows the document store does not hold, so its side is read whole.
+fn join_side_takes_bitmap(sub_plan: &PhysicalPlan) -> bool {
+    !matches!(sub_plan, PhysicalPlan::Columnar(_) | PhysicalPlan::Kv(_))
 }
 
 #[cfg(test)]
