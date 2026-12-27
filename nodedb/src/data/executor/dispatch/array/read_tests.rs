@@ -14,7 +14,7 @@ use nodedb_bridge::buffer::{Consumer, Producer, RingBuffer};
 use nodedb_types::{Surrogate, SurrogateBitmap};
 
 use crate::bridge::dispatch::{BridgeRequest, BridgeResponse};
-use crate::bridge::envelope::{PhysicalPlan, Priority, Request, Status};
+use crate::bridge::envelope::{ErrorCode, PhysicalPlan, Priority, Request, Status};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::engine::array::wal::ArrayPutCell;
 use crate::types::*;
@@ -662,4 +662,154 @@ fn slice_limit_zero_returns_no_rows_current_and_all_versions() {
             "limit=Some(0) must return no rows for {scope:?}"
         );
     }
+}
+
+#[test]
+fn slice_all_versions_bounded_limit_returns_earliest_across_prefixes() {
+    let mut h = Harness::new();
+    let s = schema_2d_f64("t6_bounded_av");
+    let aid = ArrayId::new(TenantId::new(1), "t6_bounded_av");
+    h.open(&aid, &s, 0xA8);
+    let at = |x: i64, y: i64, v: f64, sys: i64| ArrayPutCell {
+        system_from_ms: sys,
+        ..cell(x, y, v)
+    };
+    // Write versions in ascending system time across 4 prefixes, with the
+    // earliest timestamps on the highest Hilbert prefix and newest on prefix 0.
+    h.put(&aid, vec![at(12, 12, 10.0, 10)], 1);
+    h.put(&aid, vec![at(12, 12, 15.0, 15)], 2);
+    h.flush(&aid);
+    h.put(&aid, vec![at(8, 8, 20.0, 20)], 3);
+    h.put(&aid, vec![at(4, 4, 30.0, 30)], 4);
+    h.flush(&aid);
+    h.put(&aid, vec![at(0, 0, 50.0, 50)], 5);
+    h.put(&aid, vec![at(0, 0, 90.0, 90)], 6);
+
+    let slice = ArraySlice::new(vec![None, None]);
+    let r = h.send(ArrayOp::Slice {
+        array_id: aid.clone(),
+        slice_msgpack: zerompk::to_msgpack_vec(&slice).unwrap(),
+        attr_projection: vec![],
+        limit: Some(3),
+        cell_filter: None,
+        shard_bucket: None,
+        system_time: nodedb_types::SystemTimeScope::AllVersions,
+        valid_at_ms: None,
+        zone_msgpack: Vec::new(),
+        physical: false,
+    });
+    assert_eq!(
+        r.status,
+        Status::Ok,
+        "bounded all-versions slice failed: {r:?}"
+    );
+    let rows = decode_slice_rows(r.payload.as_ref());
+    let got: Vec<(i64, (i64, i64), f64)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["_ts_system"].as_i64().expect("_ts_system"),
+                row_coords(row),
+                row_v(row),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (10, (12, 12), 10.0),
+            (15, (12, 12), 15.0),
+            (20, (8, 8), 20.0),
+        ]
+    );
+}
+
+#[test]
+fn slice_all_versions_cell_filter_exclusions_do_not_consume_limit() {
+    let mut h = Harness::new();
+    let s = schema_2d_f64("t6_filter_av");
+    let aid = ArrayId::new(TenantId::new(1), "t6_filter_av");
+    h.open(&aid, &s, 0xA9);
+    let at = |x: i64, y: i64, v: f64, sur: u32, sys: i64| ArrayPutCell {
+        system_from_ms: sys,
+        ..cell_sur(x, y, v, sur)
+    };
+    h.put(&aid, vec![at(0, 0, 1.0, 1, 10)], 1);
+    h.put(&aid, vec![at(1, 1, 2.0, 2, 20)], 2);
+    h.flush(&aid);
+    h.put(&aid, vec![at(2, 2, 3.0, 3, 30)], 3);
+    h.put(&aid, vec![at(3, 3, 4.0, 4, 40)], 4);
+
+    let mut bm = SurrogateBitmap::new();
+    bm.insert(Surrogate(2));
+    bm.insert(Surrogate(4));
+
+    let slice = ArraySlice::new(vec![None, None]);
+    let r = h.send(ArrayOp::Slice {
+        array_id: aid.clone(),
+        slice_msgpack: zerompk::to_msgpack_vec(&slice).unwrap(),
+        attr_projection: vec![],
+        limit: Some(2),
+        cell_filter: Some(bm),
+        shard_bucket: None,
+        system_time: nodedb_types::SystemTimeScope::AllVersions,
+        valid_at_ms: None,
+        zone_msgpack: Vec::new(),
+        physical: false,
+    });
+    assert_eq!(
+        r.status,
+        Status::Ok,
+        "filtered bounded all-versions failed: {r:?}"
+    );
+    let rows = decode_slice_rows(r.payload.as_ref());
+    let got: Vec<(i64, f64)> = rows
+        .iter()
+        .map(|row| (row["_ts_system"].as_i64().expect("_ts_system"), row_v(row)))
+        .collect();
+    assert_eq!(got, vec![(20, 2.0), (40, 4.0)]);
+}
+
+#[test]
+fn slice_all_versions_unbounded_exceeding_scan_budget_returns_resources_exhausted() {
+    let mut h = Harness::new();
+    let s = schema_2d_f64("t6_budget_av");
+    let aid = ArrayId::new(TenantId::new(1), "t6_budget_av");
+    h.open(&aid, &s, 0xAA);
+    let at = |x: i64, y: i64, v: f64, sys: i64| ArrayPutCell {
+        system_from_ms: sys,
+        ..cell(x, y, v)
+    };
+    h.put(
+        &aid,
+        vec![
+            at(0, 0, 1.0, 10),
+            at(1, 1, 2.0, 20),
+            at(2, 2, 3.0, 30),
+            at(3, 3, 4.0, 40),
+        ],
+        1,
+    );
+    h.flush(&aid);
+    h.core.query_tuning.max_scan_result_bytes = 64;
+
+    let slice = ArraySlice::new(vec![None, None]);
+    let r = h.send(ArrayOp::Slice {
+        array_id: aid.clone(),
+        slice_msgpack: zerompk::to_msgpack_vec(&slice).unwrap(),
+        attr_projection: vec![],
+        limit: None,
+        cell_filter: None,
+        shard_bucket: None,
+        system_time: nodedb_types::SystemTimeScope::AllVersions,
+        valid_at_ms: None,
+        zone_msgpack: Vec::new(),
+        physical: false,
+    });
+    assert_eq!(r.status, Status::Error);
+    assert!(
+        matches!(r.error_code.as_deref(), Some(ErrorCode::ResourcesExhausted)),
+        "{:?}",
+        r.error_code
+    );
 }

@@ -279,10 +279,126 @@ fn parse_seq_round_trips() {
     assert_eq!(parse_segment_seq("garbage"), None);
 }
 
+#[test]
+fn all_versions_visit_prunes_out_of_region_prefixes() {
+    use crate::engine::array::engine::{ArrayEngine, ArrayEngineConfig};
+    use crate::engine::array::test_support::{aid, schema as engine_schema};
+    use crate::engine::array::wal::ArrayPutCell;
+    use crate::types::replay_stamp::ReplayStamp;
+    use nodedb_array::query::slice::{DimRange, Slice};
+    use nodedb_array::types::cell_value::value::CellValue;
+
+    let dir = TempDir::new().unwrap();
+    let mut e = ArrayEngine::new(ArrayEngineConfig::new(dir.path().to_path_buf())).unwrap();
+    e.open_array(aid(), engine_schema(), 0xA11).unwrap();
+    let mk = |x: i64, y: i64, v: i64, sys: i64| ArrayPutCell {
+        coord: vec![CoordValue::Int64(x), CoordValue::Int64(y)],
+        attrs: vec![CellValue::Int64(v)],
+        surrogate: nodedb_types::Surrogate::new((x * 10 + y + 1) as u32),
+        system_from_ms: sys,
+        valid_from_ms: 0,
+        valid_until_ms: i64::MAX,
+    };
+    // Two tiles in separate prefixes, each written across two segments.
+    e.put_cells(&aid(), 0, vec![mk(1, 1, 10, 100), mk(9, 9, 90, 100)], 1)
+        .unwrap();
+    e.flush(&aid(), ReplayStamp::through(1)).unwrap();
+    e.put_cells(&aid(), 0, vec![mk(1, 1, 20, 200), mk(9, 9, 95, 200)], 2)
+        .unwrap();
+    e.flush(&aid(), ReplayStamp::through(2)).unwrap();
+
+    let low = || Some(DimRange::new(DomainBound::Int64(0), DomainBound::Int64(3)));
+    let region = ArrayRegion::new(Slice::new(vec![low(), low()]), None);
+    let prepared = region.prepare();
+    let filter = AllVersionsFilter {
+        valid_at_ms: None,
+        region: Some(&prepared),
+        cell_filter: None,
+    };
+    let mut versions = Vec::new();
+    e.store(&aid())
+        .unwrap()
+        .visit_shard_versions_all::<nodedb_array::ArrayError>(None, &filter, |v| {
+            versions.push((v.1, v.2));
+            Ok(None)
+        })
+        .unwrap();
+    versions.sort_by_key(|(_, sys)| *sys);
+    assert_eq!(
+        versions,
+        vec![
+            (vec![CoordValue::Int64(1), CoordValue::Int64(1)], 100),
+            (vec![CoordValue::Int64(1), CoordValue::Int64(1)], 200),
+        ]
+    );
+}
+
 impl ArrayStore {
     // Test-only helper that doesn't bump the counter so we can
     // observe the next id without consuming it.
     fn allocate_segment_id_peek(&self) -> String {
         format!("{:010}.ndas", self.next_segment_seq)
     }
+}
+
+/// The tile outside the region holds a damaged block. A visit that reads it
+/// fails, so a visit that succeeds did not read it.
+#[test]
+fn all_versions_visit_does_not_read_a_tile_outside_the_region() {
+    use crate::engine::array::engine::{ArrayEngine, ArrayEngineConfig};
+    use crate::engine::array::test_support::{aid, put_one, schema as engine_schema};
+    use crate::types::replay_stamp::ReplayStamp;
+    use nodedb_array::query::slice::{DimRange, Slice};
+
+    let dir = TempDir::new().unwrap();
+    let mut e = ArrayEngine::new(ArrayEngineConfig::new(dir.path().to_path_buf())).unwrap();
+    e.open_array(aid(), engine_schema(), 0xA11).unwrap();
+    put_one(&mut e, 1, 1, 10, 1);
+    put_one(&mut e, 9, 9, 90, 2);
+    e.flush(&aid(), ReplayStamp::through(2)).unwrap();
+
+    let store = e.store(&aid()).unwrap();
+    let (id, handle) = store.segments.iter().next().unwrap();
+    let far = DomainBound::Int64(9);
+    let offset = handle
+        .reader()
+        .tiles()
+        .iter()
+        .find(|t| t.mbr.dim_mins[0] == far)
+        .expect("the tile of the far cell")
+        .offset as usize;
+    let copy = dir.path().join("damaged");
+    std::fs::create_dir_all(&copy).unwrap();
+    for entry in std::fs::read_dir(&store.root).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
+    }
+    let segment = copy.join(id);
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[offset..offset + 16]
+        .iter_mut()
+        .for_each(|b| *b ^= 0xFF);
+    std::fs::write(&segment, bytes).unwrap();
+    let damaged = ArrayStore::open(copy, engine_schema(), 0xA11, None).unwrap();
+
+    let low = || Some(DimRange::new(DomainBound::Int64(0), DomainBound::Int64(3)));
+    let near = ArrayRegion::new(Slice::new(vec![low(), low()]), None);
+    let visit = |region: &ArrayRegion| {
+        let prepared = region.prepare();
+        let filter = AllVersionsFilter {
+            valid_at_ms: None,
+            region: Some(&prepared),
+            cell_filter: None,
+        };
+        let mut seen = 0;
+        damaged
+            .visit_shard_versions_all::<nodedb_array::ArrayError>(None, &filter, |_| {
+                seen += 1;
+                Ok(None)
+            })
+            .map(|()| seen)
+    };
+    assert_eq!(visit(&near).unwrap(), 1);
+    let whole = ArrayRegion::new(Slice::new(vec![None, None]), None);
+    assert!(visit(&whole).is_err(), "the damaged tile must not decode");
 }
