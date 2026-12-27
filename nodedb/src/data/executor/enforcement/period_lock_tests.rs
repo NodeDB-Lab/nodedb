@@ -432,3 +432,26 @@ fn calvin_slice_skips_reference_row_read_and_refuses_unknown_period() {
         .expect_err("unmapped period must be refused");
     assert!(matches!(err, ErrorCode::PeriodLocked { .. }));
 }
+
+/// An integer period reads as its text. A type that holds no period key is
+/// refused, and NULL names no period.
+#[test]
+fn a_period_key_is_text_or_an_integer() {
+    let read = |value: nodedb_types::Value| {
+        let doc = nodedb_types::Value::Object(std::collections::HashMap::from([(
+            "period".to_string(),
+            value,
+        )]));
+        let bytes = nodedb_types::value_to_msgpack(&doc).expect("encode");
+        extract_field_string_for(&bytes, None, "period", "test document")
+    };
+    assert_eq!(
+        read(nodedb_types::Value::Integer(202601)).expect("integer"),
+        Some("202601".to_string())
+    );
+    assert_eq!(read(nodedb_types::Value::Null).expect("null"), None);
+    assert!(matches!(
+        read(nodedb_types::Value::Bool(true)),
+        Err(ErrorCode::DataException { .. })
+    ));
+}

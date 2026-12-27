@@ -20,6 +20,7 @@
 use crate::control::server::shared::ddl::neutral::rewrite_propose::rewrite_collection;
 use nodedb_sql::parser::preprocess::lex::keyword_position_outside_literals;
 use nodedb_types::DatabaseId;
+use nodedb_types::columnar::ColumnType;
 
 use crate::control::security::catalog::PeriodLockDef;
 use crate::control::security::identity::AuthenticatedIdentity;
@@ -111,6 +112,7 @@ pub async fn add_period_lock(
         .ok_or_else(|| err("42P01", format!("collection '{name}' not found")))?;
 
     rewrite_collection(state, &coll, |coll| {
+        check_period_column_type(&coll.fields, &def.period_column)?;
         coll.period_lock = Some(def);
         Ok(Vec::new())
     })
@@ -130,6 +132,39 @@ pub async fn add_period_lock(
         command: "ALTER COLLECTION".to_string(),
         rows_affected: None,
     }])
+}
+
+/// Refuse a period column whose declared type holds no period key. The lock
+/// reads the key as text or an integer, so it refuses every write of a row
+/// that holds another type. An undeclared column is judged on each write.
+fn check_period_column_type(
+    fields: &[(String, String)],
+    period_column: &str,
+) -> Result<(), DdlError> {
+    let Some((_, declared)) = fields
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(period_column))
+    else {
+        return Ok(());
+    };
+    // The stored type text can carry a typmod and modifiers after the name.
+    match ColumnType::from_declared_type(declared) {
+        Some(
+            ColumnType::String
+            | ColumnType::Int64
+            | ColumnType::Uuid
+            | ColumnType::Ulid
+            | ColumnType::Regex,
+        )
+        | None => Ok(()),
+        Some(column_type) => Err(err(
+            "42804",
+            format!(
+                "period column '{period_column}' has type {column_type}; \
+                 ADD PERIOD LOCK requires a text or integer column"
+            ),
+        )),
+    }
 }
 
 /// Handle `ALTER COLLECTION x DROP PERIOD LOCK`.
@@ -242,5 +277,20 @@ mod tests {
         let upper = "ALTER COLLECTION INVOICES ADD PERIOD LOCK ON POSTING_DATE \
                      REFERENCES PERIODS(P) STATUS S ALLOW WRITE WHEN ACCOUNTING IN ('OPEN')";
         assert_eq!(super::parse_allowed_statuses(upper).unwrap(), vec!["OPEN"]);
+    }
+
+    #[test]
+    fn a_period_column_must_hold_a_text_or_integer_key() {
+        let check = |declared: &str| {
+            let fields = [("period".to_string(), declared.to_string())];
+            super::check_period_column_type(&fields, "period")
+        };
+        for admitted in ["TEXT", "INT", "TEXT NOT NULL", "UUID"] {
+            assert!(check(admitted).is_ok(), "{admitted}");
+        }
+        for refused in ["TIMESTAMP", "DECIMAL(10, 2) NOT NULL", "BOOL", "VECTOR(3)"] {
+            assert_eq!(check(refused).unwrap_err().sqlstate, "42804", "{refused}");
+        }
+        assert!(super::check_period_column_type(&[], "period").is_ok());
     }
 }
