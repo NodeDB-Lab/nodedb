@@ -133,3 +133,50 @@ async fn create_index_batches_ready_record_and_owner() {
 
     cluster.shutdown().await;
 }
+
+/// A partial index whose predicate does not parse is refused. Without the
+/// predicate the index would hold every row.
+#[tokio::test]
+async fn create_index_refuses_a_predicate_that_does_not_parse() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let wal = std::sync::Arc::new(
+        WalManager::open_for_testing(&dir.path().join("idx-predicate.wal")).expect("wal"),
+    );
+    let (dispatcher, _data_sides) = Dispatcher::new(1, 1);
+    let state = SharedState::new(dispatcher, wal).expect("state");
+    let identity = AuthenticatedIdentity::new_internal_service(
+        1,
+        "owner",
+        TenantId::new(1),
+        vec![Role::ReadWrite],
+        false,
+        None,
+        DatabaseSet::All,
+    );
+    state
+        .credentials
+        .catalog()
+        .put_collection(
+            DatabaseId::DEFAULT,
+            &StoredCollection::stamped_for_test(1, "docs", "owner"),
+        )
+        .expect("put collection");
+    let err = create_index(
+        &state,
+        &identity,
+        &CreateIndexRequest {
+            is_unique: false,
+            index_name_opt: None,
+            collection: "docs",
+            field: "v",
+            case_insensitive: false,
+            where_condition: Some("(status = 'active'"),
+            database_id: DatabaseId::DEFAULT,
+            if_not_exists: false,
+        },
+    )
+    .await
+    .expect_err("a predicate that does not parse must be refused");
+    assert_eq!(err.sqlstate, "0A000", "{err:?}");
+    assert!(err.message.contains("status = 'active'"), "{err:?}");
+}

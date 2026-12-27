@@ -147,6 +147,12 @@ pub async fn create_index(
     };
 
     let where_condition = where_condition.map(str::to_string);
+    // A predicate the index cannot evaluate would index every row.
+    if let Some(text) = where_condition.as_deref()
+        && crate::engine::document::predicate::IndexPredicate::parse(text).is_none()
+    {
+        return Err(err("0A000", format!("unsupported index predicate: {text}")));
+    }
     let tenant_id = identity.tenant_id;
 
     // Verify collection exists, capture it, and check CREATE permission.

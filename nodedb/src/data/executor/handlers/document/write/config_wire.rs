@@ -50,7 +50,10 @@ impl WireConfigFields {
         let check_constraints =
             CompiledCheckConstraint::compile_all(&enforcement.check_constraints);
         Self {
-            index_paths: index_paths.iter().map(IndexPath::from_registered).collect(),
+            index_paths: index_paths
+                .iter()
+                .filter_map(IndexPath::from_registered)
+                .collect(),
             crdt_enabled,
             storage_mode,
             enforcement,

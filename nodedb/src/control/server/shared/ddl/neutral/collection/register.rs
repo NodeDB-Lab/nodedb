@@ -304,7 +304,7 @@ pub(crate) fn build_doc_config_from_stored<S: CollectionSource + ?Sized>(
         check_constraints,
         index_paths: indexes
             .iter()
-            .map(crate::engine::document::store::IndexPath::from_registered)
+            .filter_map(crate::engine::document::store::IndexPath::from_registered)
             .collect(),
         crdt_enabled,
         storage_mode,
