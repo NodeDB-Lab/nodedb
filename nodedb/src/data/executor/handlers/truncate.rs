@@ -196,7 +196,7 @@ impl CoreLoop {
 
     /// The refusal of a TRUNCATE that stopped part-way. The rows removed so
     /// far stay removed, so their text leaves the inverted index in one batch
-    /// before the refusal answers. The refusal keeps `code`, so the client
+    /// and the cached aggregates go before the refusal answers. The refusal keeps `code`, so the client
     /// sees the SQLSTATE of what stopped the TRUNCATE.
     ///
     /// A failure of the text removal leaves the inverted index holding text
@@ -211,6 +211,10 @@ impl CoreLoop {
     ) -> Response {
         let (task, collection) = (scope.task, scope.collection);
         let database_id = task.request.database_id.as_u64();
+        // A cached aggregate still counts the removed rows.
+        if !removed.is_empty() {
+            self.invalidate_aggregate_cache_for_collection(database_id, scope.tid, collection);
+        }
         if self.removal_touches_text(database_id, scope.tid, collection)
             && let Err(e) = self.inverted.remove_documents(
                 database_id,
