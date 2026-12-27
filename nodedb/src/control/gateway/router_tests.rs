@@ -259,3 +259,40 @@ fn transaction_meta_ops_are_rejected() {
         }
     }
 }
+
+/// The decision pass of the edge `src -> dst`.
+fn edge_decision(src: &str) -> PhysicalPlan {
+    use nodedb_physical::physical_plan::{EdgePrecondition, GraphOp};
+    PhysicalPlan::Graph(GraphOp::ResolveEdgeDelete(Box::new(GraphOp::EdgeDelete {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "g"),
+        src_id: src.into(),
+        label: "knows".into(),
+        dst_id: "dst".into(),
+        edge_id: String::new(),
+        src_surrogate: nodedb_types::Surrogate::new(1),
+        dst_surrogate: nodedb_types::Surrogate::new(2),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+        precondition: EdgePrecondition::Unconditional,
+    })))
+}
+
+#[test]
+fn an_edge_decision_goes_to_the_home_of_its_source() {
+    let table = two_node_table();
+    for src in ["a", "b", "c", "d"] {
+        for routing in [None, Some(&table)] {
+            let routes = route_plan(
+                edge_decision(src),
+                1,
+                routing,
+                DatabaseId::DEFAULT,
+                |_| PartitionStrategy::CollectionHomed,
+                &crate::control::gateway::UnwiredKeyExtractor,
+            )
+            .expect("route");
+            let homes: Vec<u32> = routes.iter().map(|route| route.vshard_id).collect();
+            assert_eq!(homes, [VShardId::from_key(src.as_bytes()).as_u32()]);
+        }
+    }
+    assert!(runs_on_route_vshard(&edge_decision("a")));
+}

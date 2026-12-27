@@ -395,8 +395,7 @@ impl LocalPlanExecutor {
         }
         // The stream fans across every core, so it cannot serve a plan that
         // must run on one owning core.
-        if req.vshard_id.is_some() || crate::control::gateway::router::is_task_vshard_scoped(&plan)
-        {
+        if req.vshard_id.is_some() || crate::control::gateway::router::runs_on_route_vshard(&plan) {
             return Some(TypedClusterError::Internal {
                 code: PLAN_DECODE_FAILED,
                 message: "vShard-scoped plans do not support streaming RPC".into(),

@@ -112,6 +112,7 @@ mod emergency_lockdown_cluster;
 mod gateway_execute;
 mod gateway_hung_node_budget;
 mod gather_join_in_txn_occ;
+mod graph_governed_edge_delete_on_non_replica;
 mod graph_index_edges_replicate_to_followers;
 mod graph_live_cut_calvin_stamps;
 mod graph_match_ryow_cross_node;
