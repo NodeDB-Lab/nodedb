@@ -194,9 +194,13 @@ impl CoreLoop {
             && rls_filters.is_empty()
             && filters.is_empty()
             && having.is_empty()
+            && sort_keys.is_empty()
+            && sub_group_by.is_empty()
             && aggregates.len() == 1
             && aggregates[0].expr.is_none()
             && aggregates[0].function == "count"
+            // The index counts rows. `COUNT(column)` skips a NULL.
+            && aggregates[0].field == "*"
             && let Some(field) = group_by[0].field.as_deref()
         {
             let out_name = group_by[0].output_name.as_str();
