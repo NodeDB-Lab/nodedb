@@ -88,3 +88,21 @@ fn an_absent_key_ends_the_destinations_version() {
         KeyRestore::SetAgain { at: 500 }
     );
 }
+
+/// A destination at the backup's newest ordinal with the other state, live
+/// against deleted, is set again.
+#[test]
+fn a_destination_at_the_same_ordinal_with_another_state_is_set_again() {
+    assert_eq!(
+        plan_key(&spans(), Some(20), false, 500, 300),
+        KeyRestore::SetAgain { at: 500 }
+    );
+    let ended = [BackedUpSpan {
+        sys_from: 10,
+        sys_to: Some(20),
+    }];
+    assert_eq!(
+        plan_key(&ended, Some(20), true, 500, 300),
+        KeyRestore::SetAgain { at: 500 }
+    );
+}

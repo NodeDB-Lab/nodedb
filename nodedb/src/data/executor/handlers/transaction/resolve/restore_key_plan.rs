@@ -70,7 +70,7 @@ pub(super) fn plan_key(
     }
     let backup_newest = newest.sys_to.unwrap_or(newest.sys_from);
     let backup_live = newest.sys_to.is_none();
-    if dest == backup_newest || (!backup_live && !dest_live) {
+    if (dest == backup_newest && dest_live == backup_live) || (!backup_live && !dest_live) {
         return KeyRestore::Keep;
     }
     KeyRestore::SetAgain {
