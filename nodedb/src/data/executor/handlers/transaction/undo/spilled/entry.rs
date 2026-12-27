@@ -137,12 +137,18 @@ pub(in crate::data::executor) enum SpilledUndo {
     SpatialSridFix {
         key: SpatialIndexKey,
     },
+    SpatialEndedInsert {
+        key: SpatialIndexKey,
+        entry_id: u64,
+        sys_to: i64,
+    },
     SpatialDelete {
         key: SpatialIndexKey,
         entry_id: u64,
         bbox: BoundingBox,
         document_id: String,
         srid: crate::engine::spatial::TreeSrid,
+        sys_from: i64,
         sys_to: i64,
     },
     EdgeWrite(Box<EdgeWriteUndo>),

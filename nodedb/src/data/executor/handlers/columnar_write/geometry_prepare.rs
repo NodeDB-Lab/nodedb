@@ -15,7 +15,7 @@ use crate::engine::spatial::{RTree, RTreeEntry, TreeSrid};
 
 use super::geometry_index::{GeometryIndexDelta, cell_geometry};
 
-pub(super) struct PreparedGeometryRow {
+pub(in crate::data::executor) struct PreparedGeometryRow {
     document_id: String,
     cells: Vec<PreparedGeometryCell>,
 }
@@ -44,7 +44,7 @@ impl CoreLoop {
     }
 
     /// Resolve geometry and check batch SRIDs before changing source rows.
-    pub(super) fn prepare_columnar_geometry<'a>(
+    pub(in crate::data::executor) fn prepare_columnar_geometry<'a>(
         &self,
         task: &ExecutionTask,
         schema: &ColumnarSchema,
@@ -115,16 +115,22 @@ impl CoreLoop {
     }
 
     /// Publish checked projections, retaining row order for reverse-order undo.
-    pub(super) fn publish_columnar_geometry(
+    ///
+    /// Every version ends the row's prior live entry at its `sys_from`, as the
+    /// columnar engine ends the row its key binds. An open version
+    /// (`sys_to: None`) then becomes the live entry. An ended version
+    /// (`sys_to: Some(end)`) joins the tree's history over `[sys_from, end)`.
+    /// No cut sees an empty interval, so such a version adds no entry.
+    pub(in crate::data::executor) fn publish_columnar_geometry(
         &mut self,
         task: &ExecutionTask,
         collection: &str,
-        rows: Vec<(PreparedGeometryRow, i64)>,
+        rows: Vec<(PreparedGeometryRow, i64, Option<i64>)>,
     ) -> Vec<GeometryIndexDelta> {
         let db = task.request.database_id;
         let tenant = task.request.tenant_id;
         let mut deltas = Vec::with_capacity(rows.len());
-        for (row, sys_from) in rows {
+        for (row, sys_from, sys_to) in rows {
             let mut delta = GeometryIndexDelta::default();
             let entry_id = SpatialEntryId::from_user_id(&row.document_id);
             delta.removed.extend(self.remove_document_spatial_indexes(
@@ -134,6 +140,10 @@ impl CoreLoop {
                 entry_id,
                 sys_from,
             ));
+            if sys_to.is_some_and(|end| end <= sys_from) {
+                deltas.push(delta);
+                continue;
+            }
             for cell in row.cells {
                 let key = (db, tenant, collection.to_string(), cell.field.clone());
                 let memory = nodedb_mem::ScopedMemory::new(
@@ -152,6 +162,17 @@ impl CoreLoop {
                 if !tree.srid_fixed() {
                     *tree = RTree::new(memory, cell.srid);
                     delta.fixed.push(key.clone());
+                }
+                if let Some(end) = sys_to {
+                    tree.push_ended(nodedb_spatial::rtree::EndedEntry {
+                        entry_id: entry_id.as_u64(),
+                        document_id: row.document_id.clone(),
+                        bbox: cell.bbox,
+                        sys_from,
+                        sys_to: end,
+                    });
+                    delta.ended.push((key, entry_id.as_u64(), end));
+                    continue;
                 }
                 tree.insert_at(
                     RTreeEntry {

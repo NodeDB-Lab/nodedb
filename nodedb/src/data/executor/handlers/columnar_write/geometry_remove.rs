@@ -23,6 +23,8 @@ pub(in crate::data::executor) struct RemovedSpatialEntry {
     pub document_id: String,
     /// The SRID of the tree the entry left.
     pub srid: crate::engine::spatial::TreeSrid,
+    /// The system-time ordinal the entry started at.
+    pub sys_from: i64,
     /// The system-time ordinal the entry ended at.
     pub sys_to: i64,
 }
@@ -36,6 +38,7 @@ impl RemovedSpatialEntry {
             bbox: self.bbox,
             document_id: self.document_id,
             srid: self.srid,
+            sys_from: self.sys_from,
             sys_to: self.sys_to,
         }
     }

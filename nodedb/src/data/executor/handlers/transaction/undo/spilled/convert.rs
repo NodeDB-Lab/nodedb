@@ -123,12 +123,22 @@ impl TryFrom<UndoEntry> for SpilledUndo {
             },
             UndoEntry::SpatialInsert { key, entry_id } => Self::SpatialInsert { key, entry_id },
             UndoEntry::SpatialSridFix { key } => Self::SpatialSridFix { key },
+            UndoEntry::SpatialEndedInsert {
+                key,
+                entry_id,
+                sys_to,
+            } => Self::SpatialEndedInsert {
+                key,
+                entry_id,
+                sys_to,
+            },
             UndoEntry::SpatialDelete {
                 key,
                 entry_id,
                 bbox,
                 document_id,
                 srid,
+                sys_from,
                 sys_to,
             } => Self::SpatialDelete {
                 key,
@@ -136,6 +146,7 @@ impl TryFrom<UndoEntry> for SpilledUndo {
                 bbox,
                 document_id,
                 srid,
+                sys_from,
                 sys_to,
             },
             UndoEntry::EdgeWrite(undo) => Self::EdgeWrite(undo),

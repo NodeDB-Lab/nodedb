@@ -77,9 +77,9 @@ impl SpilledUndo {
             Self::VectorCollectionCreated { index_key }
             | Self::DisplacedVector { index_key, .. } => index_key.2.len(),
             Self::EndedMultiVector { members, ended, .. } => 4 * (members.len() + ended.len()),
-            Self::SpatialInsert { key, .. } | Self::SpatialSridFix { key } => {
-                key.2.len() + key.3.len()
-            }
+            Self::SpatialInsert { key, .. }
+            | Self::SpatialEndedInsert { key, .. }
+            | Self::SpatialSridFix { key } => key.2.len() + key.3.len(),
             Self::SpatialDelete {
                 key, document_id, ..
             } => key.2.len() + key.3.len() + document_id.len(),
@@ -182,7 +182,10 @@ impl SpilledUndo {
             Self::SpatialRow(undo) => {
                 undo.key.2.len()
                     + undo.key.3.len()
-                    + undo.prior_entry.as_ref().map_or(0, |(_, id, _)| id.len())
+                    + undo
+                        .prior_entry
+                        .as_ref()
+                        .map_or(0, |entry| entry.document_id.len())
             }
             Self::FtsDocument(undo) => {
                 undo.collection.len()

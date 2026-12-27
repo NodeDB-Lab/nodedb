@@ -25,9 +25,7 @@ use super::core_loop::CoreLoop;
 use super::wal_replay_columnar_truncate::TruncateFloors;
 use crate::bridge::envelope::{ErrorCode, PhysicalPlan};
 use crate::data::executor::handlers::columnar_write::restore_ingest::schema_row_values;
-use crate::data::executor::handlers::columnar_write::{
-    ColumnarSearchRow, ColumnarSearchTarget, row_values_to_object,
-};
+use crate::data::executor::handlers::columnar_write::{ColumnarSearchRow, ColumnarSearchTarget};
 use crate::data::executor::handlers::transaction::undo::UndoEntry;
 use crate::data::executor::ingest_valid_time::{IngestTemporal, RowOrigin};
 use crate::data::executor::task::ExecutionTask;
@@ -226,6 +224,16 @@ impl CoreLoop {
             self.observe_bitemporal_ordinal(version.sys_to.unwrap_or(version.sys_from));
             rows.push(values);
         }
+        // The geometry of every version is resolved and its SRID checked
+        // before the install changes a row.
+        let prepared = self
+            .prepare_columnar_geometry(
+                task,
+                &schema,
+                collection,
+                rows.iter().map(|values| Some(values.as_slice())),
+            )
+            .map_err(ErrorCode::from)?;
         if recording {
             let row_count_before = self
                 .columnar_engines
@@ -275,20 +283,19 @@ impl CoreLoop {
                     )
                 })?;
         }
-        // Only the open version is current: it alone enters the geometry
-        // index.
-        let current: Vec<Value> = rows
-            .iter()
+        // Every version enters the geometry index over its own interval, so a
+        // spatial read at a past cut finds the version a plain scan does.
+        let geometry_rows = prepared
+            .into_iter()
             .zip(&redo.versions)
-            .filter(|(_, version)| version.sys_to.is_none())
-            .map(|(values, _)| row_values_to_object(&schema, values))
+            .filter_map(|(row, version)| Some((row?, version.sys_from, version.sys_to)))
             .collect();
-        let delta = self
-            .index_columnar_geometry_columns(task, &schema, collection, &current)
-            .map_err(ErrorCode::from)?;
+        let deltas = self.publish_columnar_geometry(task, collection, geometry_rows);
         if recording {
             let mut undo = Vec::new();
-            Self::push_geometry_index_undo(&mut undo, delta);
+            for delta in deltas {
+                Self::push_geometry_index_undo(&mut undo, delta);
+            }
             self.record_redo_undo(undo);
         }
         if self.columnar_needs_search_index(key.0.as_u64(), key.1.as_u64(), collection, &schema) {

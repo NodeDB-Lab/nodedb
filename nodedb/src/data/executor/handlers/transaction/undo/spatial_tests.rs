@@ -83,6 +83,7 @@ fn spatial_delete_undo_reinserts_entry_with_bbox() {
             srid: nodedb_types::geometry::Srid::new(32648).expect("srid"),
             space: nodedb_types::BboxSpace::Planar,
         },
+        sys_from: nodedb_spatial::rtree::UNVERSIONED,
         sys_to: nodedb_spatial::rtree::UNVERSIONED,
     };
     core.apply_undo_spatial(0, undo).unwrap();

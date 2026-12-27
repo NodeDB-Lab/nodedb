@@ -70,6 +70,7 @@ impl CoreLoop {
                 Ok(())
             }
             UndoEntry::SpatialInsert { .. }
+            | UndoEntry::SpatialEndedInsert { .. }
             | UndoEntry::SpatialDelete { .. }
             | UndoEntry::SpatialSridFix { .. } => self.apply_undo_spatial(entry_index, entry),
             UndoEntry::EdgeWrite(undo) => self.apply_undo_edge_write(entry_index, *undo),

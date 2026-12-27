@@ -61,12 +61,23 @@ impl CoreLoop {
                     .remove(&(key.0, key.1, key.2, key.3, entry_id));
                 Ok(())
             }
+            UndoEntry::SpatialEndedInsert {
+                key,
+                entry_id,
+                sys_to,
+            } => {
+                if let Some(rtree) = self.spatial_indexes.get_mut(&key) {
+                    rtree.forget_ended(entry_id, sys_to);
+                }
+                Ok(())
+            }
             UndoEntry::SpatialDelete {
                 key,
                 entry_id,
                 bbox,
                 document_id,
                 srid,
+                sys_from,
                 sys_to,
             } => {
                 // Reverse a forward spatial removal: re-insert the entry with
@@ -98,7 +109,7 @@ impl CoreLoop {
                 })?;
                 // The entry the forward removal ended at `sys_to` leaves
                 // the history and is live from its start again.
-                rtree.restore_ended(entry_id, bbox, sys_to);
+                rtree.reverse_end(entry_id, bbox, sys_from, sys_to);
                 self.spatial_doc_map
                     .insert((key.0, key.1, key.2, key.3, entry_id), document_id);
                 Ok(())
