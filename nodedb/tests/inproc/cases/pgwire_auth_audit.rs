@@ -201,9 +201,11 @@ async fn recent_audit_entries_merges_flushed_and_buffered() {
         "entries must be unique and ascending: {seqs:?}"
     );
 
-    // The limit applies after the filter and keeps the newest match.
+    // The limit applies after the filter and keeps the newest match. A
+    // background task also records one `PrivilegeChange` row per user change,
+    // at any time after the statement, so the filter names the statement's row.
     let newest = state
-        .recent_audit_entries(1, |e| e.event == AuditEvent::PrivilegeChange)
+        .recent_audit_entries(1, |e| e.detail.starts_with("created user"))
         .unwrap();
     assert_eq!(newest.len(), 1);
     assert!(
