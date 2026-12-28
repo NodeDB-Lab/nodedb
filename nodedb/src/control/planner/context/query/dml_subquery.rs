@@ -106,6 +106,7 @@ impl QueryContext {
             )?;
 
             let key_columns = selection.key_columns.clone();
+            let residual_filters = selection.residual_filters.clone();
             let (is_crdt, is_shadowed_clone) =
                 collection_write_flags(&state, database_id, tenant_id, slot.collection)?;
             let matched = self
@@ -126,6 +127,8 @@ impl QueryContext {
                 matched,
                 slot.supports_point_keys && (is_crdt || is_shadowed_clone),
             )?;
+            // Recheck subquery-free conjuncts atomically at write time.
+            slot.filters.extend(residual_filters);
         }
         Ok(true)
     }
@@ -185,7 +188,11 @@ impl QueryContext {
         tenant_id: TenantId,
         version_set: &mut DescriptorVersionSet,
     ) -> crate::Result<Vec<Vec<SqlValue>>> {
-        let DmlSelectionQuery { query, key_columns } = selection;
+        let DmlSelectionQuery {
+            query,
+            key_columns,
+            residual_filters: _,
+        } = selection;
         let sel_plan = *query;
         let schema_catalog = crate::control::planner::catalog_adapter::OriginCatalog::new(
             Arc::clone(&self.catalog_inputs.credentials),

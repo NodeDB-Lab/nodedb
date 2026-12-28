@@ -150,6 +150,7 @@ fn unresolved_dml_selection_fails_closed_on_execute_conversion() {
             volatile: false,
         }),
         key_columns: vec!["id".into()],
+        residual_filters: Vec::new(),
     };
     let plan = nodedb_sql::types::SqlPlan::Update {
         collection: "users".into(),
