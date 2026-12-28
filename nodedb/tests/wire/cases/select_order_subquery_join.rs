@@ -172,12 +172,36 @@ async fn join_renamed_columns_with_order_by_and_derived_star() {
         ]
     );
 
-    // #736: derived SELECT * over join with WHERE, ORDER BY, LIMIT, aggregate,
-    // and duplicate bare column `id` (left side `o.id` wins).
-    let where_rows = srv
-        .query_rows(
+    // Ambiguous bare `id` across both joined tables is refused with 42702.
+    let ambig = srv
+        .exec(
             "SELECT id, total, name FROM \
              (SELECT * FROM t3_ord o JOIN t3_cust c ON c.id = o.cust_id) t \
+             WHERE total = 20",
+        )
+        .await
+        .expect_err("ambiguous bare id in derived star must fail with 42702");
+    assert!(
+        ambig.contains("42702"),
+        "expected 42702 for ambiguous id, got {ambig}"
+    );
+
+    // #736: derived SELECT * over join with distinct column names (`ckey`/`cname`)
+    // supports WHERE, ORDER BY, LIMIT, and aggregates in the outer query.
+    srv.exec(
+        "CREATE COLLECTION t3_cust_k (ckey TEXT PRIMARY KEY, cname TEXT) \
+         WITH (engine='document_strict')",
+    )
+    .await
+    .expect("create t3_cust_k");
+    srv.exec("INSERT INTO t3_cust_k (ckey, cname) VALUES ('c1', 'ann'), ('c2', 'bob')")
+        .await
+        .expect("insert t3_cust_k");
+
+    let where_rows = srv
+        .query_rows(
+            "SELECT id, total, cname FROM \
+             (SELECT * FROM t3_ord o JOIN t3_cust_k c ON c.ckey = o.cust_id) t \
              WHERE total = 20",
         )
         .await
@@ -186,8 +210,8 @@ async fn join_renamed_columns_with_order_by_and_derived_star() {
 
     let order_rows = srv
         .query_rows(
-            "SELECT id, total, name FROM \
-             (SELECT * FROM t3_ord o JOIN t3_cust c ON c.id = o.cust_id) t \
+            "SELECT id, total, cname FROM \
+             (SELECT * FROM t3_ord o JOIN t3_cust_k c ON c.ckey = o.cust_id) t \
              ORDER BY total DESC LIMIT 2",
         )
         .await
@@ -200,7 +224,7 @@ async fn join_renamed_columns_with_order_by_and_derived_star() {
     let sum_rows = srv
         .query_rows(
             "SELECT sum(total) FROM \
-             (SELECT * FROM t3_ord o JOIN t3_cust c ON c.id = o.cust_id) t",
+             (SELECT * FROM t3_ord o JOIN t3_cust_k c ON c.ckey = o.cust_id) t",
         )
         .await
         .expect("derived star sum");
