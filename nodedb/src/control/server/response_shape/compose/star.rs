@@ -59,6 +59,7 @@ pub(in crate::control::server::response_shape) fn expanded_star_columns(
                     if !super::kernel::is_hidden_row_key(key)
                         && span.reach.reaches(key)
                         && !covered.contains(key.as_str())
+                        && !schema.star.computed_keys.contains(key)
                     {
                         covered.insert(Cow::Borrowed(key.as_str()));
                         lookup_keys.push(key.clone());

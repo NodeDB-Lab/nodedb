@@ -42,6 +42,56 @@ use super::array_slice::shape_array_slice;
 use super::graph_rag::shape_graph_rag;
 use super::kernel::{empty_shaped, shape_decoded_rows, single_result_row};
 
+/// Translator-injected metadata keys for a search plan, empty for all other plans.
+fn search_injected_keys(plan: &crate::bridge::envelope::PhysicalPlan) -> &'static [&'static str] {
+    use crate::bridge::envelope::PhysicalPlan;
+    use nodedb_physical::physical_plan::{QueryOp, TextOp, VectorOp};
+
+    match plan {
+        PhysicalPlan::Vector(
+            VectorOp::Search { .. }
+            | VectorOp::MultiSearch { .. }
+            | VectorOp::SparseSearch { .. }
+            | VectorOp::MultiVectorScoreSearch { .. },
+        ) => &["_surrogate", "distance"],
+        PhysicalPlan::Text(TextOp::Search { .. } | TextOp::PhraseSearch { .. }) => {
+            &["_surrogate", "score", "fuzzy"]
+        }
+        PhysicalPlan::Text(TextOp::HybridSearch { .. } | TextOp::HybridSearchTriple { .. }) => {
+            &["_surrogate", "rrf_score", "score", "distance", "fuzzy"]
+        }
+        PhysicalPlan::Query(QueryOp::Exchange(op)) => search_injected_keys(&op.child),
+        PhysicalPlan::Query(QueryOp::PostProcess { input, .. }) => search_injected_keys(input),
+        _ => &[],
+    }
+}
+
+/// For star projections over search plans, hide translator-injected keys
+/// unless the schema explicitly declares or projects a column with that name.
+fn with_search_injected_keys(
+    plan: &crate::bridge::envelope::PhysicalPlan,
+    projection: Option<&OutputSchema>,
+) -> Option<OutputSchema> {
+    let schema = projection.filter(|s| s.is_star)?;
+    let injected = search_injected_keys(plan);
+    if injected.is_empty() {
+        return None;
+    }
+    let mut cloned = schema.clone();
+    let mut changed = false;
+    for &key in injected {
+        let declared = schema
+            .columns
+            .iter()
+            .any(|c| c.display_name == key || c.lookup_key == key);
+        if !declared && !cloned.star.computed_keys.iter().any(|k| k == key) {
+            cloned.star.computed_keys.push(key.to_string());
+            changed = true;
+        }
+    }
+    changed.then_some(cloned)
+}
+
 /// Outcome of materialized response shaping.
 ///
 /// Row-producing plan kinds (`SingleDocument`, `MultiRow`, `ReturningRows`,
@@ -106,11 +156,12 @@ pub async fn shape_response_materialized(
     )?;
     let translated =
         translate_search_response(&wrapped, plan, state, database_id, tenant_id).await?;
+    let adjusted_projection = with_search_injected_keys(plan, projection);
     shape_translated(
         &translated,
         plan_kind,
         describe_row_context(plan),
-        projection,
+        adjusted_projection.as_ref().or(projection),
         redaction,
         sequences.map(|s| s as &dyn SequenceAccess),
         &crate::control::crs_context::crs_set_for(state),

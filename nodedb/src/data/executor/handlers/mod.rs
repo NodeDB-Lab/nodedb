@@ -141,6 +141,7 @@ pub mod vector_search;
 mod vector_search_ann;
 mod vector_search_body;
 mod vector_search_exec;
+mod vector_search_nulls;
 mod vector_search_window;
 pub mod vector_settle;
 pub mod vector_sparse;
