@@ -230,6 +230,7 @@ impl CoreLoop {
             .map_err(ErrorCode::from)?;
         self.doc_cache
             .invalidate(database_id, tid, collection, &key);
+        self.invalidate_aggregate_cache_for_collection(database_id, tid, collection);
         if let Some(coll) = self.vector_collections.get_mut(index_key) {
             if let Some(row) = &sidecar {
                 coll.payload.delete_row(node_id, &row.fields);
@@ -318,6 +319,7 @@ impl CoreLoop {
         }
         self.doc_cache
             .invalidate(database_id, tid, collection, &key);
+        self.invalidate_aggregate_cache_for_collection(database_id, tid, collection);
         Ok(())
     }
 
@@ -338,6 +340,7 @@ impl CoreLoop {
             self.settle_vector_collection(index_key);
         }
         self.checkpoint_coordinator.mark_dirty("vector", 1);
+        self.invalidate_aggregate_cache_for_collection(index_key.0.as_u64(), tid, collection);
         for surrogate in surrogates {
             self.note_surrogate_write(task, tid, collection, surrogate.as_u32())
                 .map_err(ErrorCode::from)?;

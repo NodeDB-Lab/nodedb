@@ -42,6 +42,31 @@ impl CoreLoop {
             return Ok(hit);
         };
         if let Some(bytes) = self.engine_row_body_at(database_id, tid, collection, &key, at)? {
+            let bytes = match self.sparse_body_format(
+                DatabaseId::new(database_id),
+                TenantId::new(tid),
+                collection,
+            ) {
+                crate::data::executor::sparse_body_format::SparseBodyFormat::VectorSidecar => {
+                    match self.vector_primary_field(database_id, tid, collection) {
+                        Some(field) => {
+                            let vector = self.primary_vector_at(
+                                database_id,
+                                tid,
+                                collection,
+                                &field,
+                                key.surrogate(),
+                                at,
+                            )?;
+                            crate::data::executor::handlers::vector_row_column::with_vector_column(
+                                &bytes, &field, &vector,
+                            )?
+                        }
+                        None => bytes,
+                    }
+                }
+                _ => bytes,
+            };
             hit.body = Some(bytes);
         }
         Ok(hit)

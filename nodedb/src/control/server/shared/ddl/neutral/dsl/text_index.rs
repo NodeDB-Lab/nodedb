@@ -122,6 +122,23 @@ async fn create_text_index(
         command,
     )?;
 
+    if super::support::is_vector_primary_target(
+        state,
+        database_id,
+        tenant_id,
+        &collection,
+        command,
+    )? {
+        return Err(ddl_err(
+            "0A000",
+            format!(
+                "{command}: full-text search indexes are not supported on vector-primary \
+                 collection '{collection}'; use engine='document_strict' with a vector index \
+                 and a search index"
+            ),
+        ));
+    }
+
     // An analyzer name the registry does not know resolves to the standard
     // analyzer at query time, so a typo silently changes how the collection is
     // tokenized. Reject it here, where the user can still fix the statement.
