@@ -112,7 +112,20 @@ impl CoreLoop {
                 let held = crate::data::executor::core_loop::filter_match::HeldEvalError::default();
                 rows.retain(|row| {
                     held.check(|| {
-                        ScanFilter::rls_then_where_binary(&rls_predicates, &predicates, row, &crs)
+                        let eval_row = if row_has_qualified_key(row) {
+                            match crate::data::executor::handlers::join::with_bare_names(row) {
+                                Ok(expanded) => std::borrow::Cow::Owned(expanded),
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            std::borrow::Cow::Borrowed(row.as_slice())
+                        };
+                        ScanFilter::rls_then_where_binary(
+                            &rls_predicates,
+                            &predicates,
+                            eval_row.as_ref(),
+                            &crs,
+                        )
                     })
                 });
                 if let Err(e) = held.finish::<_, ErrorCode>(()) {
@@ -121,11 +134,39 @@ impl CoreLoop {
             }
         }
 
-        // ── 3. Window functions + computed columns. ─────────────────────────
+        // ── 3–4. Window functions, computed columns, and sort. ───────────────
         // Runs before sort so `ORDER BY` can name a window or computed alias.
         // Each window spec orders its own partitions, so the row order here
-        // does not affect window results. Skipped entirely (zero-decode
-        // msgpack path) when both byte slices are empty.
+        // does not affect window results. Over merged join rows
+        // (`qualifier.column`), temporarily expose left-wins bare column names
+        // so predicates, computed columns, windows, and sort keys resolve bare
+        // references (`total`, `cname`, left-wins `id`), then strip synthetic
+        // bare keys so `SELECT *` output never duplicates fields.
+        let needs_bare_eval = (!window_functions_bytes.is_empty()
+            || !computed_columns_bytes.is_empty()
+            || !sort_keys.is_empty()
+            || !projection.is_empty())
+            && rows.iter().any(|r| row_has_qualified_key(r));
+        let synthetic_bare_keys: std::collections::HashSet<String> = if needs_bare_eval {
+            let mut added = std::collections::HashSet::new();
+            let mut expanded = Vec::with_capacity(rows.len());
+            for row in rows {
+                if row_has_qualified_key(&row) {
+                    collect_added_bare_keys(&row, &mut added);
+                    match crate::data::executor::handlers::join::with_bare_names(&row) {
+                        Ok(with_bare) => expanded.push(with_bare),
+                        Err(e) => return self.response_error(task, e),
+                    }
+                } else {
+                    expanded.push(row);
+                }
+            }
+            rows = expanded;
+            added
+        } else {
+            std::collections::HashSet::new()
+        };
+
         if !window_functions_bytes.is_empty() || !computed_columns_bytes.is_empty() {
             rows = match apply_windows_and_computed(
                 rows,
@@ -138,13 +179,27 @@ impl CoreLoop {
             };
         }
 
-        // ── 4. Sort. ──────────────────────────────────────────────────────────
-        // Runs before offset: `ORDER BY ... OFFSET n` skips the first `n` rows
-        // of the SORTED set, not the decoded set.
+        // Sort runs before offset: `ORDER BY ... OFFSET n` skips the first `n`
+        // rows of the SORTED set, not the decoded set.
         if !sort_keys.is_empty()
             && let Err(e) = sort_msgpack_rows(&mut rows, sort_keys, &crs)
         {
             return self.response_error(task, e);
+        }
+
+        // Strip synthetic bare keys ONLY when emitting unprojected rows
+        // (`SELECT *`). Explicit projections need the left-wins bare keys so
+        // downstream `response_shape::project_row` finds bare/alias-qualified
+        // names (`id`, `t.id`, `total`, `t.total`) without dropping values.
+        if !synthetic_bare_keys.is_empty() && projection.is_empty() {
+            rows = match rows
+                .into_iter()
+                .map(|row| strip_synthetic_keys(&row, &synthetic_bare_keys))
+                .collect::<crate::Result<Vec<_>>>()
+            {
+                Ok(r) => r,
+                Err(error) => return self.response_error(task, error),
+            };
         }
 
         // ── 5. Distinct (on the would-be projected row). ──────────────────────
@@ -206,6 +261,80 @@ impl CoreLoop {
 /// A row key with its table qualifier removed (`a.attname` → `attname`).
 fn bare_column(key: &str) -> &str {
     key.rsplit('.').next().unwrap_or(key)
+}
+
+/// Whether `row` carries at least one `qualifier.column` key.
+pub(in crate::data::executor::handlers) fn row_has_qualified_key(row: &[u8]) -> bool {
+    let Ok(view) = ObjectView::new(row) else {
+        return false;
+    };
+    for field in view.fields() {
+        let Ok((key, _)) = field else {
+            return false;
+        };
+        if key.contains('.') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Record every bare key that `with_bare_names` will add to `row`.
+fn collect_added_bare_keys(row: &[u8], out: &mut std::collections::HashSet<String>) {
+    let Ok(view) = ObjectView::new(row) else {
+        return;
+    };
+    let mut existing = std::collections::HashSet::new();
+    let mut qualified_bare = Vec::new();
+    for field in view.fields() {
+        let Ok((key, _)) = field else {
+            return;
+        };
+        existing.insert(key);
+        if let Some((_, column)) = key.rsplit_once('.')
+            && !column.is_empty()
+        {
+            qualified_bare.push(column);
+        }
+    }
+    for column in qualified_bare {
+        if !existing.contains(column) {
+            out.insert(column.to_owned());
+        }
+    }
+}
+
+/// Remove synthetic bare keys added temporarily for evaluation over merged
+/// join rows so `SELECT *` output stays clean with no duplicated keys.
+fn strip_synthetic_keys(
+    row: &[u8],
+    strip: &std::collections::HashSet<String>,
+) -> crate::Result<Vec<u8>> {
+    let view = ObjectView::new(row).map_err(provider_decode_error)?;
+    let mut entries = Vec::new();
+    let mut removed = false;
+    for field in view.fields() {
+        let (key, value) = field.map_err(provider_decode_error)?;
+        view.decode_value(value).map_err(provider_decode_error)?;
+        if strip.contains(key) {
+            removed = true;
+            continue;
+        }
+        entries.push((key, value));
+    }
+    if !removed {
+        return Ok(row.to_vec());
+    }
+    let mut bytes = Vec::with_capacity(row.len());
+    if view.format() == ObjectFormat::Native {
+        bytes.extend_from_slice(&[0x92, 7]);
+    }
+    msgpack_scan::write_map_header(&mut bytes, entries.len());
+    for (key, value) in entries {
+        msgpack_scan::write_str(&mut bytes, key);
+        bytes.extend_from_slice(value);
+    }
+    Ok(bytes)
 }
 
 /// The DISTINCT identity of `row` as projected: its column/value pairs by
@@ -300,15 +429,33 @@ fn read_spilled_flat_rows(
 /// response shaper performs on the same rows.
 fn project_row_by_names(row: &[u8], projection: &[String]) -> crate::Result<Vec<u8>> {
     let view = ObjectView::new(row).map_err(provider_decode_error)?;
+    let fields: Vec<(&str, &[u8])> = view
+        .fields()
+        .map(|field| {
+            let (key, value) = field.map_err(provider_decode_error)?;
+            view.decode_value(value).map_err(provider_decode_error)?;
+            Ok((key, value))
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
     let mut entries = Vec::new();
-    for field in view.fields() {
-        let (key, value) = field.map_err(provider_decode_error)?;
-        view.decode_value(value).map_err(provider_decode_error)?;
-        if projection
-            .iter()
-            .any(|p| p == key || p == bare_column(key) || qualified_star_keeps(p, key))
-        {
-            entries.push((key, value));
+    for (key, value) in &fields {
+        let keep = projection.iter().any(|p| {
+            if p == key || qualified_star_keeps(p, key) {
+                return true;
+            }
+            let p_bare = bare_column(p);
+            if p_bare == *key {
+                // Keep the bare left-wins key when the requested name is
+                // alias-qualified (e.g. `t.id`) and no exact `t.id` exists.
+                return !fields.iter().any(|(k, _)| k == p);
+            }
+            // Legacy fallback when the caller did not run `with_bare_names`:
+            // bare projection `payload` matches `a.payload` if no bare key
+            // `payload` is present in the row.
+            p == bare_column(key) && !fields.iter().any(|(k, _)| k == p)
+        });
+        if keep {
+            entries.push((*key, *value));
         }
     }
     let mut bytes = Vec::with_capacity(row.len());

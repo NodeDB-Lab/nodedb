@@ -45,6 +45,10 @@ pub(in crate::data::executor) use spill::SpillPartitionWriter;
 // The recursive scan reads its collection as one join side.
 pub(in crate::data::executor::handlers) use side_rows::JoinSideSource;
 
+// `ProviderScan` applies left-wins bare-name views when evaluating over
+// merged join rows (`qualifier.column`).
+pub(in crate::data::executor::handlers) use support::with_bare_names;
+
 // `merge_join_docs_binary` is exercised directly by an integration test, so it
 // stays crate-public. The rest are join-internal helpers (private re-export,
 // visible to the join submodules via `super::`).

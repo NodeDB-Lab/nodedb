@@ -237,7 +237,9 @@ fn is_bare(name: &str) -> bool {
 /// already a key, an entry `column` with the same value is added. When two
 /// sides carry the same column, the first in row order wins, as a suffix
 /// lookup does.
-fn with_bare_names(row: &[u8]) -> Result<Vec<u8>, EvalError> {
+pub(in crate::data::executor::handlers) fn with_bare_names(
+    row: &[u8],
+) -> Result<Vec<u8>, EvalError> {
     let view = ObjectView::new(row).map_err(object_error)?;
     let mut entries = view
         .fields()

@@ -32,7 +32,19 @@ impl CoreLoop {
             return Ok(Vec::new());
         }
         match crate::data::executor::response_codec::decode_response_to_docs(&sub_response) {
-            Some(docs) => Ok(docs),
+            Some(docs) => docs
+                .into_iter()
+                .map(|(id, row)| {
+                    if crate::data::executor::handlers::provider_scan::row_has_qualified_key(&row) {
+                        match crate::data::executor::handlers::join::with_bare_names(&row) {
+                            Ok(expanded) => Ok((id, expanded)),
+                            Err(e) => Err(Box::new(self.response_error(task, e))),
+                        }
+                    } else {
+                        Ok((id, row))
+                    }
+                })
+                .collect(),
             None => Err(Box::new(
                 self.response_error(
                     task,
