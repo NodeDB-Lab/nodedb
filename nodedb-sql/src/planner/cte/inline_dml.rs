@@ -14,6 +14,7 @@ pub(super) fn inline_selection_query(
     selection.as_ref().map(|sel| DmlSelectionQuery {
         query: Box::new(inline_cte(&sel.query, cte_name, cte_plan)),
         key_columns: sel.key_columns.clone(),
+        residual_filters: sel.residual_filters.clone(),
     })
 }
 

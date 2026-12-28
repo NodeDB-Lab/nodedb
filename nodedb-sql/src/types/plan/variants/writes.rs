@@ -112,4 +112,8 @@ pub struct UpsertPlan {
 pub struct DmlSelectionQuery {
     pub query: Box<crate::types::SqlPlan>,
     pub key_columns: Vec<String>,
+    /// Top-level subquery-free `AND` conjuncts from the original `WHERE`
+    /// predicate, preserved on the materialized `BulkUpdate`/`BulkDelete`
+    /// so concurrent writers recheck them atomically at apply time.
+    pub residual_filters: Vec<crate::types::Filter>,
 }

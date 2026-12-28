@@ -59,6 +59,24 @@ pub(super) struct RowSelection<'a> {
     pub limit: Option<usize>,
 }
 
+/// Collect top-level `AND` conjuncts (flattening nested parentheses/ANDs)
+/// that contain no SQL subquery.
+fn collect_non_subquery_conjuncts<'a>(expr: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) {
+    match expr {
+        ast::Expr::Nested(inner) => collect_non_subquery_conjuncts(inner, out),
+        ast::Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::And,
+            right,
+        } => {
+            collect_non_subquery_conjuncts(left, out);
+            collect_non_subquery_conjuncts(right, out);
+        }
+        other if !expr_contains_subquery(other) => out.push(other),
+        _ => {}
+    }
+}
+
 /// Plan `SELECT <where_ref>.<pk_cols> FROM <target_factor> <selection>`
 /// through the full SQL SELECT + subquery planner and optimizer.
 pub(super) fn plan_dml_selection_query(
@@ -107,9 +125,39 @@ pub(super) fn plan_dml_selection_query(
     let planned =
         crate::planner::select::plan_query(&query, catalog, &functions, TemporalScope::default())?;
     let optimized = crate::optimizer::optimize(planned, catalog)?;
+    let mut residual_exprs = Vec::new();
+    if let Some(predicate) = selection.predicate {
+        collect_non_subquery_conjuncts(predicate, &mut residual_exprs);
+    }
+    let residual_filters = if residual_exprs.is_empty() {
+        Vec::new()
+    } else {
+        let target_scope = crate::resolver::columns::TableScope::single(
+            crate::resolver::columns::ResolvedTable {
+                name: info.name.clone(),
+                alias: (where_ref != info.name).then(|| where_ref.to_string()),
+                info: info.clone(),
+            },
+        )?;
+        let mut out = Vec::new();
+        for conj in residual_exprs {
+            if let Ok(converted) =
+                crate::planner::ast_helpers::strip_and_convert_filters_with_catalog(
+                    vec![conj.clone()],
+                    where_ref,
+                    &target_scope,
+                    catalog,
+                )
+            {
+                out.extend(converted);
+            }
+        }
+        out
+    };
     Ok(DmlSelectionQuery {
         query: Box::new(optimized),
         key_columns,
+        residual_filters,
     })
 }
 
