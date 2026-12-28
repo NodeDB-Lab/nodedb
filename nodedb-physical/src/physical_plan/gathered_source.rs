@@ -29,6 +29,10 @@ pub enum GatheredSource {
     /// The child read no collection at this point, such as constant rows.
     /// It requires tenant-wide Read.
     Tenant,
+    /// The child emitted merged join rows keyed `qualifier.column`. It adds
+    /// no authorization requirement; the execution handlers expose left-wins
+    /// bare column names for lookup and evaluation without sniffing row keys.
+    MergedJoin,
 }
 
 /// A stored column a plan emits under another name.

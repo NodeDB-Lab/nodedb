@@ -34,6 +34,10 @@ pub(in crate::data::executor) struct ProviderScanParams<'a> {
     pub limit: Option<usize>,
     pub offset: usize,
     pub distinct: bool,
+    /// True when the coordinator materialized this `ProviderScan` from a
+    /// merged join body (`GatheredSource::MergedJoin`). Gates left-wins
+    /// `with_bare_names` expansion without sniffing row keys.
+    pub merged_join: bool,
 }
 
 impl CoreLoop {
@@ -59,6 +63,7 @@ impl CoreLoop {
             limit,
             offset,
             distinct,
+            merged_join,
         } = params;
         // ── 1. Decode the flat msgpack row array (or spilled frame file). ────
         // ProviderScan rows are flat column maps *by contract*: catalog and
@@ -112,7 +117,7 @@ impl CoreLoop {
                 let held = crate::data::executor::core_loop::filter_match::HeldEvalError::default();
                 rows.retain(|row| {
                     held.check(|| {
-                        let eval_row = if row_has_qualified_key(row) {
+                        let eval_row = if merged_join {
                             match crate::data::executor::handlers::join::with_bare_names(row) {
                                 Ok(expanded) => std::borrow::Cow::Owned(expanded),
                                 Err(e) => return Err(e),
@@ -142,23 +147,19 @@ impl CoreLoop {
         // so predicates, computed columns, windows, and sort keys resolve bare
         // references (`total`, `cname`, left-wins `id`), then strip synthetic
         // bare keys so `SELECT *` output never duplicates fields.
-        let needs_bare_eval = (!window_functions_bytes.is_empty()
-            || !computed_columns_bytes.is_empty()
-            || !sort_keys.is_empty()
-            || !projection.is_empty())
-            && rows.iter().any(|r| row_has_qualified_key(r));
+        let needs_bare_eval = merged_join
+            && (!window_functions_bytes.is_empty()
+                || !computed_columns_bytes.is_empty()
+                || !sort_keys.is_empty()
+                || !projection.is_empty());
         let synthetic_bare_keys: std::collections::HashSet<String> = if needs_bare_eval {
             let mut added = std::collections::HashSet::new();
             let mut expanded = Vec::with_capacity(rows.len());
             for row in rows {
-                if row_has_qualified_key(&row) {
-                    collect_added_bare_keys(&row, &mut added);
-                    match crate::data::executor::handlers::join::with_bare_names(&row) {
-                        Ok(with_bare) => expanded.push(with_bare),
-                        Err(e) => return self.response_error(task, e),
-                    }
-                } else {
-                    expanded.push(row);
+                collect_added_bare_keys(&row, &mut added);
+                match crate::data::executor::handlers::join::with_bare_names(&row) {
+                    Ok(with_bare) => expanded.push(with_bare),
+                    Err(e) => return self.response_error(task, e),
                 }
             }
             rows = expanded;
@@ -261,22 +262,6 @@ impl CoreLoop {
 /// A row key with its table qualifier removed (`a.attname` → `attname`).
 fn bare_column(key: &str) -> &str {
     key.rsplit('.').next().unwrap_or(key)
-}
-
-/// Whether `row` carries at least one `qualifier.column` key.
-pub(in crate::data::executor::handlers) fn row_has_qualified_key(row: &[u8]) -> bool {
-    let Ok(view) = ObjectView::new(row) else {
-        return false;
-    };
-    for field in view.fields() {
-        let Ok((key, _)) = field else {
-            return false;
-        };
-        if key.contains('.') {
-            return true;
-        }
-    }
-    false
 }
 
 /// Record every bare key that `with_bare_names` will add to `row`.

@@ -113,6 +113,7 @@ impl CoreLoop {
 
             QueryOp::ProviderScan {
                 rows,
+                sources,
                 filters,
                 rls_filters,
                 projection,
@@ -138,6 +139,12 @@ impl CoreLoop {
                     limit: *limit,
                     offset: *offset,
                     distinct: *distinct,
+                    merged_join: sources.iter().any(|s| {
+                        matches!(
+                            s,
+                            nodedb_physical::physical_plan::GatheredSource::MergedJoin
+                        )
+                    }),
                 },
             ),
 

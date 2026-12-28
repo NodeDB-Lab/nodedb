@@ -31,20 +31,23 @@ impl CoreLoop {
         if sub_response.payload.is_empty() {
             return Ok(Vec::new());
         }
+        let merged_join = matches!(
+            sub_plan,
+            nodedb_physical::physical_plan::PhysicalPlan::Query(
+                nodedb_physical::physical_plan::QueryOp::ProviderScan { sources, .. }
+            ) if sources.iter().any(|s| matches!(s, nodedb_physical::physical_plan::GatheredSource::MergedJoin))
+        );
         match crate::data::executor::response_codec::decode_response_to_docs(&sub_response) {
-            Some(docs) => docs
+            Some(docs) if merged_join => docs
                 .into_iter()
                 .map(|(id, row)| {
-                    if crate::data::executor::handlers::provider_scan::row_has_qualified_key(&row) {
-                        match crate::data::executor::handlers::join::with_bare_names(&row) {
-                            Ok(expanded) => Ok((id, expanded)),
-                            Err(e) => Err(Box::new(self.response_error(task, e))),
-                        }
-                    } else {
-                        Ok((id, row))
+                    match crate::data::executor::handlers::join::with_bare_names(&row) {
+                        Ok(expanded) => Ok((id, expanded)),
+                        Err(e) => Err(Box::new(self.response_error(task, e))),
                     }
                 })
                 .collect(),
+            Some(docs) => Ok(docs),
             None => Err(Box::new(
                 self.response_error(
                     task,

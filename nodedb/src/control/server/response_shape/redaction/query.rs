@@ -294,7 +294,9 @@ fn collect_sources(
                         }
                         // Constant rows carry no stored column to mask. A
                         // renamed column is masked by `RenamedColumn`.
-                        GatheredSource::Tenant | GatheredSource::Renamed(_) => {}
+                        GatheredSource::Tenant
+                        | GatheredSource::Renamed(_)
+                        | GatheredSource::MergedJoin => {}
                     }
                 }
                 return;
