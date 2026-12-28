@@ -149,11 +149,13 @@ fn substitute_aliases(
         SqlExpr::Like {
             expr,
             pattern,
+            escape,
             negated,
             case_insensitive,
         } => Ok(SqlExpr::Like {
             expr: Box::new(substitute_aliases(*expr, projection, window_functions)?),
             pattern: Box::new(substitute_aliases(*pattern, projection, window_functions)?),
+            escape,
             negated,
             case_insensitive,
         }),
