@@ -189,6 +189,17 @@ pub async fn create_index(
         ));
     }
 
+    if coll.primary == nodedb_types::PrimaryEngine::Vector || coll.vector_primary.is_some() {
+        return Err(err(
+            "0A000",
+            format!(
+                "collection '{collection}' uses engine 'vector', which does not support \
+                 secondary or unique indexes; declare payload_indexes on CREATE COLLECTION \
+                 or use engine='document_strict'"
+            ),
+        ));
+    }
+
     // Reject duplicates within this collection. `IF NOT EXISTS` turns this
     // into a no-op, matching CREATE COLLECTION IF NOT EXISTS.
     if coll.indexes.iter().any(|i| i.name == index_name) {
