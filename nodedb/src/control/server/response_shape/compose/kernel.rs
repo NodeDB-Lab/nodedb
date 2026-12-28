@@ -110,7 +110,10 @@ pub fn shape_decoded_rows(
             // Star / derived columns come from rows with no catalog type, so
             // they stay TEXT — typing them would regress `SELECT *` on
             // schemaless collections.
-            let columns = derive_columns(&rows, OutputSchema::identity_column(projection));
+            let mut columns = derive_columns(&rows, OutputSchema::identity_column(projection));
+            if let Some(s) = projection {
+                columns.retain(|c| !s.star.computed_keys.contains(c));
+            }
             let column_types = ShapedRows::text_types(columns.len());
             Ok(ShapedRows::from_rows(columns, column_types, rows))
         }
@@ -274,7 +277,9 @@ pub(super) fn derive_columns(rows: &[ShapedRow], identity: &str) -> Vec<String> 
 /// Every tail keeps a working key, so rows leave the query with it and the
 /// star drops it here.
 pub(super) fn is_hidden_row_key(key: &str) -> bool {
-    is_reserved_bitemporal_column(key) || nodedb_query::working_field::is_working_field(key)
+    key == "_surrogate"
+        || is_reserved_bitemporal_column(key)
+        || nodedb_query::working_field::is_working_field(key)
 }
 
 /// A result set with no columns and no rows.

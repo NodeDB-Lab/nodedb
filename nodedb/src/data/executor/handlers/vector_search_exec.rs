@@ -181,7 +181,18 @@ impl CoreLoop {
             if let Some(txn_id) = overlay_txn {
                 return staged_only(self, txn_id, effective_metric);
             }
-            return super::vector_search::empty_hits_response(self, task);
+            return super::vector_search_nulls::empty_index_null_response(
+                self,
+                task,
+                database_id,
+                tid,
+                collection,
+                field_name,
+                top_k,
+                !skip_payload_fetch || has_residual_bytes,
+                rls_filters,
+                filters,
+            );
         }
 
         // The codec is fixed when the index is created. A search hint that
@@ -201,35 +212,14 @@ impl CoreLoop {
                 );
             }
         }
-        let rls: Vec<nodedb_query::scan_filter::ScanFilter> = if rls_filters.is_empty() {
-            Vec::new()
-        } else {
-            match zerompk::from_msgpack(rls_filters) {
-                Ok(filters) => filters,
-                Err(e) => {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!("vector search rls filter decode: {e}"),
-                        },
-                    );
-                }
-            }
+        let rls = match super::vector_search_nulls::decode_search_filters(rls_filters, "rls") {
+            Ok(f) => f,
+            Err(code) => return self.response_error(task, code),
         };
-        let residual: Vec<nodedb_query::scan_filter::ScanFilter> = if filters.is_empty() {
-            Vec::new()
-        } else {
-            match zerompk::from_msgpack(filters) {
-                Ok(filters) => filters,
-                Err(e) => {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!("vector search residual filter decode: {e}"),
-                        },
-                    );
-                }
-            }
+        let residual = match super::vector_search_nulls::decode_search_filters(filters, "residual")
+        {
+            Ok(f) => f,
+            Err(code) => return self.response_error(task, code),
         };
 
         // Derive payload bitmap (node-id space) from `(field, value)`
@@ -446,6 +436,25 @@ impl CoreLoop {
             }
         } else if let Some(limit) = top_k {
             hits.truncate(limit);
+        }
+        if cut.at.is_none()
+            && overlay_txn.is_none()
+            && hits.len() < top_k.unwrap_or(usize::MAX)
+            && let Err(e) = self.append_null_vector_hits(
+                super::vector_search_nulls::NullVectorAppend {
+                    database_id,
+                    tid,
+                    collection,
+                    field_name,
+                    top_k,
+                    attach_body: attach,
+                    rls: &rls,
+                    residual: &residual,
+                },
+                &mut hits,
+            )
+        {
+            return self.response_error(task, e);
         }
         if top_k.is_none() {
             let mut budget = RowBudget::new(self.effective_scan_budget_bytes());

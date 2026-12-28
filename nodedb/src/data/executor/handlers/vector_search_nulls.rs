@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: BUSL-1.1
+
+//! Append rows whose vector column is `NULL` after indexed vector hits.
+//!
+//! Only non-`NULL` vectors live in `VectorCollection`, so a `VectorSearch`
+//! would otherwise drop rows whose vector column is `NULL`. The executor
+//! appends matching `NULL`-vector rows only when `hits.len() < top_k` (or when
+//! `top_k` is `None`), leaving bounded `ASC` ANN searches that already filled
+//! `top_k` untouched.
+
+use std::collections::HashSet;
+
+use nodedb_query::scan_filter::ScanFilter;
+use nodedb_types::Value;
+
+use super::super::response_codec::VectorSearchHit;
+use super::hybrid_key::HybridFusionKey;
+use crate::bridge::envelope::{ErrorCode, Response};
+use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::task::ExecutionTask;
+
+/// Decode serialized RLS/residual filter bytes for a vector search.
+pub(super) fn decode_search_filters(
+    bytes: &[u8],
+    label: &str,
+) -> Result<Vec<ScanFilter>, ErrorCode> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    zerompk::from_msgpack(bytes).map_err(|e| ErrorCode::Internal {
+        detail: format!("vector search {label} filter decode: {e}"),
+    })
+}
+
+/// Answer a search against an empty vector index by returning matching
+/// `NULL`-vector rows (if any).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn empty_index_null_response(
+    core: &CoreLoop,
+    task: &ExecutionTask,
+    database_id: u64,
+    tid: u64,
+    collection: &str,
+    field_name: &str,
+    top_k: Option<usize>,
+    attach_body: bool,
+    rls_filters: &[u8],
+    filters: &[u8],
+) -> Response {
+    let rls = match decode_search_filters(rls_filters, "rls") {
+        Ok(f) => f,
+        Err(code) => return core.response_error(task, code),
+    };
+    let residual = match decode_search_filters(filters, "residual") {
+        Ok(f) => f,
+        Err(code) => return core.response_error(task, code),
+    };
+    let mut null_hits = Vec::new();
+    if let Err(e) = core.append_null_vector_hits(
+        NullVectorAppend {
+            database_id,
+            tid,
+            collection,
+            field_name,
+            top_k,
+            attach_body,
+            rls: &rls,
+            residual: &residual,
+        },
+        &mut null_hits,
+    ) {
+        return core.response_error(task, e);
+    }
+    super::vector_search::encode_hits_response(core, task, &null_hits)
+}
+
+/// Parameters for [`CoreLoop::append_null_vector_hits`].
+pub(super) struct NullVectorAppend<'a> {
+    pub database_id: u64,
+    pub tid: u64,
+    pub collection: &'a str,
+    pub field_name: &'a str,
+    pub top_k: Option<usize>,
+    pub attach_body: bool,
+    pub rls: &'a [ScanFilter],
+    pub residual: &'a [ScanFilter],
+}
+
+impl CoreLoop {
+    /// Append collection rows whose `field_name` column is missing or `NULL`,
+    /// filtered fail-closed by `rls` then `residual`, up to `top_k`.
+    ///
+    /// Emitted rows carry `distance: f32::NAN`, which `response_translate`
+    /// serializes as JSON `null` so SQL ordering places them `NULLS LAST` for
+    /// `ASC` and `NULLS FIRST` for `DESC`.
+    pub(super) fn append_null_vector_hits(
+        &self,
+        params: NullVectorAppend<'_>,
+        hits: &mut Vec<VectorSearchHit>,
+    ) -> crate::Result<()> {
+        let NullVectorAppend {
+            database_id,
+            tid,
+            collection,
+            field_name,
+            top_k,
+            attach_body,
+            rls,
+            residual,
+        } = params;
+        if field_name.is_empty() {
+            return Ok(());
+        }
+        if let Some(limit) = top_k
+            && hits.len() >= limit
+        {
+            return Ok(());
+        }
+        // `vector_primary` collections store their primary vector in the index;
+        // rows cannot hold a NULL primary vector there.
+        if self
+            .vector_primary_field(database_id, tid, collection)
+            .is_some()
+        {
+            return Ok(());
+        }
+        let mut seen_ids: HashSet<String> = hits
+            .iter()
+            .filter_map(|hit| {
+                hit.doc_id
+                    .clone()
+                    .or_else(|| hit.body.as_deref().and_then(extract_row_id))
+            })
+            .collect();
+        let crs = self.crs_context();
+        let mut pending: Vec<VectorSearchHit> = Vec::new();
+        self.scan_collection_for_each(database_id, tid, collection, |row_id, bytes| {
+            if let Some(limit) = top_k
+                && hits.len().saturating_add(pending.len()) >= limit
+            {
+                return Ok(());
+            }
+            if seen_ids.contains(row_id) {
+                return Ok(());
+            }
+            if !row_has_null_vector(bytes, field_name) {
+                return Ok(());
+            }
+            let row_id_value = extract_row_id(bytes).unwrap_or_else(|| row_id.to_string());
+            let hit = VectorSearchHit {
+                id: HybridFusionKey::Headless(u32::MAX),
+                distance: f32::NAN,
+                doc_id: Some(row_id_value.clone()),
+                body: Some(bytes.to_vec()),
+            };
+            if (!rls.is_empty() || !residual.is_empty())
+                && super::vector_search_window::passing(
+                    std::slice::from_ref(&hit),
+                    rls,
+                    residual,
+                    &crs,
+                )? == 0
+            {
+                return Ok(());
+            }
+            seen_ids.insert(row_id.to_string());
+            seen_ids.insert(row_id_value);
+            pending.push(VectorSearchHit {
+                body: attach_body.then_some(bytes.to_vec()),
+                ..hit
+            });
+            Ok(())
+        })?;
+        hits.extend(pending);
+        Ok(())
+    }
+}
+
+fn decode_row_object(bytes: &[u8]) -> Option<std::collections::HashMap<String, Value>> {
+    // `sparse_row_to_native_doc` (strict / vector-sidecar) encodes tagged
+    // `zerompk::to_msgpack_vec(&Value)`; schemaless / KV may be untagged.
+    let value = zerompk::from_msgpack::<Value>(bytes)
+        .ok()
+        .or_else(|| nodedb_types::value_from_msgpack(bytes).ok())
+        .or_else(|| nodedb_types::json_from_msgpack(bytes).ok().map(Value::from))?;
+    match value {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn extract_row_id(bytes: &[u8]) -> Option<String> {
+    let map = decode_row_object(bytes)?;
+    match map.get("id") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Integer(i)) => Some(i.to_string()),
+        _ => None,
+    }
+}
+
+fn row_has_null_vector(bytes: &[u8], field_name: &str) -> bool {
+    let Some(map) = decode_row_object(bytes) else {
+        return false;
+    };
+    matches!(map.get(field_name), None | Some(Value::Null))
+}
