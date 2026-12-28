@@ -26,13 +26,8 @@ use crate::types::*;
 
 /// Apply ORDER BY, detecting search-triggering sort expressions.
 ///
-/// `select_items` is the raw SELECT list from the AST. It is required so
-/// that an ORDER BY referencing an alias (`ORDER BY score DESC` where the
-/// SELECT carries `rrf_score(...) AS score`) can be resolved back to the
-/// underlying function call before the search-trigger check runs. Without
-/// this resolution the search trigger would only fire when the literal
-/// function call appears in ORDER BY — a shape no SQL author would write
-/// when the same expression is also being projected.
+/// `select_items` is the raw SELECT list from the AST so `ORDER BY score DESC`
+/// resolves aliases (e.g. `rrf_score(...) AS score`) before trigger checks.
 pub(in crate::planner::select) fn apply_order_by(
     plan: &SqlPlan,
     order_by: &ast::OrderBy,

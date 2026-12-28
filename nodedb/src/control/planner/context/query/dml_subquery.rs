@@ -57,12 +57,8 @@ impl SelectionSlot<'_> {
 }
 
 impl QueryContext {
-    /// Resolve any `selection_query` attached to `plans` during `Execute`
-    /// planning, executing the selection read once under full authorization,
-    /// RLS, redaction, and snapshot isolation, then materializing matched
-    /// primary-key filters onto each target write plan.
-    ///
-    /// Returns `true` when at least one selection subquery was resolved.
+    /// Resolve any `selection_query` during `Execute` planning and materialize
+    /// matched primary-key filters onto each target write plan.
     pub(super) async fn resolve_dml_selections(
         &self,
         plans: &mut [SqlPlan],
@@ -133,10 +129,7 @@ impl QueryContext {
         Ok(true)
     }
 
-    /// Extract and convert selection subqueries for `Metadata` planning
-    /// (`EXPLAIN`, `Parse`/`Describe`) without executing them, clearing
-    /// `selection_query` on each write plan so policy and explain passes inspect
-    /// both the read subquery and the target write plan.
+    /// Extract selection subqueries for `Metadata` planning without executing them.
     pub(super) async fn extract_metadata_dml_selections(
         &self,
         plans: &mut [SqlPlan],
