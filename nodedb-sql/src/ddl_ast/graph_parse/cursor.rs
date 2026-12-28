@@ -107,6 +107,11 @@ impl<'t, 'a> Cursor<'t, 'a> {
     pub(super) fn value(&mut self, clause: &str) -> Result<String, SqlError> {
         let value = match self.peek() {
             Some(Tok::Quoted(text) | Tok::Ident(text)) => text.clone().into_owned(),
+            Some(Tok::Word(word)) if word.eq_ignore_ascii_case("NULL") => {
+                return Err(parse_error(format!(
+                    "{clause} must not be NULL — quote 'NULL' if you mean the literal text"
+                )));
+            }
             Some(Tok::Word(word)) => (*word).to_string(),
             other => {
                 return Err(parse_error(format!(
@@ -160,6 +165,11 @@ impl<'t, 'a> Cursor<'t, 'a> {
     pub(super) fn edge_id_spec(&mut self) -> Result<GraphEdgeId, SqlError> {
         let spec = match self.peek() {
             Some(Tok::Word(word)) if word.eq_ignore_ascii_case("AUTO") => GraphEdgeId::Auto,
+            Some(Tok::Word(word)) if word.eq_ignore_ascii_case("NULL") => {
+                return Err(parse_error(
+                    "ID must not be NULL — quote 'NULL' if you mean the literal text".to_owned(),
+                ));
+            }
             Some(Tok::Quoted(text) | Tok::Ident(text)) => {
                 GraphEdgeId::Explicit(text.clone().into_owned())
             }
@@ -489,6 +499,30 @@ mod tests {
         for sql in [
             "GRAPH NEIGHBORS IN 'c', OF 'x', LABEL 'a', 'b' DIRECTION out",
             "GRAPH TRAVERSE IN 'c' FROM 'x', DEPTH 2, LABEL ('a', 'b')",
+        ] {
+            assert!(
+                try_parse(sql).expect("graph DSL").is_ok(),
+                "{sql} must parse"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_null_is_refused_while_quoted_null_is_allowed() {
+        for sql in [
+            "GRAPH INSERT EDGE IN 'g' FROM NULL TO 'b' TYPE 'knows'",
+            "GRAPH INSERT EDGE IN 'g' FROM 'a' TO NULL TYPE 'knows'",
+            "GRAPH INSERT EDGE IN 'g' FROM 'a' TO 'b' TYPE NULL",
+            "GRAPH INSERT EDGE IN NULL FROM 'a' TO 'b' TYPE 'knows'",
+            "GRAPH INSERT EDGE IN 'g' FROM 'a' TO 'b' TYPE 'knows' ID null",
+            "GRAPH DELETE EDGE IN 'g' FROM NULL TO 'b' TYPE 'knows'",
+        ] {
+            let error = refused(sql);
+            assert!(error.contains("must not be NULL"), "{sql}: {error}");
+        }
+        for sql in [
+            "GRAPH INSERT EDGE IN 'g' FROM 'NULL' TO 'b' TYPE 'NULL' ID 'NULL'",
+            "GRAPH INSERT EDGE IN 'g' FROM \"NULL\" TO 'b' TYPE 'knows'",
         ] {
             assert!(
                 try_parse(sql).expect("graph DSL").is_ok(),
