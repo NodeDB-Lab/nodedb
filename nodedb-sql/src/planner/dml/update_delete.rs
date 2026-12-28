@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! UPDATE, DELETE, and TRUNCATE planning.
+//! UPDATE and DELETE planning.
 
 use nodedb_types::DatabaseId;
 use sqlparser::ast;
 
 use super::super::dml_helpers::{
-    VectorPrimaryUpdateParams, build_vector_primary_delete_plan,
-    build_vector_primary_truncate_plan, build_vector_primary_update_plan,
+    VectorPrimaryUpdateParams, build_vector_primary_delete_plan, build_vector_primary_update_plan,
     check_declared_float_ranges_in_assignments, check_declared_int_ranges_in_assignments,
     convert_assignment_value_expr_with_catalog, extract_point_keys_with_session,
     extract_table_name_from_table_with_joins, is_default_keyword, is_vector_primary,
     refuse_implicit_key_column, resolve_assignment_default,
 };
-use super::subquery_select::{expr_contains_subquery, plan_dml_selection_query};
-use crate::engine_rules::{self, DeleteParams, TruncateParams, UpdateParams};
+use super::subquery_select::{RowSelection, expr_contains_subquery, plan_dml_selection_query};
+use crate::engine_rules::{self, DeleteParams, UpdateParams};
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::{SCHEMA_QUALIFIED_MSG, normalize_object_name_checked};
 use crate::planner::ast_helpers::strip_and_convert_filters_with_catalog;
@@ -154,7 +153,10 @@ fn plan_update_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
             Some(plan_dml_selection_query(
                 &update.table.relation,
                 where_ref,
-                expr,
+                RowSelection {
+                    predicate: Some(expr),
+                    limit: None,
+                },
                 &info,
                 catalog,
             )?),
@@ -398,17 +400,44 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
     let where_ref = target_alias.as_deref().unwrap_or(table_name.as_str());
 
     let (filters, target_keys, selection_query) = match &delete.selection {
-        Some(expr) if expr_contains_subquery(expr) => (
-            Vec::new(),
-            Vec::new(),
-            Some(plan_dml_selection_query(
-                &from.relation,
-                where_ref,
-                expr,
-                &info,
-                catalog,
-            )?),
-        ),
+        // One read picks the rows of a limited DELETE, and the write names
+        // their keys. Each replica applies the write on its own row order, so
+        // a limit in the write itself can remove other rows on each replica.
+        // A key-value DELETE resolves to its mutations before it is ordered,
+        // so its limit stays with the write.
+        //
+        // The write keeps a condition without a subquery beside the keys, so a
+        // row that another session changed after the read is judged again.
+        selection
+            if selection.as_ref().is_some_and(expr_contains_subquery)
+                || (limit.is_some() && info.engine != EngineType::KeyValue) =>
+        {
+            let rechecked = match selection {
+                Some(expr) if !expr_contains_subquery(expr) => {
+                    strip_and_convert_filters_with_catalog(
+                        vec![expr.clone()],
+                        where_ref,
+                        &target_scope,
+                        catalog,
+                    )?
+                }
+                _ => Vec::new(),
+            };
+            (
+                rechecked,
+                Vec::new(),
+                Some(plan_dml_selection_query(
+                    &from.relation,
+                    where_ref,
+                    RowSelection {
+                        predicate: selection.as_ref(),
+                        limit,
+                    },
+                    &info,
+                    catalog,
+                )?),
+            )
+        }
         Some(expr) => {
             let filters = strip_and_convert_filters_with_catalog(
                 vec![expr.clone()],
@@ -451,62 +480,6 @@ fn plan_delete_rows(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<V
         selection_query,
         limit,
     })
-}
-
-/// Plan a TRUNCATE statement.
-///
-/// Each named collection resolves through the catalog: a vector-primary
-/// collection lowers to `SqlPlan::VectorPrimaryTruncate`, every other
-/// engine routes through its `EngineRules::plan_truncate`.
-pub fn plan_truncate_stmt(stmt: &ast::Statement, catalog: &dyn SqlCatalog) -> Result<Vec<SqlPlan>> {
-    let ast::Statement::Truncate(truncate) = stmt else {
-        return Err(SqlError::Parse {
-            detail: "expected TRUNCATE statement".into(),
-        });
-    };
-    let restart_identity = matches!(
-        truncate.identity,
-        Some(sqlparser::ast::TruncateIdentityOption::Restart)
-    );
-    let mut plans = Vec::with_capacity(truncate.table_names.len());
-    for target in &truncate.table_names {
-        let table_name = normalize_object_name_checked(&target.name)?;
-        // An array lives in its own catalog namespace, so its refusal comes
-        // from `ArrayRules` before the collection lookup can miss it.
-        if catalog.array_exists(&table_name) {
-            plans.append(
-                &mut engine_rules::resolve_engine_rules(EngineType::Array).plan_truncate(
-                    TruncateParams {
-                        collection: table_name,
-                        restart_identity,
-                    },
-                )?,
-            );
-            continue;
-        }
-        let info = catalog
-            .get_collection(DatabaseId::DEFAULT, &table_name)?
-            .ok_or_else(|| SqlError::UnknownTable {
-                name: table_name.clone(),
-            })?;
-        // Vector-primary collection: see `plan_update`.
-        if is_vector_primary(&info)
-            && let Some(ref vpc) = info.vector_primary
-        {
-            plans.push(build_vector_primary_truncate_plan(
-                &table_name,
-                vpc,
-                restart_identity,
-            ));
-            continue;
-        }
-        let rules = engine_rules::resolve_engine_rules(info.engine);
-        plans.append(&mut rules.plan_truncate(TruncateParams {
-            collection: table_name,
-            restart_identity,
-        })?);
-    }
-    Ok(plans)
 }
 
 #[cfg(test)]

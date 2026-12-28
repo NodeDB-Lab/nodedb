@@ -36,17 +36,14 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
     let collection = coll_qualified.as_str();
     let vshard = collection_key.vshard();
     let filtered_keys = super::shared::filter_non_null_keys(target_keys);
-    let mut target_keys = filtered_keys.as_ref();
-    if let Some(max) = limit
-        && target_keys.len() > max
-    {
-        target_keys = &target_keys[..max];
-    }
+    let target_keys = filtered_keys.as_ref();
 
     if matches!(engine, EngineType::KeyValue) {
         // A KV collection has no document store; a WHERE with no primary key
         // must still route to the KV engine, not `DocumentOp::BulkDelete`.
-        if target_keys.is_empty() {
+        // A limit under the number of keys counts removed rows, and a key can
+        // name no row, so the engine picks the rows from the filter.
+        if target_keys.is_empty() || limit.is_some_and(|max| max < target_keys.len()) {
             let filter_bytes = serialize_filters(filters)?;
             return Ok(vec![PhysicalTask {
                 tenant_id,

@@ -41,7 +41,7 @@ See [Row-Level Security](security/rls.md).
 | Cross-table DML | `UPDATE ... JOIN`, `DELETE ... USING`, and `DELETE ... JOIN` are unsupported. | Rewrite `DELETE` joins as `WHERE col IN (SELECT ...)`. |
 | `UPDATE ... FROM` | Document collections only. Accepts one non-joined `FROM` table or CTE and requires an equi-join `WHERE`. | Pre-join multiple source tables inside a `WITH` CTE. |
 | `INSERT ... SELECT` and `MERGE` | Target must be a Document collection. `MERGE` rejects `SET *`, `INSERT *`, `INSERT ROW`, tuple targets, multi-row `VALUES`, and `MERGE UPDATE` `WHERE`. | Use explicit columns and one `VALUES` row per `MERGE` insert, or use `INSERT` and `UPSERT` on other engines. |
-| Bounded DML | `UPDATE ... LIMIT`, `DELETE ... LIMIT`, and `DELETE ... ORDER BY` fail. | Filter target keys in a `WHERE pk IN (SELECT ... LIMIT ...)` subquery. |
+| Bounded DML | `UPDATE ... LIMIT` and `DELETE ... ORDER BY` fail. `DELETE ... LIMIT <n>` removes any `n` matching rows, in no fixed order. | Filter target keys in a `WHERE pk IN (SELECT ... ORDER BY ... LIMIT ...)` subquery. |
 | Timeseries DML | Append-only. `UPDATE`, `UPDATE ... FROM`, `UPSERT`, `DELETE`, `INSERT ... SELECT`, `COPY FROM`, and point lookups fail. | Remove expired partitions with `CREATE RETENTION POLICY`, or remove all rows with `TRUNCATE`. |
 | Key-Value DML | `UPDATE SET` accepts literal right-hand values only. `INSERT ... SELECT` and `MERGE` fail. | Compute values in the client, or use a Document collection. |
 | Vector-primary (`engine='vector'`) | `INSERT ... SELECT`, `UPDATE ... FROM`, `MERGE`, and `ALTER COLLECTION ... ADD COLUMN` fail. | Declare all `payload_indexes` at `CREATE COLLECTION`. |

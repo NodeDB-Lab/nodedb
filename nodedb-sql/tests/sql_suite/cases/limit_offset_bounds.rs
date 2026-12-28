@@ -410,13 +410,21 @@ fn update_limit_is_rejected() {
 fn delete_limit_accepts_constant_int_and_rejects_invalid() {
     let plan = plan_one("DELETE FROM articles WHERE id = '1' LIMIT 5");
     assert!(matches!(
-        plan,
+        &plan,
         nodedb_sql::types::SqlPlan::Delete { limit: Some(5), .. }
     ));
     let zero = plan_one("DELETE FROM articles LIMIT 0");
     assert!(matches!(
-        zero,
+        &zero,
         nodedb_sql::types::SqlPlan::Delete { limit: Some(0), .. }
+    ));
+    // One read picks the rows, so every replica removes the same ones.
+    assert!(plan.has_unresolved_dml_selection());
+    assert!(zero.has_unresolved_dml_selection());
+    // The write judges the condition again on the rows the read picked.
+    assert!(matches!(
+        &plan,
+        nodedb_sql::types::SqlPlan::Delete { filters, .. } if filters.len() == 1
     ));
     expect_rejected("DELETE FROM articles LIMIT -1");
     expect_rejected("DELETE FROM articles LIMIT NULL");

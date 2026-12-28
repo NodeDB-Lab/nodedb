@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Selection subquery planning for `UPDATE ... WHERE <subquery>` and
-//! `DELETE ... WHERE <subquery>`.
+//! Selection subquery planning for `UPDATE ... WHERE <subquery>`,
+//! `DELETE ... WHERE <subquery>` and `DELETE ... LIMIT <n>`.
 
 use std::ops::ControlFlow;
 
@@ -53,12 +53,18 @@ pub(super) fn selection_key_columns(info: &CollectionInfo) -> Vec<String> {
     keys
 }
 
-/// Plan `SELECT <where_ref>.<pk_cols> FROM <target_factor> WHERE <selection>`
+/// The rows a write selects: `[WHERE <predicate>] [LIMIT <limit>]`.
+pub(super) struct RowSelection<'a> {
+    pub predicate: Option<&'a ast::Expr>,
+    pub limit: Option<usize>,
+}
+
+/// Plan `SELECT <where_ref>.<pk_cols> FROM <target_factor> <selection>`
 /// through the full SQL SELECT + subquery planner and optimizer.
 pub(super) fn plan_dml_selection_query(
     target_factor: &ast::TableFactor,
     where_ref: &str,
-    selection: &ast::Expr,
+    selection: RowSelection<'_>,
     info: &CollectionInfo,
     catalog: &dyn SqlCatalog,
 ) -> Result<DmlSelectionQuery> {
@@ -87,8 +93,15 @@ pub(super) fn plan_dml_selection_query(
         relation: target_factor.clone(),
         joins: Vec::new(),
     }];
-    select.selection = Some(selection.clone());
+    select.selection = selection.predicate.cloned();
     *query.body = ast::SetExpr::Select(select);
+    if let Some(max) = selection.limit {
+        query.limit_clause = Some(ast::LimitClause::LimitOffset {
+            limit: Some(ast::Expr::value(ast::Value::Number(max.to_string(), false))),
+            offset: None,
+            limit_by: Vec::new(),
+        });
+    }
 
     let functions = FunctionRegistry::new();
     let planned =
