@@ -132,7 +132,7 @@ pub async fn grant_role(
     }
 }
 
-async fn grant_roles_to_user(
+pub(super) async fn grant_roles_to_user(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     role_names: &[String],
@@ -236,7 +236,7 @@ pub async fn revoke_role(
     }
 }
 
-async fn revoke_roles_from_user(
+pub(super) async fn revoke_roles_from_user(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     role_names: &[String],

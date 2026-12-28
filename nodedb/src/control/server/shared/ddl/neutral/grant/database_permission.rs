@@ -6,29 +6,46 @@
 //! GRANT ALL ON DATABASE <name> TO <user>;
 //! GRANT CREATE COLLECTION ON DATABASE <name> TO <user>;
 //! GRANT SELECT ON DATABASE <name> TO <user>;
+//! GRANT DATABASE_READER ON DATABASE <name> TO <user>;
 //! REVOKE ALL ON DATABASE <name> FROM <user>;
 //! ```
 //!
-//! The tenant-admin gate, catalog resolution of the database id and grantee
+//! The database-owner gate, catalog resolution of the database id and grantee
 //! user record, `ALL` privilege expansion, catalog propose + single-node
 //! fallback, and `audit_record` run here. The result is the protocol-neutral
 //! [`DdlResult`] / [`DdlError`].
 //!
-//! Grants are stored in `_system.database_grants`. They are also reflected
-//! into the user's `accessible_databases` set — new grants add the database
-//! to the set; all privileges revoked removes it.
+//! A privilege is stored in `_system.database_grants`. `DATABASE_OWNER`,
+//! `DATABASE_EDITOR` and `DATABASE_READER` are roles: the user holds the role
+//! scoped to that database, as `GRANT ROLE` stores one. Either form adds the
+//! database to the user's `accessible_databases` set, until the last grant and
+//! role on it are revoked.
 
 use crate::control::catalog_entry::CatalogEntry;
 use crate::control::metadata_proposer::propose_catalog_entry_async;
 use crate::control::security::audit::AuditEvent;
 use crate::control::security::catalog::StoredUser;
-use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::security::identity::{AuthenticatedIdentity, Role};
 use crate::control::state::SharedState;
 use nodedb_types::id::DatabaseId;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::auth_support::{require_database_owner_or_higher, require_superuser_for_target};
+use super::role::{grant_roles_to_user, revoke_roles_from_user};
 use super::support::status;
+
+/// The database-scoped role `name` stands for in `ON DATABASE`, if any.
+fn database_role(name: &str, db_id: DatabaseId) -> Option<Role> {
+    if name.eq_ignore_ascii_case("DATABASE_OWNER") {
+        Some(Role::DatabaseOwner(db_id))
+    } else if name.eq_ignore_ascii_case("DATABASE_EDITOR") {
+        Some(Role::DatabaseEditor(db_id))
+    } else if name.eq_ignore_ascii_case("DATABASE_READER") {
+        Some(Role::DatabaseReader(db_id))
+    } else {
+        None
+    }
+}
 
 /// Expand `privilege` into the canonical keys persisted in `_system.database_grants`.
 ///
@@ -89,7 +106,9 @@ fn authorize_and_resolve_database_grant(
 
 /// Handle `GRANT <privilege> ON DATABASE <name> TO <user>`.
 ///
-/// Accepted privileges: `ALL`, `CREATE COLLECTION`, `SELECT`.
+/// Accepted privileges: `ALL`, `CREATE COLLECTION`, `SELECT`, `CONNECT`, and the
+/// roles `DATABASE_OWNER`, `DATABASE_EDITOR`, `DATABASE_READER`. `ALL` covers the
+/// privileges and no role.
 pub async fn grant_database(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
@@ -105,6 +124,10 @@ pub async fn grant_database(
         &format!("GRANT ON DATABASE {db_name}"),
         "grant database permissions to",
     )?;
+
+    if let Some(role) = database_role(privilege, db_id) {
+        return grant_roles_to_user(state, identity, &[role.to_string()], &user_record).await;
+    }
 
     let privileges = resolve_database_privileges(privilege)?;
 
@@ -147,6 +170,10 @@ pub async fn revoke_database(
         &format!("REVOKE ON DATABASE {db_name}"),
         "revoke database permissions from",
     )?;
+
+    if let Some(role) = database_role(privilege, db_id) {
+        return revoke_roles_from_user(state, identity, &[role.to_string()], &user_record).await;
+    }
 
     let privileges = resolve_database_privileges(privilege)?;
 

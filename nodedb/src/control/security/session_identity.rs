@@ -7,14 +7,37 @@ use smallvec::SmallVec;
 
 use crate::control::security::apikey::ApiKeyRecord;
 use crate::control::security::credential::record::UserRecord;
-use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity, DatabaseSet};
+use crate::control::security::identity::{AuthMethod, AuthenticatedIdentity, DatabaseSet, Role};
 use crate::control::state::SharedState;
+
+/// The databases opened to user `user_id`, who holds `roles`: `DEFAULT`, every
+/// database with a row in `_system.database_grants`, and the database of each
+/// database-scoped role. The role alone opens its database, so a change that
+/// takes the role away closes it too.
+pub(crate) fn granted_databases<'a>(
+    state: &SharedState,
+    user_id: u64,
+    roles: impl IntoIterator<Item = &'a Role>,
+) -> crate::Result<SmallVec<[DatabaseId; 4]>> {
+    let mut databases = SmallVec::from_vec(
+        state
+            .credentials
+            .catalog()
+            .list_user_grant_databases(user_id)?,
+    );
+    for database in roles.into_iter().filter_map(Role::database) {
+        if !databases.contains(&database) {
+            databases.push(database);
+        }
+    }
+    Ok(databases)
+}
 
 /// Build the owner's `DatabaseSet` from a `UserRecord`.
 ///
 /// - Superuser → `DatabaseSet::All`.
 /// - Service account with non-empty `accessible_databases` → `DatabaseSet::Some(...)`.
-/// - Regular user → databases from `_system.database_grants`, always including `DEFAULT`.
+/// - Regular user → [`granted_databases`], always including `DEFAULT`.
 pub(crate) fn build_owner_database_set(state: &SharedState, user: &UserRecord) -> DatabaseSet {
     if user.is_superuser {
         return DatabaseSet::All;
@@ -24,14 +47,11 @@ pub(crate) fn build_owner_database_set(state: &SharedState, user: &UserRecord) -
             user.accessible_databases.iter().copied(),
         ));
     }
-    // Regular user or legacy service account: read from database_grants.
-    let db_ids = state
-        .credentials
-        .catalog()
-        .list_user_grant_databases(user.user_id)
-        .ok()
-        .unwrap_or_else(|| vec![DatabaseId::DEFAULT]);
-    DatabaseSet::Some(SmallVec::from_iter(db_ids))
+    // Regular user or legacy service account.
+    DatabaseSet::Some(
+        granted_databases(state, user.user_id, &user.roles)
+            .unwrap_or_else(|_| SmallVec::from_iter([DatabaseId::DEFAULT])),
+    )
 }
 
 /// Build a session identity from a persisted user, including live database grants.

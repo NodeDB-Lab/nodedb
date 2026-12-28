@@ -8,7 +8,9 @@
 use nodedb_types::id::DatabaseId;
 use smallvec::SmallVec;
 
-use crate::control::security::identity::DatabaseSet;
+use crate::control::security::identity::{DatabaseSet, Role};
+use crate::control::security::role_assignment::parse_role_name;
+use crate::control::security::session_identity::granted_databases;
 use crate::control::state::SharedState;
 
 use super::super::super::result::DdlError;
@@ -135,11 +137,13 @@ pub(super) fn build_owner_database_set_for_user(
                 .map(|&id| crate::types::DatabaseId::new(id)),
         )));
     }
-    // Regular user or legacy service account: read from database_grants.
-    let db_ids = state
-        .credentials
-        .catalog()
-        .list_user_grant_databases(user.user_id)
-        .map_err(|e| DdlError::from_error(&e))?;
-    Ok(DatabaseSet::Some(SmallVec::from_iter(db_ids)))
+    // Regular user or legacy service account.
+    let roles: Vec<Role> = user
+        .roles
+        .iter()
+        .map(|name| parse_role_name(name))
+        .collect();
+    granted_databases(state, user.user_id, &roles)
+        .map(DatabaseSet::Some)
+        .map_err(|e| DdlError::from_error(&e))
 }
