@@ -84,6 +84,14 @@ fn plan_query_at(
     temporal: TemporalScope,
     statement_output: bool,
 ) -> Result<SqlPlan> {
+    if !query.locks.is_empty() {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "SELECT ... FOR UPDATE / FOR SHARE (including NOWAIT and SKIP LOCKED) \
+                     is not supported; use a serializable transaction (BEGIN ... COMMIT) with \
+                     retry on SQLSTATE 40001 instead"
+                .into(),
+        });
+    }
     // `ORDER BY ALL` has no key expressions to convert. Every downstream
     // ORDER BY site would drop it and return unsorted rows, so refuse it here.
     if let Some(order_by) = &query.order_by
