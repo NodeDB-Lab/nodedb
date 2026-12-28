@@ -424,10 +424,9 @@ fn prefiltered_search() -> PhysicalPlan {
 }
 
 fn agents_index_read() -> ReadKey {
-    ReadKey::IndexEq {
-        field: "agent_id".to_string(),
-        value: "a".to_string(),
-    }
+    // Secondary-index reads validate at collection-predicate scope to prevent
+    // write skew on unindexed columns (#758).
+    ReadKey::Predicate
 }
 
 #[tokio::test]
@@ -561,28 +560,17 @@ fn range_scan(
 }
 
 #[test]
-fn indexed_fetch_always_records_index_eq() {
-    // A secondary-index equality read always captures the indexed field +
-    // canonical value.
+fn indexed_fetch_records_predicate() {
+    // A secondary-index equality read returns unindexed columns too, so it
+    // validates at collection-predicate scope to prevent write skew (#758).
     let plan = indexed_fetch("users", "$.email", "a@b.c");
-    assert_eq!(
-        read_key_of(&plan, true),
-        ReadKey::IndexEq {
-            field: "$.email".to_string(),
-            value: "a@b.c".to_string(),
-        }
-    );
+    assert_eq!(read_key_of(&plan, true), ReadKey::Predicate);
 }
 
 #[test]
-fn range_scan_always_records_index_range() {
+fn range_scan_records_predicate() {
+    // A secondary-index range read validates at collection-predicate scope to
+    // prevent write skew on unindexed columns (#758).
     let plan = range_scan("users", "$.age", Some(b"18"), Some(b"65"));
-    assert_eq!(
-        read_key_of(&plan, true),
-        ReadKey::IndexRange {
-            field: "$.age".to_string(),
-            lo: Some("18".to_string()),
-            hi: Some("65".to_string()),
-        }
-    );
+    assert_eq!(read_key_of(&plan, true), ReadKey::Predicate);
 }

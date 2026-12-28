@@ -47,31 +47,15 @@ fn document_read_key(op: &DocumentOp, found: bool) -> ReadKey {
             // predicate: a later insert of the key must still conflict.
             Some(_) | None => ReadKey::Predicate,
         },
-        // Observation is confined to the indexed dimension; `filters` (the
-        // residual compound predicate) is ignored — validating the indexed
-        // dimension is sound.
-        DocumentOp::IndexedFetch { path, value, .. }
-        | DocumentOp::IndexLookup { path, value, .. } => ReadKey::IndexEq {
-            field: path.clone(),
-            value: value.clone(),
-        },
-        // Bound bytes interpreted as UTF-8, same as the scan. One-sided
-        // ranges leave the absent bound `None`.
-        DocumentOp::RangeScan {
-            field,
-            lower,
-            upper,
-            ..
-        } => ReadKey::IndexRange {
-            field: field.clone(),
-            lo: lower
-                .as_ref()
-                .map(|b| String::from_utf8_lossy(b).into_owned()),
-            hi: upper
-                .as_ref()
-                .map(|b| String::from_utf8_lossy(b).into_owned()),
-        },
-        DocumentOp::PointPut { .. }
+        // A secondary-index read returns rows whose unindexed columns are not
+        // reflected in the versioned index entry, so validating only the
+        // indexed value or range misses concurrent updates to other columns
+        // (write skew). Validate at collection-predicate scope, matching
+        // `DocumentOp::Scan`, `KvOp::Scan`, and `ColumnarOp::Scan`.
+        DocumentOp::IndexedFetch { .. }
+        | DocumentOp::IndexLookup { .. }
+        | DocumentOp::RangeScan { .. }
+        | DocumentOp::PointPut { .. }
         | DocumentOp::PointInsert { .. }
         | DocumentOp::PointDelete { .. }
         | DocumentOp::PointUpdate { .. }

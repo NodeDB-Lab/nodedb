@@ -123,11 +123,7 @@ fn an_index_prefilter_records_its_collection_with_its_index_key() {
     assert_eq!(prefilter.len(), 2, "{entries:?}");
     assert!(prefilter.iter().all(|entry| {
         entry.engine == EngineTag::Document
-            && entry.key
-                == ReadKey::IndexEq {
-                    field: "agent_id".to_owned(),
-                    value: "a".to_owned(),
-                }
+            && entry.key == ReadKey::Predicate
             && entry.observed_at.is_none()
     }));
     // One entry on its own vShard, one homed on the search's vShard.
@@ -207,10 +203,7 @@ fn join_bitmap_producers_record_and_a_collectionless_join_records_nothing() {
                 database_id: DatabaseId::DEFAULT,
                 tenant_id: TENANT,
                 collection: "orders".to_owned(),
-                key: ReadKey::IndexEq {
-                    field: "status".to_owned(),
-                    value: "open".to_owned(),
-                },
+                key: ReadKey::Predicate,
                 observed_at: None,
                 home: None,
             },
@@ -219,10 +212,7 @@ fn join_bitmap_producers_record_and_a_collectionless_join_records_nothing() {
                 database_id: DatabaseId::DEFAULT,
                 tenant_id: TENANT,
                 collection: "users".to_owned(),
-                key: ReadKey::IndexEq {
-                    field: "tier".to_owned(),
-                    value: "gold".to_owned(),
-                },
+                key: ReadKey::Predicate,
                 observed_at: None,
                 home: None,
             },
