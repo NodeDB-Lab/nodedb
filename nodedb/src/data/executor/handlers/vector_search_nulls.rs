@@ -124,12 +124,17 @@ impl CoreLoop {
         {
             return Ok(());
         }
+        // Resolve declared primary-key column once before scanning.
+        let pk_col = self.identity_column(database_id, tid, collection);
         let mut seen_ids: HashSet<String> = hits
             .iter()
             .filter_map(|hit| {
-                hit.doc_id
-                    .clone()
-                    .or_else(|| hit.body.as_deref().and_then(extract_row_id))
+                hit.doc_id.clone().or_else(|| {
+                    hit.body
+                        .as_deref()
+                        .and_then(decode_row_object)
+                        .and_then(|map| extract_row_id(&map, &pk_col))
+                })
             })
             .collect();
         let crs = self.crs_context();
@@ -143,10 +148,13 @@ impl CoreLoop {
             if seen_ids.contains(row_id) {
                 return Ok(());
             }
-            if !row_has_null_vector(bytes, field_name) {
+            let Some(map) = decode_row_object(bytes) else {
+                return Ok(());
+            };
+            if !matches!(map.get(field_name), None | Some(Value::Null)) {
                 return Ok(());
             }
-            let row_id_value = extract_row_id(bytes).unwrap_or_else(|| row_id.to_string());
+            let row_id_value = extract_row_id(&map, &pk_col).unwrap_or_else(|| row_id.to_string());
             let hit = VectorSearchHit {
                 id: HybridFusionKey::Headless(u32::MAX),
                 distance: f32::NAN,
@@ -176,31 +184,19 @@ impl CoreLoop {
     }
 }
 
+/// Decode one normalized row body in a single pass using the repository's
+/// first-byte format dispatcher (`doc_format::decode_document_value`).
 fn decode_row_object(bytes: &[u8]) -> Option<std::collections::HashMap<String, Value>> {
-    // `sparse_row_to_native_doc` (strict / vector-sidecar) encodes tagged
-    // `zerompk::to_msgpack_vec(&Value)`; schemaless / KV may be untagged.
-    let value = zerompk::from_msgpack::<Value>(bytes)
-        .ok()
-        .or_else(|| nodedb_types::value_from_msgpack(bytes).ok())
-        .or_else(|| nodedb_types::json_from_msgpack(bytes).ok().map(Value::from))?;
-    match value {
+    match crate::data::executor::doc_format::decode_document_value(bytes).ok()? {
         Value::Object(map) => Some(map),
         _ => None,
     }
 }
 
-fn extract_row_id(bytes: &[u8]) -> Option<String> {
-    let map = decode_row_object(bytes)?;
-    match map.get("id") {
+fn extract_row_id(map: &std::collections::HashMap<String, Value>, pk_col: &str) -> Option<String> {
+    match map.get(pk_col) {
         Some(Value::String(s)) => Some(s.clone()),
         Some(Value::Integer(i)) => Some(i.to_string()),
         _ => None,
     }
-}
-
-fn row_has_null_vector(bytes: &[u8], field_name: &str) -> bool {
-    let Some(map) = decode_row_object(bytes) else {
-        return false;
-    };
-    matches!(map.get(field_name), None | Some(Value::Null))
 }
