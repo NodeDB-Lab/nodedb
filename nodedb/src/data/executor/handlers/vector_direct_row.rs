@@ -231,6 +231,20 @@ impl CoreLoop {
         self.doc_cache
             .invalidate(database_id, tid, collection, &key);
         self.invalidate_aggregate_cache_for_collection(database_id, tid, collection);
+        if !self
+            .declared_text_fields(database_id, tid, collection)
+            .is_empty()
+        {
+            self.inverted
+                .remove_document_at(
+                    database_id,
+                    crate::types::TenantId::new(tid),
+                    collection,
+                    surrogate,
+                    sys_from,
+                )
+                .map_err(ErrorCode::from)?;
+        }
         if let Some(coll) = self.vector_collections.get_mut(index_key) {
             if let Some(row) = &sidecar {
                 coll.payload.delete_row(node_id, &row.fields);
@@ -320,7 +334,44 @@ impl CoreLoop {
         self.doc_cache
             .invalidate(database_id, tid, collection, &key);
         self.invalidate_aggregate_cache_for_collection(database_id, tid, collection);
+        self.sync_vector_direct_fts(database_id, tid, collection, surrogate, sidecar, sys_from)?;
         Ok(())
+    }
+
+    /// Re-index `surrogate`'s declared full-text fields from its tagged
+    /// `sidecar` bytes at `sys_from`. No-op when the collection declares no
+    /// text fields.
+    pub(in crate::data::executor) fn sync_vector_direct_fts(
+        &self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        surrogate: Surrogate,
+        sidecar: &[u8],
+        sys_from: i64,
+    ) -> Result<(), ErrorCode> {
+        let text_fields = self.declared_text_fields(database_id, tid, collection);
+        if text_fields.is_empty() {
+            return Ok(());
+        }
+        let normalized = crate::data::executor::scan_normalize::sparse_body_to_msgpack(
+            sidecar,
+            crate::data::executor::sparse_body_format::SparseBodyFormatRef::VectorSidecar,
+        )
+        .map_err(ErrorCode::from)?;
+        let doc = crate::data::executor::response_codec::decode_body_plain_json(&normalized)
+            .map_err(ErrorCode::from)?;
+        let text = crate::data::executor::fts_text::extract_fts_fields(&doc, text_fields);
+        self.inverted
+            .index_document_at(
+                database_id,
+                crate::types::TenantId::new(tid),
+                collection,
+                surrogate,
+                &text,
+                sys_from,
+            )
+            .map_err(ErrorCode::from)
     }
 
     /// Bookkeeping every completed direct write runs once: seal a full growing
