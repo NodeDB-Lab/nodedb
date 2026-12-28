@@ -58,7 +58,7 @@ fn search_injected_keys(plan: &crate::bridge::envelope::PhysicalPlan) -> &'stati
             &["_surrogate", "score", "fuzzy"]
         }
         PhysicalPlan::Text(TextOp::HybridSearch { .. } | TextOp::HybridSearchTriple { .. }) => {
-            &["_surrogate", "rrf_score", "score", "distance", "fuzzy"]
+            &["_surrogate", "score", "distance", "fuzzy"]
         }
         PhysicalPlan::Query(QueryOp::Exchange(op)) => search_injected_keys(&op.child),
         PhysicalPlan::Query(QueryOp::PostProcess { input, .. }) => search_injected_keys(input),
