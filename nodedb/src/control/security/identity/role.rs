@@ -49,6 +49,24 @@ impl std::fmt::Display for Role {
     }
 }
 
+impl Role {
+    /// The one database this role is scoped to, or `None` for any other role.
+    pub fn database(&self) -> Option<DatabaseId> {
+        match self {
+            Role::DatabaseOwner(db) | Role::DatabaseEditor(db) | Role::DatabaseReader(db) => {
+                Some(*db)
+            }
+            Role::Superuser
+            | Role::ClusterAdmin
+            | Role::TenantAdmin
+            | Role::ReadWrite
+            | Role::ReadOnly
+            | Role::Monitor
+            | Role::Custom(_) => None,
+        }
+    }
+}
+
 impl FromStr for Role {
     type Err = std::convert::Infallible;
 

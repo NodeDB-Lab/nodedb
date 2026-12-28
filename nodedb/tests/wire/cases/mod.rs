@@ -142,6 +142,7 @@ mod database_grant_other_tenant;
 mod database_metrics;
 mod database_name_uniqueness;
 mod database_oracle_and_backup_isolation;
+mod database_role_grant;
 mod database_scoped_ddl_introspection;
 mod ddl_authorization_modes;
 mod ddl_float_width_aliases_strict_kv;
