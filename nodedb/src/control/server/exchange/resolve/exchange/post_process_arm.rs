@@ -407,6 +407,26 @@ pub(in crate::control::server::exchange::resolve) async fn materialize_child_row
     finish_child_rows(state, ctx, &meta, merged, sources).await
 }
 
+/// Whether `plan` emits merged join rows keyed `qualifier.column`, looking
+/// through `Exchange`, `UnbudgetedScan`, and pass-through `PostProcess`.
+pub(super) fn is_merged_join_body(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Query(QueryOp::Exchange(ex)) => is_merged_join_body(&ex.child),
+        PhysicalPlan::Query(QueryOp::UnbudgetedScan(inner)) => is_merged_join_body(inner),
+        PhysicalPlan::Query(QueryOp::PostProcess {
+            input, projection, ..
+        }) => projection.is_empty() && is_merged_join_body(input),
+        PhysicalPlan::Query(
+            QueryOp::HashJoin { .. }
+            | QueryOp::NestedLoopJoin { .. }
+            | QueryOp::SortMergeJoin { .. }
+            | QueryOp::LateralTopK { .. }
+            | QueryOp::LateralLoop { .. },
+        ) => true,
+        _ => false,
+    }
+}
+
 /// Resolve a `QueryOp::PostProcess` node: materialize the child's rows on the
 /// coordinator, then lower to a `ProviderScan` that applies filter → offset →
 /// sort → distinct → project → limit on a single core (its existing tail).
@@ -430,7 +450,12 @@ pub(super) async fn resolve_post_process(
         distinct,
     } = fields;
 
-    let ChildRows { rows, sources } = materialize_child_rows(state, ctx, captures, *input).await?;
+    let merged_join = is_merged_join_body(&input);
+    let ChildRows { rows, mut sources } =
+        materialize_child_rows(state, ctx, captures, *input).await?;
+    if merged_join && !sources.contains(&GatheredSource::MergedJoin) {
+        sources.push(GatheredSource::MergedJoin);
+    }
     Ok(Resolved::Plan(
         Box::new(PhysicalPlan::Query(QueryOp::ProviderScan {
             provider: None,
