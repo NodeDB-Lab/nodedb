@@ -14,6 +14,7 @@ fn parse_vector_string_accepts_all_forms() {
         parse_vector_string("array[1,2,3]"),
         Some(vec![1.0, 2.0, 3.0])
     );
+    assert_eq!(parse_vector_string("{1,0.5,0}"), Some(vec![1.0, 0.5, 0.0]));
     assert_eq!(
         parse_vector_string("ArrayLiteral([Literal(Float(0.9)), Literal(Float(0.1))])"),
         Some(vec![0.9, 0.1])

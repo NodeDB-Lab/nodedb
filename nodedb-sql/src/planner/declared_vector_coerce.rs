@@ -245,6 +245,22 @@ mod tests {
     }
 
     #[test]
+    fn postgresql_array_text_coerces_to_a_vector() {
+        assert_eq!(
+            coerce_to_vector("embedding", SqlValue::String("{1,0.5,0}".into()), 3, false)
+                .expect("float4[] text"),
+            SqlValue::Array(vec![
+                SqlValue::Float(1.0),
+                SqlValue::Float(0.5),
+                SqlValue::Float(0.0),
+            ])
+        );
+        let error = coerce_to_vector("embedding", SqlValue::String("{1,0.5}".into()), 3, false)
+            .expect_err("wrong length");
+        assert!(matches!(error, SqlError::DataException { .. }));
+    }
+
+    #[test]
     fn the_dimension_comes_from_the_type_or_the_declared_text() {
         assert_eq!(
             declared_vector_dim(&column(SqlDataType::Vector(3), None)),
