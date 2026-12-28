@@ -357,7 +357,13 @@ pub(in crate::planner::select) fn apply_order_by(
         // the engine happened to produce. Sort its rows in a post-processing
         // tail instead.
         other => {
-            let sort_keys = if reads_joined_rows(other) && !projects_one_relation(other, scope) {
+            let clears_merged = reads_joined_rows(other)
+                && sort_keys
+                    .iter()
+                    .any(|key| !matches!(key.expr, SqlExpr::Column { .. }));
+            let sort_keys = if clears_merged
+                || (reads_joined_rows(other) && !projects_one_relation(other, scope))
+            {
                 sort_keys
             } else {
                 one_relation_keys(sort_keys, scope)

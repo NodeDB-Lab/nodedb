@@ -95,23 +95,35 @@ fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec
             }
             // Merged rows keep every field once the body drops its SELECT
             // list, and the tail evaluates the expression over them.
+            // Return `original` directly — never `read_evaluated_values` —
+            // because the body did not evaluate `original`.
             _ if merged_rows => {
                 projection.clear();
                 return Ok(original);
             }
-            // A computed sort expression's column references cannot be
-            // enumerated here, so there is no way to prove they survive a
-            // narrowing body. Reject rather than sort by a value that
-            // resolves to NULL on every row and leaves the rows in whatever
-            // order the body produced.
-            _ => {
-                return Err(SqlError::Unsupported {
-                    detail: format!(
-                        "ORDER BY over a computed expression on a {variant} plan whose \
-                         projection narrows the row; project the sort expression's columns \
-                         in the SELECT list"
-                    ),
-                });
+            // Enumerate every column the computed sort expression reads and
+            // widen the body projection so they survive into the tail.
+            // Reject only if the expression contains an unenumerable subquery.
+            expr => {
+                let mut cols = Vec::new();
+                if !collect_expr_columns(expr, &mut cols) {
+                    return Err(SqlError::Unsupported {
+                        detail: format!(
+                            "ORDER BY over a computed expression on a {variant} plan whose \
+                             projection narrows the row; project the sort expression's columns \
+                             in the SELECT list"
+                        ),
+                    });
+                }
+                for (table, name) in cols {
+                    if !projects_column(&original, table.as_deref(), name) {
+                        let qualified = qualified_name(table.as_deref(), name);
+                        if !projection.iter().any(|p| matches!(p, Projection::Column(c) if c.eq_ignore_ascii_case(&qualified))) {
+                            projection.push(Projection::Column(qualified));
+                        }
+                        widened = true;
+                    }
+                }
             }
         }
     }
@@ -126,22 +138,19 @@ fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec
 /// `projection`, which a body below still evaluates, with each evaluated
 /// entry reading the value the body wrote under its alias.
 ///
-/// The body's rows hold each entry's value, not every column the entry
-/// reads. So a tail that restates the list reads the value and never
-/// evaluates the entry again. A renamed column reads its source column,
-/// which the body keeps. A Control-Plane entry evaluates after the rows
-/// return.
+/// The body's rows hold each entry's value under `alias`, not the source
+/// column name. So a tail that restates the list reads `alias` and never
+/// evaluates the entry again. This applies to renamed columns
+/// (`Projection::Computed { expr: SqlExpr::Column { .. }, alias }`) as well
+/// as complex computed expressions. A Control-Plane entry evaluates after the
+/// rows return.
 pub(in crate::planner::select) fn read_evaluated_values(
     projection: Vec<Projection>,
 ) -> Vec<Projection> {
     projection
         .into_iter()
         .map(|entry| match entry {
-            Projection::Computed {
-                expr: SqlExpr::Column { .. },
-                ..
-            }
-            | Projection::Column(_)
+            Projection::Column(_)
             | Projection::CpComputed { .. }
             | Projection::Star
             | Projection::QualifiedStar(_) => entry,
@@ -154,6 +163,62 @@ pub(in crate::planner::select) fn read_evaluated_values(
             },
         })
         .collect()
+}
+
+/// Collect every `(table, name)` column reference inside `expr`.
+///
+/// Returns `false` if `expr` contains a nested `SqlExpr::Subquery`, whose
+/// column references cannot be widened onto the outer body.
+fn collect_expr_columns<'a>(
+    expr: &'a SqlExpr,
+    out: &mut Vec<(&'a Option<String>, &'a str)>,
+) -> bool {
+    match expr {
+        SqlExpr::Column { table, name } => {
+            out.push((table, name.as_str()));
+            true
+        }
+        SqlExpr::Literal(_) | SqlExpr::Wildcard => true,
+        SqlExpr::Subquery(_) => false,
+        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::QuantifiedCompare { left, right, .. } => {
+            collect_expr_columns(left, out) && collect_expr_columns(right, out)
+        }
+        SqlExpr::UnaryOp { expr, .. }
+        | SqlExpr::Cast { expr, .. }
+        | SqlExpr::IsNull { expr, .. } => collect_expr_columns(expr, out),
+        SqlExpr::Function { args, .. } | SqlExpr::ArrayLiteral(args) => {
+            args.iter().all(|arg| collect_expr_columns(arg, out))
+        }
+        SqlExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|e| collect_expr_columns(e, out))
+                && when_then
+                    .iter()
+                    .all(|(w, t)| collect_expr_columns(w, out) && collect_expr_columns(t, out))
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| collect_expr_columns(e, out))
+        }
+        SqlExpr::InList { expr, list, .. } => {
+            collect_expr_columns(expr, out)
+                && list.iter().all(|item| collect_expr_columns(item, out))
+        }
+        SqlExpr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_columns(expr, out)
+                && collect_expr_columns(low, out)
+                && collect_expr_columns(high, out)
+        }
+        SqlExpr::Like { expr, pattern, .. } => {
+            collect_expr_columns(expr, out) && collect_expr_columns(pattern, out)
+        }
+    }
 }
 
 /// Whether `projection` already emits the column `table.name`, under either its
@@ -198,5 +263,122 @@ fn body_projection_mut(plan: &mut SqlPlan) -> Option<&mut Vec<Projection>> {
         | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. })
         | SqlPlan::Subquery { projection, .. } => Some(projection),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SqlValue;
+
+    #[test]
+    fn read_evaluated_values_rewrites_renamed_columns() {
+        let proj = vec![
+            Projection::Computed {
+                expr: SqlExpr::Column {
+                    table: Some("c".into()),
+                    name: "id".into(),
+                },
+                alias: "a".into(),
+            },
+            Projection::Column("keep".into()),
+        ];
+        let rewritten = read_evaluated_values(proj);
+        assert!(matches!(
+            &rewritten[0],
+            Projection::Computed {
+                expr: SqlExpr::Column { table: None, name },
+                alias,
+            } if name == "a" && alias == "a"
+        ));
+        assert!(matches!(&rewritten[1], Projection::Column(c) if c == "keep"));
+    }
+
+    #[test]
+    fn text_search_widens_for_computed_sort_expr() {
+        let mut plan = SqlPlan::TextSearch(TextSearchPlan {
+            collection: "d".into(),
+            shape: crate::types::TextSearchShape::ScoreScan,
+            filters: Vec::new(),
+            scores: Vec::new(),
+            projection: vec![Projection::Column("id".into())],
+            temporal: crate::TemporalScope::default(),
+        });
+        let sort_keys = vec![SortKey {
+            expr: SqlExpr::Function {
+                name: "vector_distance".into(),
+                args: vec![
+                    SqlExpr::Column {
+                        table: None,
+                        name: "emb".into(),
+                    },
+                    SqlExpr::Literal(SqlValue::String("[0,1]".into())),
+                ],
+                distinct: false,
+            },
+            ascending: true,
+            nulls_first: false,
+        }];
+        let tail_proj = retain_sort_columns(&mut plan, &sort_keys).expect("widened");
+        let SqlPlan::TextSearch(TextSearchPlan { projection, .. }) = &plan else {
+            panic!("expected TextSearch");
+        };
+        assert!(
+            projection
+                .iter()
+                .any(|p| matches!(p, Projection::Column(c) if c == "emb"))
+        );
+        assert_eq!(tail_proj.len(), 1);
+    }
+
+    #[test]
+    fn merged_join_path_b_returns_original_unrewritten() {
+        let mut join = SqlPlan::Join {
+            left: Box::new(SqlPlan::ConstantResult {
+                columns: Vec::new(),
+                values: Vec::new(),
+                cast_types: Vec::new(),
+                volatile: false,
+            }),
+            right: Box::new(SqlPlan::ConstantResult {
+                columns: Vec::new(),
+                values: Vec::new(),
+                cast_types: Vec::new(),
+                volatile: false,
+            }),
+            on: Vec::new(),
+            join_type: crate::types::JoinType::Inner,
+            condition: None,
+            limit: None,
+            projection: vec![Projection::Computed {
+                expr: SqlExpr::Column {
+                    table: Some("items".into()),
+                    name: "id".into(),
+                },
+                alias: "x".into(),
+            }],
+            filters: Vec::new(),
+        };
+        let sort_keys = vec![SortKey {
+            expr: SqlExpr::Function {
+                name: "lower".into(),
+                args: vec![SqlExpr::Column {
+                    table: Some("items".into()),
+                    name: "title".into(),
+                }],
+                distinct: false,
+            },
+            ascending: false,
+            nulls_first: false,
+        }];
+        let tail_proj = retain_sort_columns(&mut join, &sort_keys).expect("path b");
+        assert!(matches!(join, SqlPlan::Join { projection, .. } if projection.is_empty()));
+        assert!(matches!(
+            &tail_proj[0],
+            Projection::Computed {
+                expr: SqlExpr::Column { table: Some(t), name },
+                alias,
+            } if t == "items" && name == "id" && alias == "x"
+        ));
     }
 }
