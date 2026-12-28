@@ -58,6 +58,13 @@ fn decode_body(
     body: &[u8],
 ) -> crate::Result<Option<serde_json::Value>> {
     match config {
+        Some(cfg) if cfg.vector_primary.is_some() => {
+            let normalized = crate::data::executor::scan_normalize::sparse_body_to_msgpack(
+                body,
+                crate::data::executor::sparse_body_format::SparseBodyFormatRef::VectorSidecar,
+            )?;
+            crate::data::executor::response_codec::decode_body_plain_json(&normalized).map(Some)
+        }
         Some(cfg) => {
             let strict_schema = match &cfg.storage_mode {
                 nodedb_physical::physical_plan::StorageMode::Strict { schema } => Some(schema),

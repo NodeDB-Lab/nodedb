@@ -364,12 +364,12 @@ impl CoreLoop {
         coll.payload.delete_row(node_id, &old);
         coll.payload.insert_row(node_id, &row.fields);
         let key = StorageKey::for_surrogate(row.surrogate);
-        let written = self
+        let sys_from = self
             .row_version_ordinal(database_id, tid, collection, &key)
-            .and_then(|sys_from| {
-                self.sparse
-                    .put(database_id, tid, collection, &key, &row.sidecar, sys_from)
-            });
+            .map_err(ErrorCode::from)?;
+        let written = self
+            .sparse
+            .put(database_id, tid, collection, &key, &row.sidecar, sys_from);
         if let Err(e) = written {
             // Put the bitmap entries back so the index still describes the
             // sidecar that is actually stored.
@@ -383,6 +383,15 @@ impl CoreLoop {
         }
         self.doc_cache
             .invalidate(database_id, tid, collection, &key);
+        self.invalidate_aggregate_cache_for_collection(database_id, tid, collection);
+        self.sync_vector_direct_fts(
+            database_id,
+            tid,
+            collection,
+            row.surrogate,
+            &row.sidecar,
+            sys_from,
+        )?;
         Ok(())
     }
 }

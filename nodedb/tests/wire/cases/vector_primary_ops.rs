@@ -121,7 +121,7 @@ async fn vector_primary_distance_search_returns_vector_column() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn vector_primary_refuses_search_and_fulltext_indexes() {
+async fn vector_primary_search_index_matches_existing_and_new_rows() {
     let server = TestServer::start().await;
     server
         .exec(
@@ -130,15 +130,67 @@ async fn vector_primary_refuses_search_and_fulltext_indexes() {
         )
         .await
         .unwrap();
+    server
+        .exec("INSERT INTO vf_724 (id, a, e) VALUES ('1', 'machine learning', '[1,0]')")
+        .await
+        .unwrap();
 
-    for ddl in [
-        "CREATE SEARCH INDEX ON vf_724 (a)",
-        "CREATE FULLTEXT INDEX ON vf_724 (a)",
-    ] {
-        let err = server.exec(ddl).await.expect_err(ddl);
-        assert!(
-            err.contains("0A000") || err.contains("not supported"),
-            "{ddl}: unexpected error: {err}"
-        );
-    }
+    // Backfill pre-existing sidecar row on CREATE SEARCH INDEX.
+    server
+        .exec("CREATE SEARCH INDEX ON vf_724 (a)")
+        .await
+        .unwrap();
+    assert_eq!(
+        server
+            .query_rows("SELECT id FROM vf_724 WHERE text_match(a, 'learning') ORDER BY id")
+            .await
+            .unwrap(),
+        vec![vec!["1"]]
+    );
+
+    // Forward-index newly inserted row.
+    server
+        .exec("INSERT INTO vf_724 (id, a, e) VALUES ('2', 'learning to cook', '[0,1]')")
+        .await
+        .unwrap();
+    assert_eq!(
+        server
+            .query_rows("SELECT id FROM vf_724 WHERE text_match(a, 'learning') ORDER BY id")
+            .await
+            .unwrap(),
+        vec![vec!["1"], vec!["2"]]
+    );
+
+    // Re-index updated row: old word disappears, new word matches.
+    server
+        .exec("UPDATE vf_724 SET a = 'rust systems' WHERE id = '1'")
+        .await
+        .unwrap();
+    assert_eq!(
+        server
+            .query_rows("SELECT id FROM vf_724 WHERE text_match(a, 'learning') ORDER BY id")
+            .await
+            .unwrap(),
+        vec![vec!["2"]]
+    );
+    assert_eq!(
+        server
+            .query_rows("SELECT id FROM vf_724 WHERE text_match(a, 'rust') ORDER BY id")
+            .await
+            .unwrap(),
+        vec![vec!["1"]]
+    );
+
+    // Remove deleted row from FTS index.
+    server
+        .exec("DELETE FROM vf_724 WHERE id = '2'")
+        .await
+        .unwrap();
+    assert!(
+        server
+            .query_rows("SELECT id FROM vf_724 WHERE text_match(a, 'learning')")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
