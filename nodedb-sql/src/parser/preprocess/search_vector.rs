@@ -18,20 +18,25 @@ const USING_KEYWORD: &str = "USING";
 const VECTOR_KEYWORD: &str = "VECTOR";
 
 pub fn try_rewrite_search_using_vector(sql: &str) -> Option<String> {
-    try_rewrite_search_using_vector_with(sql, "vector_distance")
+    try_rewrite_search_using_vector_with(sql, "vector_distance", false)
 }
 
 /// Same as [`try_rewrite_search_using_vector`], emitting `__search_vector_distance__`
 /// so the planner can distinguish explicit `SEARCH ... USING VECTOR(...)` from
-/// hand-written `ORDER BY vector_distance(...)`.
+/// hand-written `ORDER BY vector_distance(...)`, and projecting `distance` so
+/// the DSL response keeps its ranking signal.
 pub(super) fn try_rewrite_search_using_vector_strict(sql: &str) -> Option<String> {
-    try_rewrite_search_using_vector_with(sql, "__search_vector_distance__")
+    try_rewrite_search_using_vector_with(sql, "__search_vector_distance__", true)
 }
 
-fn try_rewrite_search_using_vector_with(sql: &str, distance_fn: &str) -> Option<String> {
+fn try_rewrite_search_using_vector_with(
+    sql: &str,
+    distance_fn: &str,
+    include_distance: bool,
+) -> Option<String> {
     let trimmed = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
     let rest = trimmed.trim_start();
-    let (select, consumed) = parse_search_clause(rest, "*", distance_fn)?;
+    let (select, consumed) = parse_search_clause(rest, "*", distance_fn, include_distance)?;
     // A top-level `SEARCH` clause owns the whole statement; anything past the
     // closing paren is not part of the DSL form and must not be rewritten.
     if !rest.get(consumed..)?.trim().is_empty() {
@@ -70,7 +75,8 @@ fn try_rewrite_nested_search_using_vector_with(sql: &str, distance_fn: &str) -> 
         let inner_trimmed = inner.trim_start();
         let leading = inner.len() - inner_trimmed.len();
         let projection = sql.get(..open).and_then(in_operand).unwrap_or("*");
-        let Some((select, consumed)) = parse_search_clause(inner_trimmed, projection, distance_fn)
+        let Some((select, consumed)) =
+            parse_search_clause(inner_trimmed, projection, distance_fn, false)
         else {
             continue;
         };
@@ -122,6 +128,7 @@ fn parse_search_clause(
     input: &str,
     projection: &str,
     distance_fn: &str,
+    include_distance: bool,
 ) -> Option<(String, usize)> {
     let after_search = keyword_rest(input, SEARCH_KEYWORD)?;
     let (collection, rest) = take_identifier(after_search.trim_start())?;
@@ -130,11 +137,20 @@ fn parse_search_clause(
     let (body, consumed_args) = take_parenthesized(after_vector)?;
     let (field, vector_expr, limit) = split_vector_args(body)?;
 
-    let order_by = match field {
+    let order_by = match &field {
         Some(name) => format!("{distance_fn}({name}, {vector_expr})"),
         None => format!("{distance_fn}({vector_expr})"),
     };
-    let select = format!("SELECT {projection} FROM {collection} ORDER BY {order_by} LIMIT {limit}");
+    let projected = if include_distance {
+        let distance_call = match &field {
+            Some(name) => format!("vector_distance({name}, {vector_expr})"),
+            None => format!("vector_distance({vector_expr})"),
+        };
+        format!("{projection}, {distance_call} AS distance")
+    } else {
+        projection.to_string()
+    };
+    let select = format!("SELECT {projected} FROM {collection} ORDER BY {order_by} LIMIT {limit}");
     let consumed = input.len() - after_vector.len() + consumed_args;
     Some((select, consumed))
 }
