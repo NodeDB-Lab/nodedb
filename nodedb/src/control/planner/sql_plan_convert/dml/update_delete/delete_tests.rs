@@ -269,44 +269,34 @@ fn predicate_delete_on_crdt_rejects() {
     assert!(matches!(err, crate::Error::BadRequest { .. }));
 }
 
+/// A key can name no row, so a limit under the number of keys stays with the
+/// filter, and the engine counts the rows it removes.
 #[test]
-fn delete_limit_truncates_target_keys_and_threads_into_bulk_delete() {
+fn a_kv_limit_under_the_key_count_deletes_by_filter() {
     let (ctx, _dir) = ctx_with_catalog();
-    let keys = vec![
-        SqlValue::String("a".to_string()),
-        SqlValue::String("b".to_string()),
-        SqlValue::String("c".to_string()),
-    ];
-    let tasks = convert_delete(
-        "plain",
-        &EngineType::DocumentSchemaless,
-        &[],
-        &keys,
-        Some(1),
-        TenantId::new(0),
-        &ctx,
-    )
-    .expect("convert_delete with limit 1");
-    assert_eq!(tasks.len(), 1);
+    let keys = ["a", "b", "c"].map(|key| SqlValue::String(key.to_string()));
+    let plan_with = |limit| {
+        let mut tasks = convert_delete(
+            "plain",
+            &EngineType::KeyValue,
+            &[],
+            &keys,
+            limit,
+            TenantId::new(0),
+            &ctx,
+        )
+        .expect("convert_delete");
+        assert_eq!(tasks.len(), 1);
+        tasks.remove(0).plan
+    };
     assert!(matches!(
-        &tasks[0].plan,
-        PhysicalPlan::Document(DocumentOp::PointDelete { document_id, .. })
-            if document_id == "a"
+        plan_with(Some(1)),
+        PhysicalPlan::Kv(KvOp::PredicateDelete { limit: Some(1), .. })
     ));
-
-    let pred_tasks = convert_delete(
-        "plain",
-        &EngineType::DocumentSchemaless,
-        &[],
-        &[],
-        Some(2),
-        TenantId::new(0),
-        &ctx,
-    )
-    .expect("convert_delete predicate with limit 2");
-    assert_eq!(pred_tasks.len(), 1);
-    assert!(matches!(
-        &pred_tasks[0].plan,
-        PhysicalPlan::Document(DocumentOp::BulkDelete { limit: Some(2), .. })
-    ));
+    for limit in [None, Some(3)] {
+        assert!(matches!(
+            plan_with(limit),
+            PhysicalPlan::Kv(KvOp::Delete { keys, .. }) if keys.len() == 3
+        ));
+    }
 }

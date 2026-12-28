@@ -65,10 +65,11 @@ pub(super) fn columnar_write(op: &ColumnarOp) -> crate::Result<Option<Replicated
             system_time,
             returning,
             rls_filters,
-            limit: _,
+            limit,
         } => {
             refuse_governed_predicate_dml(collection.as_str(), rls_write_check)?;
             refuse_snapshot_predicate_dml(collection.as_str(), system_time)?;
+            refuse_limited_predicate_delete(collection.as_str(), *limit)?;
             columnar::bulk_delete(
                 collection.as_str(),
                 filters,
@@ -177,6 +178,21 @@ fn refuse_snapshot_predicate_dml(
         detail: format!(
             "columnar predicate UPDATE/DELETE on '{collection}' matching at {system_time:?} \
              cannot be replicated as a predicate: a replica matches the current state"
+        ),
+    })
+}
+
+/// Refuse a columnar predicate DELETE that carries a row limit. Every replica
+/// matches in its own row order, so a limit can remove other rows on each one.
+/// The planner names the selected keys instead.
+fn refuse_limited_predicate_delete(collection: &str, limit: Option<usize>) -> crate::Result<()> {
+    let Some(max) = limit else {
+        return Ok(());
+    };
+    Err(crate::Error::PlanError {
+        detail: format!(
+            "columnar predicate DELETE on '{collection}' with LIMIT {max} cannot be replicated \
+             as a predicate: the rows it removes must be resolved to their keys first"
         ),
     })
 }
