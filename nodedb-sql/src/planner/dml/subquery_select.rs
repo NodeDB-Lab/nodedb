@@ -141,15 +141,17 @@ pub(super) fn plan_dml_selection_query(
         )?;
         let mut out = Vec::new();
         for conj in residual_exprs {
-            if let Ok(converted) =
-                crate::planner::ast_helpers::strip_and_convert_filters_with_catalog(
-                    vec![conj.clone()],
-                    where_ref,
-                    &target_scope,
-                    catalog,
-                )
-            {
-                out.extend(converted);
+            match crate::planner::ast_helpers::strip_and_convert_filters_with_catalog(
+                vec![conj.clone()],
+                where_ref,
+                &target_scope,
+                catalog,
+            ) {
+                Ok(converted) => out.extend(converted),
+                // Expressions supported only by the SELECT planner cannot be
+                // pushed as a `Filter`; the selection query still evaluated them.
+                Err(SqlError::Unsupported { .. } | SqlError::FeatureNotSupported { .. }) => {}
+                Err(other) => return Err(other),
             }
         }
         out
