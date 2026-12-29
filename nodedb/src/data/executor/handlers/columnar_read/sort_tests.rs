@@ -21,3 +21,14 @@ fn numbers_compare_exactly_across_types() {
         Ordering::Less
     );
 }
+
+/// A computed key can hold a duration or an array. Neither orders by its
+/// text: ten hours follow two, and `[10, 1]` follows `[2, 1]`.
+#[test]
+fn durations_and_arrays_order_by_value() {
+    let hours = |h: i64| Value::Duration(nodedb_types::NdbDuration::from_micros(h * 3_600_000_000));
+    assert_eq!(compare_values(&hours(2), &hours(10)), Ordering::Less);
+    let array = |n: i64| Value::Array(vec![Value::Integer(n), Value::Integer(1)]);
+    assert_eq!(compare_values(&array(2), &array(10)), Ordering::Less);
+    assert_eq!(compare_values(&array(-1), &array(-2)), Ordering::Greater);
+}
