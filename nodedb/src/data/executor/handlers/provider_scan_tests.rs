@@ -52,8 +52,8 @@ fn distinct_keys_match_plain_and_native_shapes_without_losing_rich_types() {
     ))
     .expect("text row");
     assert_ne!(
-        distinct_row_key(&uuid, &[]).expect("uuid key"),
-        distinct_row_key(&text, &[]).expect("text key")
+        distinct_row_key(&uuid, &[], &[]).expect("uuid key"),
+        distinct_row_key(&text, &[], &[]).expect("text key")
     );
 }
 
