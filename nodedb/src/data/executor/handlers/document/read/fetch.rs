@@ -226,7 +226,13 @@ impl CoreLoop {
                     true
                 };
                 let scan_limit = if defer_predicates { usize::MAX } else { keep };
-                let audit_budget = if keep == usize::MAX { budget_bytes } else { 0 };
+                // The scan has no row bound of its own when a predicate waits
+                // for the injected columns, so the byte budget bounds it.
+                let audit_budget = if scan_limit == usize::MAX {
+                    budget_bytes
+                } else {
+                    0
+                };
                 let raw = self.sparse.versioned_scan_all_budgeted(
                     crate::engine::sparse::btree_versioned::VersionedScanParams {
                         database_id,

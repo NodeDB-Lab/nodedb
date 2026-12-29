@@ -31,6 +31,16 @@ pub(super) fn lower_subquery_projection(
                 names.push(format!("{qualifier}.*"));
             }
             Projection::Star | Projection::QualifiedStar(_) => return Ok(Vec::new()),
+            // The star of one side under its bare names. The computed entry
+            // `side.* AS *` tells the tail to drop the qualifier.
+            Projection::Computed {
+                expr:
+                    SqlExpr::Column {
+                        table: Some(side),
+                        name,
+                    },
+                alias,
+            } if name == "*" && alias == "*" => names.push(format!("{side}.*")),
             // A renamed column no evaluation writes stays under its source key.
             Projection::Computed {
                 expr: SqlExpr::Column { table, name },

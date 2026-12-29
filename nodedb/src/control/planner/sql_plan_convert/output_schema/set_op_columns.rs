@@ -13,12 +13,16 @@
 //!   timeseries, KV, continuous aggregate) expands into its declared columns.
 //! - A derived table or CTE expands into its body's output columns, when the
 //!   body's own positions are known by this same rule.
+//! - A `*` or `t.*` over a join expands into the columns of each side it
+//!   reaches, when every such side accepts no undeclared column.
 //!
 //! A `*` over a schemaless source has no positional order: its rows carry
 //! whatever fields were stored. Such a branch declares no positions, and the
 //! merge compares by column name instead (see `set_op_merge::row_key`). A `*`
-//! over a join, a lateral join or any other source with no single declared
-//! order counts as schemaless too.
+//! over any other source with no single declared order counts as schemaless
+//! too.
+
+use std::borrow::Cow;
 
 use nodedb_sql::SqlError;
 use nodedb_sql::catalog::{SqlCatalog, SqlCatalogError};
@@ -28,8 +32,8 @@ use nodedb_sql::types::{
 };
 
 use super::build::build_output_schema;
-use super::cte_types::CteTypesCatalog;
-use crate::control::server::response_shape::schema::CpComputedColumn;
+use super::cte_types::{CteTypesCatalog, runnable_branch};
+use crate::control::server::response_shape::schema::{CpComputedColumn, OutputSchema};
 
 /// A catalog that resolves no collection, for a converter that holds no
 /// catalog. Every `*` it sees is schemaless.
@@ -45,30 +49,63 @@ impl SqlCatalog for NoCollectionCatalog {
     }
 }
 
-/// The row keys of `branch`'s output columns in position order.
-///
-/// Empty for a branch whose `*` reads a schemaless source: it declares no
-/// positions. A catalog lookup error is returned.
-pub fn set_op_branch_columns(
-    branch: &SqlPlan,
-    catalog: &dyn SqlCatalog,
-    database_id: nodedb_types::DatabaseId,
-) -> Result<Vec<String>, SqlError> {
-    let schema = build_output_schema(std::slice::from_ref(branch), catalog, database_id, None)?;
-    if schema.is_star && !star_order_known(branch, catalog, database_id, &[])? {
-        return Ok(Vec::new());
-    }
-    Ok(schema.columns.into_iter().map(|c| c.lookup_key).collect())
+/// What a set operation reads from one of its branches.
+pub struct SetOpBranch<'p> {
+    /// The branch as it runs.
+    pub plan: Cow<'p, SqlPlan>,
+    /// The row keys of the output columns in position order. Empty for a
+    /// branch whose `*` reads a schemaless source: it declares no positions.
+    pub columns: Vec<String>,
+    /// The Control-Plane computed columns of the SELECT list, in its order.
+    pub computed: Vec<CpComputedColumn>,
 }
 
-/// The Control-Plane computed columns of `branch`'s SELECT list, in
-/// SELECT-list order. A catalog lookup error is returned.
-pub fn set_op_branch_computed(
-    branch: &SqlPlan,
+/// `branch` as a set operation reads it. A catalog lookup error is returned.
+///
+/// A star of one schemaless join side beside a column of the same name is
+/// refused: with no positions the operation pairs such rows by name, and one
+/// name holds one of the two values.
+pub fn set_op_branch<'p>(
+    branch: &'p SqlPlan,
     catalog: &dyn SqlCatalog,
     database_id: nodedb_types::DatabaseId,
-) -> Result<Vec<CpComputedColumn>, SqlError> {
-    Ok(build_output_schema(std::slice::from_ref(branch), catalog, database_id, None)?.cp_computed)
+) -> Result<SetOpBranch<'p>, SqlError> {
+    let (plan, schema) = runnable_branch(catalog, branch, database_id)?;
+    let ordered = !schema.is_star
+        || schema.star.expanded
+        || star_order_known(branch, catalog, database_id, &[])?;
+    if !ordered && !holds_one_name_per_column(&plan, &schema) {
+        return Err(SqlError::FeatureNotSupported {
+            detail: "a UNION, INTERSECT or EXCEPT branch selects `t.*` of a schemaless relation \
+                     beside another column of the same name. List the columns by name"
+                .into(),
+        });
+    }
+    let columns = if ordered {
+        schema.columns.into_iter().map(|c| c.lookup_key).collect()
+    } else {
+        Vec::new()
+    };
+    Ok(SetOpBranch {
+        plan,
+        columns,
+        computed: schema.cp_computed,
+    })
+}
+
+/// Whether the rows of `plan`, a branch over a join, key each output column
+/// by its own name. A branch over one relation always does.
+fn holds_one_name_per_column(plan: &SqlPlan, schema: &OutputSchema) -> bool {
+    let joined = match plan {
+        SqlPlan::Join { .. } => true,
+        SqlPlan::Subquery { input, .. } => matches!(input.as_ref(), SqlPlan::Join { .. }),
+        _ => false,
+    };
+    !joined
+        || schema
+            .columns
+            .iter()
+            .all(|c| c.lookup_key == c.display_name)
 }
 
 /// Whether the `*` of `plan` expands into a known column order. `ctes`
@@ -110,8 +147,8 @@ fn star_order_known(
         SqlPlan::Intersect { left, .. } | SqlPlan::Except { left, .. } => {
             star_order_known(left, catalog, database_id, ctes)
         }
-        // A join, a lateral join or any other plan has no single declared
-        // column order for a `*` to expand into.
+        // No other plan has a declared column order for a `*` to expand into.
+        // A join's comes from its schema's star layout.
         _ => Ok(false),
     }
 }

@@ -284,43 +284,57 @@ fn output_name(item: &Projection) -> Option<&str> {
     }
 }
 
-/// The body of a CTE or derived table with a star of one join side emitted
-/// under the side's bare column names.
+/// The body of a CTE, a derived table or a set operation branch with its star
+/// of one join side emitted under the side's bare column names.
 ///
 /// `SELECT y.* FROM x JOIN y ...` keeps each field under `y.column`, while
-/// the outer query reads `column`. The join projects [`bare_side_star`] in
-/// place of the star. A body with a second star, a `*`, or an entry beside
-/// the star that is no plain column keeps its projection.
+/// the outer query reads `column`. The body projects [`bare_side_star`] in
+/// place of the star, in the join itself or in the tail over it. A body with
+/// a second star, a `*`, or an entry the Control Plane computes keeps its
+/// projection.
 pub fn side_star_body(body: &SqlPlan) -> Option<SqlPlan> {
-    let SqlPlan::Join { projection, .. } = body else {
-        return None;
+    let mut body = body.clone();
+    let projection = match &mut body {
+        SqlPlan::Join { projection, .. } => projection,
+        SqlPlan::Subquery {
+            input, projection, ..
+        } => {
+            let SqlPlan::Join {
+                projection: joined, ..
+            } = input.as_ref()
+            else {
+                return None;
+            };
+            // An empty tail projection passes the join's own columns through.
+            if projection.is_empty() {
+                *projection = super::post_process::read_evaluated_values(joined.clone());
+            }
+            projection
+        }
+        _ => return None,
     };
-    let mut stars = 0;
+    let mut side = None;
     for item in projection {
         match item {
-            Projection::QualifiedStar(_) => stars += 1,
-            Projection::Column(_)
-            | Projection::Computed {
-                expr: SqlExpr::Column { .. },
-                ..
-            } => {}
-            Projection::Star | Projection::Computed { .. } | Projection::CpComputed { .. } => {
+            Projection::QualifiedStar(name) if side.is_none() => {
+                let star = bare_side_star(name);
+                side = Some(std::mem::replace(item, star));
+            }
+            Projection::Column(_) | Projection::Computed { .. } => {}
+            Projection::Star | Projection::QualifiedStar(_) | Projection::CpComputed { .. } => {
                 return None;
             }
         }
     }
-    if stars != 1 {
-        return None;
+    side.map(|_| body)
+}
+
+/// The entries of `body`'s SELECT list, for a body [`side_star_body`] renamed.
+pub fn side_star_entries(body: &mut SqlPlan) -> &mut [Projection] {
+    match body {
+        SqlPlan::Join { projection, .. } | SqlPlan::Subquery { projection, .. } => projection,
+        _ => &mut [],
     }
-    let mut body = body.clone();
-    if let SqlPlan::Join { projection, .. } = &mut body {
-        for item in projection {
-            if let Projection::QualifiedStar(side) = item {
-                *item = bare_side_star(side);
-            }
-        }
-    }
-    Some(body)
 }
 
 /// Every field of the join side `side`, under its bare name: the renamed

@@ -51,6 +51,30 @@ async fn aggregates_and_sort_keys_read_their_own_relation() {
                 vec![vec!["36"]],
             ),
             (
+                format!(
+                    "SELECT sum(x.n) FILTER (WHERE x.k = 'a'), sum(y.n) FILTER (WHERE x.k = 'a') \
+                     {left}"
+                ),
+                vec![vec!["1", "10"]],
+            ),
+            (
+                format!("SELECT DISTINCT x.k, y.k {left} GROUP BY x.k, y.k ORDER BY 1, 2"),
+                vec![vec!["a", "p"], vec!["b", "q"], vec!["b", ""]],
+            ),
+            (
+                format!(
+                    "SELECT DISTINCT ON (x.k) y.k AS b, x.k AS a {left} GROUP BY x.k, y.k \
+                     ORDER BY x.k, y.k"
+                ),
+                vec![vec!["p", "a"], vec!["q", "b"]],
+            ),
+            (
+                format!(
+                    "SELECT DISTINCT ON (k) k AS z, n FROM {t} GROUP BY k, n ORDER BY k, n DESC"
+                ),
+                vec![vec!["a", "1"], vec!["b", "3"]],
+            ),
+            (
                 format!("SELECT x.k {left} ORDER BY y.k DESC NULLS LAST, x.k"),
                 vec![vec!["b"], vec!["a"], vec!["b"]],
             ),
@@ -65,6 +89,42 @@ async fn aggregates_and_sort_keys_read_their_own_relation() {
         ] {
             assert_eq!(
                 server.query_rows(&sql).await.expect(&sql),
+                expected,
+                "{engine}: {sql}"
+            );
+        }
+    }
+}
+
+/// A row of one side alone holds the USING column in that side only. The next
+/// `USING` join compares the merged column, as the SELECT list reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn using_after_a_full_join_compares_the_merged_column() {
+    let server = TestServer::start().await;
+    for engine in ["document_strict", "document_schemaless", "columnar", "kv"] {
+        let (t, u) = (format!("juf_{engine}"), format!("jug_{engine}"));
+        for sql in [
+            format!("CREATE COLLECTION {t} (id INT PRIMARY KEY, n INT) WITH (engine='{engine}')"),
+            format!("CREATE COLLECTION {u} (id INT PRIMARY KEY, n INT) WITH (engine='{engine}')"),
+            format!("INSERT INTO {t} (id, n) VALUES (1, 1), (3, 3)"),
+            format!("INSERT INTO {u} (id, n) VALUES (1, 10), (4, 40)"),
+        ] {
+            server.exec(&sql).await.expect(&sql);
+        }
+        let all = vec![vec!["1", "10"], vec!["3", ""], vec!["4", "40"]];
+        let matched = vec![vec!["1", "10"], vec!["4", "40"]];
+        for (join, expected) in [
+            ("LEFT JOIN", &all),
+            ("FULL JOIN", &all),
+            ("JOIN", &matched),
+            ("RIGHT JOIN", &matched),
+        ] {
+            let sql = format!(
+                "SELECT id, z.n FROM {t} x FULL JOIN {u} y USING (id) {join} {u} z USING (id) \
+                 ORDER BY 1"
+            );
+            assert_eq!(
+                &server.query_rows(&sql).await.expect(&sql),
                 expected,
                 "{engine}: {sql}"
             );

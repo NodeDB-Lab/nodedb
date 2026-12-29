@@ -108,22 +108,27 @@ fn extract_join_constraint(
         // `USING (k)` names `k` on both sides, so it is not an ambiguous
         // bare reference. Each side reads its own `k` before the rows merge.
         ast::JoinConstraint::Using(columns) => {
-            let keys = columns
-                .iter()
-                .map(|c| {
-                    let name = crate::parser::normalize::normalize_object_name_checked(c)?;
-                    scope.check_using_column(right_ref, &name)?;
-                    let r_qual = right_ref
-                        .map(|r| format!("{r}.{name}"))
-                        .unwrap_or_else(|| name.clone());
-                    for left_id in left_ids {
-                        let l_qual = format!("{left_id}.{name}");
-                        check_equi_key_types(&l_qual, &r_qual, scope)?;
+            let mut keys = Vec::with_capacity(columns.len());
+            let mut condition = None;
+            for c in columns {
+                let name = crate::parser::normalize::normalize_object_name_checked(c)?;
+                scope.check_using_column(right_ref, &name)?;
+                let merged = right_ref.and_then(|right| scope.merged_using_condition(right, &name));
+                match merged {
+                    Some(equal) => {
+                        condition = Some(match condition {
+                            None => equal,
+                            Some(earlier) => SqlExpr::BinaryOp {
+                                left: Box::new(earlier),
+                                op: crate::types::BinaryOp::And,
+                                right: Box::new(equal),
+                            },
+                        });
                     }
-                    Ok((name.clone(), name))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok((keys, None))
+                    None => keys.push((name.clone(), name)),
+                }
+            }
+            Ok((keys, condition))
         }
         ast::JoinConstraint::Natural => Err(SqlError::Unsupported {
             detail: "NATURAL JOIN is not supported; use explicit ON or USING clause".into(),

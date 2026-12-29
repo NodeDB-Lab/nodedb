@@ -12,10 +12,10 @@ use sqlparser::ast;
 use super::order_by::group_row_exprs;
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::aggregate_cp_wrap::group_row_projection;
+use crate::planner::aggregate_cp_wrap::{group_row_expr, group_row_projection};
 use crate::planner::join::distinct_on::{FirstRowPerGroup, SelectDistinct, first_row_per_group};
 use crate::resolver::columns::TableScope;
-use crate::types::{CtePlan, SqlPlan};
+use crate::types::{CtePlan, SortKey, SqlPlan};
 
 /// `plan`, a grouped plan with its ORDER BY attached, with `distinct`
 /// applied to its group rows. `items` is the raw SELECT list.
@@ -110,6 +110,20 @@ fn distinct_on_groups(
         sort_keys: Vec::new(),
     };
     let projection = group_row_projection(&grouped, items, functions, scope)?;
+    // The rows ranked here carry their final names: a key its SELECT alias.
+    let partition_by = partition_by
+        .into_iter()
+        .map(|expr| group_row_expr(&grouped, expr))
+        .collect::<Result<Vec<_>>>()?;
+    let sort_keys = sort_keys
+        .into_iter()
+        .map(|key| {
+            Ok(SortKey {
+                expr: group_row_expr(&grouped, key.expr)?,
+                ..key
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     first_row_per_group(FirstRowPerGroup {
         input: grouped,
         filters: Vec::new(),

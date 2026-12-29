@@ -10,6 +10,8 @@ use nodedb_physical::physical_plan::{
     EnforcementOptions, PeriodLockConfig, RegisteredIndex, StorageMode,
 };
 
+use nodedb_types::columnar::ColumnType;
+
 use crate::bootstrap::constraint_reconcile::CollectionSource;
 use crate::control::security::catalog::StoredCollection;
 use crate::control::security::catalog::types::CheckConstraintDef;
@@ -128,8 +130,9 @@ fn declared_vector_fields(coll: &StoredCollection) -> Vec<(String, usize)> {
         .collect()
 }
 
-/// The declared numeric columns of a schemaless or KV collection, which the
-/// Data Plane re-types on every write.
+/// The declared numeric columns of a schemaless collection, and the numeric
+/// and timestamp columns of a KV collection, which the Data Plane re-types on
+/// every write.
 ///
 /// A schemaless collection reads them from its declared text. A KV
 /// collection reads them from its typed schema, the source its wire types
@@ -168,6 +171,14 @@ pub(crate) fn declared_columns(coll: &StoredCollection) -> Vec<DeclaredColumn> {
                 .map(|column| DeclaredColumn {
                     raw_body: raw == Some(column.name.as_str()),
                     ..column
+                })
+                // A raw body is text, so its timestamp stays the text given.
+                .filter(|column| {
+                    !column.raw_body
+                        || !matches!(
+                            column.column_type,
+                            ColumnType::Timestamp | ColumnType::Timestamptz
+                        )
                 })
                 .collect()
         }

@@ -21,6 +21,18 @@ fn index_cursor_position(cursor: &[u8]) -> usize {
         .map_or(0, |pos| usize::try_from(pos).unwrap_or(usize::MAX))
 }
 
+/// The number a table cursor holds, as 8 or 4 big-endian bytes. Any other
+/// length starts the walk.
+fn cursor_number(cursor: &[u8]) -> u64 {
+    if let Some(bytes) = cursor.first_chunk::<8>() {
+        u64::from_be_bytes(*bytes)
+    } else if let Some(bytes) = cursor.first_chunk::<4>() {
+        u64::from(u32::from_be_bytes(*bytes))
+    } else {
+        0
+    }
+}
+
 impl KvEngine {
     /// SCAN: cursor-based iteration with optional key pattern matching and
     /// index-accelerated predicate pushdown.
@@ -129,16 +141,7 @@ impl KvEngine {
             });
         }
 
-        let cursor_idx = if cursor.len() >= 8 {
-            u64::from_be_bytes([
-                cursor[0], cursor[1], cursor[2], cursor[3], cursor[4], cursor[5], cursor[6],
-                cursor[7],
-            ]) as usize
-        } else if cursor.len() >= 4 {
-            u32::from_be_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]) as usize
-        } else {
-            0
-        };
+        let cursor_idx = cursor_number(cursor) as usize;
         let next_cursor_idx =
             table.visit_with_surrogate(cursor_idx, count, now_ms, match_pattern, |k, v, s| {
                 if surrogate_visible(s.as_u32()) {
@@ -151,6 +154,50 @@ impl KvEngine {
             Vec::new()
         } else {
             (next_cursor_idx as u32).to_be_bytes().to_vec()
+        })
+    }
+
+    /// Visit one page of a client's cursor walk. Writes can run between its
+    /// pages, and a key that stays for the whole walk is still visited.
+    ///
+    /// Takes the inputs of [`Self::scan_visit`] and reads the table alone: the
+    /// position of an index candidate moves when a write adds or removes one.
+    /// `f` checks every filter. A page can keep more than `params.count` rows.
+    ///
+    /// Returns the cursor of the next page, empty when the walk is done. An
+    /// `Err` from `f` stops the walk and comes back unchanged.
+    pub fn scan_page_visit<E, F>(&self, params: KvScanParams<'_>, mut f: F) -> Result<Vec<u8>, E>
+    where
+        F: FnMut(&[u8], &[u8], Surrogate) -> Result<bool, E>,
+    {
+        let tkey = table_key(params.database_id, params.tenant_id, params.collection);
+        if !self.table_identity_matches(
+            tkey,
+            params.database_id,
+            params.tenant_id,
+            params.collection,
+        ) {
+            return Ok(Vec::new());
+        }
+        let Some(table) = self.tables.get(&tkey) else {
+            return Ok(Vec::new());
+        };
+        let next = table.visit_page(
+            cursor_number(params.cursor),
+            params.count,
+            params.now_ms,
+            params.match_pattern,
+            |key, value, surrogate| {
+                let visible = params
+                    .surrogate_ceiling
+                    .is_none_or(|ceiling| surrogate.as_u32() <= ceiling);
+                Ok(visible && f(key, value, surrogate)?)
+            },
+        )?;
+        Ok(if next == 0 {
+            Vec::new()
+        } else {
+            next.to_be_bytes().to_vec()
         })
     }
 }

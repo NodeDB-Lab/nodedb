@@ -114,6 +114,7 @@ impl CoreLoop {
         // kept rows are the answer, so the read stops there. The filter, the
         // clone ceiling and the overlay run inside the read, so only rows
         // that survive them count. A sort needs every matching row first.
+        let pages = include_cursor && sort_keys.is_empty();
         let keep = if sort_keys.is_empty() {
             count
         } else {
@@ -138,6 +139,7 @@ impl CoreLoop {
             } else {
                 KeptExtras::None
             },
+            cursor_walk: pages,
             budget_bytes: self.effective_scan_budget_bytes(),
             deadline: &deadline,
         }) {
@@ -182,10 +184,14 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
-        // The one row cut, after every stage that picks or orders rows.
-        result_entries.truncate(count);
+        // The one row cut, after every stage that picks or orders rows. The
+        // cursor of a page names what follows its last row, so a page stays
+        // whole.
+        if !pages {
+            result_entries.truncate(count);
+        }
 
-        let payload = if include_cursor && sort_keys.is_empty() {
+        let payload = if pages {
             encode_cursor_page_payload(&next_cursor, &result_entries)
         } else {
             // Build response as flat msgpack array — same format as document/columnar scan.
@@ -260,6 +266,7 @@ impl CoreLoop {
                     .txn_id
                     .filter(|_| system_time.merges_txn_overlay()),
                 extras: KeptExtras::Surrogates,
+                cursor_walk: false,
                 budget_bytes: self.effective_scan_budget_bytes(),
                 deadline: &deadline,
             })

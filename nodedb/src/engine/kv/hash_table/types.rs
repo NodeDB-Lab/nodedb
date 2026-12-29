@@ -222,6 +222,16 @@ impl KvHashTable {
         self.rehash_source.as_ref().map(|s| s.len()).unwrap_or(0)
     }
 
+    /// The slots of the primary table.
+    pub(crate) fn primary_slots(&self) -> &[Option<KvEntry>] {
+        &self.slots
+    }
+
+    /// The slots of the old table while a rehash runs.
+    pub(crate) fn rehash_slots(&self) -> Option<&[Option<KvEntry>]> {
+        self.rehash_source.as_deref()
+    }
+
     /// Access a slot in the primary table by index.
     pub(crate) fn primary_slot(&self, idx: usize) -> Option<&KvEntry> {
         self.slots[idx].as_ref()

@@ -186,3 +186,56 @@ async fn resp_scan_25_keys_count_10_and_mid_scan_write() {
         seen_with_write.difference(&allowed).collect::<Vec<_>>()
     );
 }
+
+/// The usual clean-up loop: scan a page, delete some of its keys, go on. New
+/// keys arrive in the same loop. A key that stays is returned at least once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resp_scan_returns_every_key_that_stays() {
+    let server = TestServer::start().await;
+    server
+        .exec(
+            "CREATE COLLECTION scan_stay_kv (key TEXT PRIMARY KEY, value TEXT) WITH (engine='kv')",
+        )
+        .await
+        .expect("create kv collection");
+    let pw = format!("scan-stay-{}-secret", std::process::id());
+    server.create_user("scan_stay_user", &pw, "readwrite").await;
+    let mut resp =
+        resp_client::session(resp_addr(&server), "scan_stay_user", &pw, "scan_stay_kv").await;
+
+    let mut stays = BTreeSet::new();
+    for i in 0..300 {
+        let key = if i % 2 == 0 {
+            format!("gone:{i}")
+        } else {
+            stays.insert(format!("stay:{i}"));
+            format!("stay:{i}")
+        };
+        let set = resp.cmd(&["SET", &key, "v"]).await;
+        assert!(!set.is_error(), "SET {key} failed: {set:?}");
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut cursor = "0".to_string();
+    let mut added = 0;
+    for _ in 0..500 {
+        let (next, keys) = parse_scan_reply(resp.cmd(&["SCAN", &cursor, "COUNT", "10"]).await);
+        for key in keys.iter().filter(|key| key.starts_with("gone:")) {
+            resp.cmd(&["DEL", key]).await;
+        }
+        if added < 400 {
+            for _ in 0..10 {
+                resp.cmd(&["SET", &format!("new:{added}"), "v"]).await;
+                added += 1;
+            }
+        }
+        seen.extend(keys);
+        cursor = next;
+        if cursor == "0" {
+            break;
+        }
+    }
+    assert_eq!(cursor, "0", "SCAN did not end");
+    let missed: Vec<&String> = stays.difference(&seen).collect();
+    assert!(missed.is_empty(), "SCAN never returned {missed:?}");
+}

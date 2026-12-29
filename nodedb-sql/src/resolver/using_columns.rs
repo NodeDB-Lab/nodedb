@@ -8,12 +8,15 @@
 //! `GROUP BY k`, `ORDER BY k`) resolve without ambiguity while still rejecting
 //! ambiguity when an unrelated table outside the `USING` chain also defines `k`.
 
+use std::collections::HashMap;
+
 use sqlparser::ast;
 
 use crate::error::Result;
 use crate::parser::normalize::normalize_object_name_checked;
 use crate::resolver::column_naming::ColumnNaming;
 use crate::resolver::columns::{ResolvedTable, TableScope};
+use crate::types::{BinaryOp, SqlExpr};
 
 /// Metadata for a column coalesced by one or more `JOIN ... USING` clauses.
 #[derive(Debug, Clone)]
@@ -25,6 +28,9 @@ pub(crate) struct UsingBinding {
     /// When a `FULL OUTER JOIN ... USING` participates, every side whose
     /// `qualifier.col` must be passed to `COALESCE(...)`.
     coalesce_sides: Option<Vec<String>>,
+    /// For each relation joined after a `FULL OUTER JOIN ... USING`, by its
+    /// key: the sides whose merged column the join compares with its own.
+    merged_before: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -79,7 +85,11 @@ impl TableScope {
                     participants: vec![left_key.clone()],
                     canonical: left_key.clone(),
                     coalesce_sides: None,
+                    merged_before: HashMap::new(),
                 });
+            if let Some(sides) = &entry.coalesce_sides {
+                entry.merged_before.insert(right_key.clone(), sides.clone());
+            }
             if !entry.participants.contains(&left_key) {
                 entry.participants.push(left_key.clone());
             }
@@ -158,16 +168,38 @@ impl TableScope {
             return None;
         }
         let binding = self.using_columns.get(col)?;
-        let sides = binding.coalesce_sides.as_ref()?;
-        let qualifiers: Vec<String> = sides
-            .iter()
-            .filter_map(|key| {
-                self.tables
-                    .get(key)
-                    .and_then(|t| t.row_qualifier().map(str::to_owned))
-            })
-            .collect();
+        let qualifiers = self.row_qualifiers(binding.coalesce_sides.as_ref()?);
         (qualifiers.len() >= 2).then_some(qualifiers)
+    }
+
+    /// The join condition of `USING (col)` for the relation `right_key`, when
+    /// a `FULL OUTER JOIN ... USING` before it merged `col`: a row of one side
+    /// alone holds the value in that side's column. `None` when one relation
+    /// holds `col` for every row, so the column itself is the key.
+    pub(crate) fn merged_using_condition(&self, right_key: &str, col: &str) -> Option<SqlExpr> {
+        let sides = self.using_columns.get(col)?.merged_before.get(right_key)?;
+        let column = |table: String| SqlExpr::Column {
+            table: Some(table),
+            name: col.to_string(),
+        };
+        let merged = self.row_qualifiers(sides);
+        let right = self.tables.get(right_key)?.row_qualifier()?.to_owned();
+        (merged.len() >= 2).then(|| SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::Function {
+                name: "coalesce".into(),
+                args: merged.into_iter().map(column).collect(),
+                distinct: false,
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(column(right)),
+        })
+    }
+
+    /// The qualifier the merged rows key each relation of `keys` by.
+    fn row_qualifiers(&self, keys: &[String]) -> Vec<String> {
+        keys.iter()
+            .filter_map(|key| self.tables.get(key)?.row_qualifier().map(str::to_owned))
+            .collect()
     }
 }
 

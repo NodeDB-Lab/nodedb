@@ -58,10 +58,15 @@ impl DeclaredColumn {
 
     /// The typed schema column `column`, with its declared width.
     ///
-    /// `Some` only for a column type that fixes the stored numeric value, as
-    /// [`Self::from_declared`] decides.
+    /// `Some` for a column type that fixes the stored numeric value, as
+    /// [`Self::from_declared`] decides, and for a timestamp. A typed schema
+    /// stores a timestamp as an instant, whichever route wrote its text.
     pub fn from_column_def(column: &ColumnDef) -> Option<Self> {
-        fixes_stored_value(&column.column_type).then(|| Self {
+        let instant = matches!(
+            column.column_type,
+            ColumnType::Timestamp | ColumnType::Timestamptz
+        );
+        (instant || fixes_stored_value(&column.column_type)).then(|| Self {
             name: column.name.clone(),
             column_type: column.column_type,
             int_width: column.int_width,

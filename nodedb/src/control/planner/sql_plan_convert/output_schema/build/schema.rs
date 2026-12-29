@@ -30,7 +30,7 @@ use crate::control::server::response_shape::types::DdlColType;
 
 use super::super::alias_keys::key_by_alias;
 use super::super::columns::schema_from_star_sides;
-use super::super::cte_types::{CatalogRef, CteTypesCatalog};
+use super::super::cte_types::{CatalogRef, CteTypesCatalog, runnable_branch};
 use super::super::lateral_star::{LateralInner, lateral_star_sides};
 use super::super::returning::build_returning_schema;
 use super::aggregate::{AggregateShape, aggregate_schema, timeseries_group_schema};
@@ -247,18 +247,13 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
         SqlPlan::Union { inputs, .. } => match inputs.first() {
             Some(first) => OutputSchema {
                 cp_computed: Vec::new(),
-                ..build_output_schema(std::slice::from_ref(first), catalog, database_id, returning)?
+                ..runnable_branch(&CatalogRef(catalog), first, database_id)?.1
             },
             None => OutputSchema::default(),
         },
         SqlPlan::Intersect { left, .. } | SqlPlan::Except { left, .. } => OutputSchema {
             cp_computed: Vec::new(),
-            ..build_output_schema(
-                std::slice::from_ref(left.as_ref()),
-                catalog,
-                database_id,
-                returning,
-            )?
+            ..runnable_branch(&CatalogRef(catalog), left, database_id)?.1
         },
         SqlPlan::RecursiveValue(RecursiveValuePlan { columns, .. }) => OutputSchema {
             columns: columns

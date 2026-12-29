@@ -49,6 +49,9 @@ pub(super) struct KvScanRead<'a> {
     /// The transaction whose staged writes the read folds in.
     pub overlay_txn: Option<TxnId>,
     pub extras: KeptExtras,
+    /// The read is one page of a client's cursor walk, and writes can run
+    /// between two pages. It can keep more than `keep` rows.
+    pub cursor_walk: bool,
     /// `QueryTuning::max_scan_result_bytes`. `0` disables the bound.
     pub budget_bytes: usize,
     pub deadline: &'a DeadlineCheck,
@@ -172,6 +175,7 @@ impl CoreLoop {
             system_time,
             overlay_txn,
             extras,
+            cursor_walk,
             budget_bytes,
             deadline,
         } = read;
@@ -246,21 +250,25 @@ impl CoreLoop {
             )?
         } else {
             let probe = eq_index_probe(filters);
-            self.kv_engine.scan_visit(
-                KvScanParams {
-                    database_id: did,
-                    tenant_id: tid,
-                    collection,
-                    cursor,
-                    count: keep,
-                    now_ms,
-                    match_pattern,
-                    filter_field: probe.as_ref().map(|(field, _)| *field),
-                    filter_value: probe.as_ref().map(|(_, key)| key.as_slice()),
-                    surrogate_ceiling,
-                },
-                |key, value, surrogate| offer_base(key, value, None, surrogate),
-            )?
+            let params = KvScanParams {
+                database_id: did,
+                tenant_id: tid,
+                collection,
+                cursor,
+                count: keep,
+                now_ms,
+                match_pattern,
+                filter_field: probe.as_ref().map(|(field, _)| *field),
+                filter_value: probe.as_ref().map(|(_, key)| key.as_slice()),
+                surrogate_ceiling,
+            };
+            let mut offer =
+                |key: &[u8], value: &[u8], surrogate| offer_base(key, value, None, surrogate);
+            if cursor_walk {
+                self.kv_engine.scan_page_visit(params, offer)?
+            } else {
+                self.kv_engine.scan_visit(params, &mut offer)?
+            }
         };
         sink.out.next_cursor = next_cursor;
 

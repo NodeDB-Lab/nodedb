@@ -1,4 +1,12 @@
 use super::*;
+
+fn kept<'a>(names: &'a [String], join_sides: &'a [String]) -> RowProjection<'a> {
+    RowProjection {
+        names,
+        join_sides,
+        bare_sides: &[],
+    }
+}
 use nodedb_types::Value;
 
 #[test]
@@ -13,7 +21,7 @@ fn native_provider_projection_preserves_types_and_qualified_names() {
         .collect(),
     ))
     .expect("native row");
-    let projected = project_row_by_names(&row, &["payload".into()], &[]).expect("project");
+    let projected = project_row_by_names(&row, &kept(&["payload".into()], &[])).expect("project");
     let doc = nodedb_types::object_msgpack::decode_object(&projected).expect("object");
     assert_eq!(doc.get("a.payload"), Some(&value));
     assert!(doc.get("a.other").is_none());
@@ -36,8 +44,8 @@ fn distinct_keys_match_plain_and_native_shapes_without_losing_rich_types() {
     .expect("native row");
     let projection = ["key".into()];
     assert_eq!(
-        distinct_row_key(&plain, &projection, &[]).expect("plain key"),
-        distinct_row_key(&native, &projection, &[]).expect("native key")
+        distinct_row_key(&plain, &kept(&projection, &[])).expect("plain key"),
+        distinct_row_key(&native, &kept(&projection, &[])).expect("native key")
     );
     let uuid = zerompk::to_msgpack_vec(&Value::Object(
         [("key".into(), Value::Uuid("uuid".into()))]
@@ -52,8 +60,8 @@ fn distinct_keys_match_plain_and_native_shapes_without_losing_rich_types() {
     ))
     .expect("text row");
     assert_ne!(
-        distinct_row_key(&uuid, &[], &[]).expect("uuid key"),
-        distinct_row_key(&text, &[], &[]).expect("text key")
+        distinct_row_key(&uuid, &kept(&[], &[])).expect("uuid key"),
+        distinct_row_key(&text, &kept(&[], &[])).expect("text key")
     );
 }
 
@@ -86,14 +94,48 @@ fn a_missing_join_side_projects_as_null_and_never_as_the_other_side() {
     let sides = ["x".to_string(), "y".to_string()];
     for row in [plain, native] {
         let projected =
-            project_row_by_names(&row, &["y.name".into(), "x.id".into()], &sides).expect("project");
+            project_row_by_names(&row, &kept(&["y.name".into(), "x.id".into()], &sides))
+                .expect("project");
         let doc = nodedb_types::object_msgpack::decode_object(&projected).expect("object");
         assert_eq!(doc.get("y.name"), Some(&Value::Null));
         assert_eq!(doc.get("x.id"), Some(&Value::Integer(2)));
         assert_eq!(doc.get("name"), None);
 
-        let derived = project_row_by_names(&row, &["t.name".into()], &sides).expect("project");
+        let derived =
+            project_row_by_names(&row, &kept(&["t.name".into()], &sides)).expect("project");
         let doc = nodedb_types::object_msgpack::decode_object(&derived).expect("object");
         assert_eq!(doc.get("name"), Some(&Value::String("siti".into())));
     }
+}
+
+/// `SELECT y.* FROM x JOIN y` in a derived table: the outer query reads
+/// `id`, and the other side's `id` is not that column. A field the list names
+/// under its qualifier keeps it.
+#[test]
+fn a_star_of_one_side_is_written_under_bare_names() {
+    let row = zerompk::to_msgpack_vec(&Value::Object(
+        [
+            ("x.id".into(), Value::Integer(1)),
+            ("x.k".into(), Value::Integer(2)),
+            ("y.id".into(), Value::Integer(3)),
+            ("y.k".into(), Value::Integer(4)),
+        ]
+        .into_iter()
+        .collect(),
+    ))
+    .expect("row");
+    let projected = project_row_by_names(
+        &row,
+        &RowProjection {
+            names: &["y.*".into(), "x.k".into()],
+            join_sides: &["x".into(), "y".into()],
+            bare_sides: &["y".into()],
+        },
+    )
+    .expect("project");
+    let doc = nodedb_types::object_msgpack::decode_object(&projected).expect("object");
+    assert!(doc.get("x.id").is_none() && doc.get("y.id").is_none());
+    assert_eq!(doc.get("id"), Some(&Value::Integer(3)));
+    assert_eq!(doc.get("k"), Some(&Value::Integer(4)));
+    assert_eq!(doc.get("x.k"), Some(&Value::Integer(2)));
 }

@@ -10,7 +10,9 @@ use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::normalize_ident;
 use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
-use crate::planner::agg_naming::group_key_row_names;
+use crate::planner::agg_naming::{
+    aggregate_final_name, aggregate_row_name, group_key_final_names, group_key_row_names,
+};
 use crate::planner::aggregate_order::compute_output_order_by_item;
 use crate::planner::cp_projection::ast_calls_sequence_accessor;
 use crate::planner::group_key_bind::{
@@ -52,18 +54,12 @@ impl<'a> GroupRow<'a> {
                 ..
             } => {
                 let key_names = key_names(group_by);
-                // The aggregate renames each aliased key to its alias.
-                let row_names = key_names
-                    .iter()
-                    .enumerate()
-                    .map(|(index, name)| {
-                        group_by_aliases
-                            .get(index)
-                            .cloned()
-                            .flatten()
-                            .unwrap_or_else(|| name.clone())
-                    })
-                    .collect();
+                // The aggregate renames an aliased key to its alias, unless
+                // another cell of the row ends under that name.
+                let aggregate_names: Vec<&str> =
+                    aggregates.iter().map(|a| a.alias.as_str()).collect();
+                let row_names =
+                    group_key_final_names(&key_names, group_by_aliases, &aggregate_names);
                 Ok(Self {
                     group_by,
                     key_names,
@@ -119,6 +115,13 @@ impl<'a> GroupRow<'a> {
     /// The renames that read an expression over the input relations, with
     /// its computed keys bound, from the finalized row.
     fn names(&self) -> GroupRowNames {
+        // An aggregate aliased to a key's row name carries a key of its own
+        // until the row takes its final names.
+        let shadowed = self.aggregates.iter().filter_map(|aggregate| {
+            let from = aggregate_row_name(&aggregate.alias, &self.key_names);
+            let to = aggregate_final_name(&aggregate.alias, &self.key_names, &self.row_names);
+            (from != aggregate.alias).then_some(((None, from), to))
+        });
         GroupRowNames {
             renames: self
                 .group_by
@@ -132,6 +135,7 @@ impl<'a> GroupRow<'a> {
                     };
                     ((table, from.clone()), to.clone())
                 })
+                .chain(shadowed)
                 .collect(),
         }
     }

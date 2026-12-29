@@ -9,10 +9,13 @@
 //! column read through a CTE or a derived table then carries the type its
 //! body gives it, exactly as a plain `SELECT` of the body does.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use nodedb_sql::SqlError;
 use nodedb_sql::catalog::{ArrayCatalogView, SqlCatalog, SqlCatalogError};
 use nodedb_sql::types::query::EngineType;
-use nodedb_sql::types::{CollectionInfo, ColumnInfo, Projection, SqlPlan};
+use nodedb_sql::types::{CollectionInfo, ColumnInfo, Projection, SqlExpr, SqlPlan};
 use nodedb_sql::types_expr::SqlDataType;
 use nodedb_types::columnar::{FloatWidth, IntWidth};
 
@@ -177,22 +180,54 @@ pub(in crate::control::planner::sql_plan_convert) fn runnable_definitions(
     Ok(CteTypesCatalog::build(catalog, definitions, database_id)?.plans)
 }
 
+/// `branch` of a set operation as it runs, and the schema of its rows.
+///
+/// The operation pairs its branches by position, and rows of a schemaless
+/// source by name. A star of one join side therefore emits its bare column
+/// names here, as it does in a derived table.
+pub(in crate::control::planner::sql_plan_convert) fn runnable_branch<'p>(
+    catalog: &dyn SqlCatalog,
+    branch: &'p SqlPlan,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<(Cow<'p, SqlPlan>, OutputSchema), SqlError> {
+    let schema = build_output_schema(std::slice::from_ref(branch), catalog, database_id, None)?;
+    Ok(match bare_side_star(branch, &schema) {
+        Some((plan, schema)) => (Cow::Owned(plan), schema),
+        None => (Cow::Borrowed(branch), schema),
+    })
+}
+
 /// `body` and its `schema` with the star of one join side read by bare
-/// column names. `None` when `body` holds no such star, or when two of its
-/// output columns share a name and one bare key cannot hold both.
+/// column names. `None` when `body` holds no such star.
+///
+/// A column named beside the star can share a star column's name. It keeps
+/// its qualified row key, so the row holds both values. `None` when two named
+/// columns share a name, or when such a column is computed.
 fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, OutputSchema)> {
-    let plan = nodedb_sql::planner::select::side_star_body(body)?;
-    let mut names = std::collections::HashSet::with_capacity(schema.columns.len());
-    if !schema
-        .columns
-        .iter()
-        .all(|column| names.insert(column.display_name.as_str()))
-    {
-        return None;
-    }
+    let mut plan = nodedb_sql::planner::select::side_star_body(body)?;
     let mut schema = schema.clone();
-    for column in &mut schema.columns {
-        column.lookup_key = column.display_name.clone();
+    let [span] = schema.star.spans.as_slice() else {
+        return None;
+    };
+    let star = span.columns.clone();
+    let starred: HashSet<String> = schema.columns[star.clone()]
+        .iter()
+        .map(|column| column.display_name.clone())
+        .collect();
+    let mut named = HashSet::with_capacity(schema.columns.len());
+    for (index, column) in schema.columns.iter_mut().enumerate() {
+        if star.contains(&index) {
+            column.lookup_key.clone_from(&column.display_name);
+            continue;
+        }
+        if !named.insert(column.display_name.clone()) {
+            return None;
+        }
+        column.lookup_key = if starred.contains(&column.display_name) {
+            qualify_entry(&mut plan, &column.display_name)?
+        } else {
+            column.display_name.clone()
+        };
     }
     // A closed side lists every column, so its star reaches no other row key.
     let reach = if schema.star.expanded {
@@ -204,6 +239,34 @@ fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, Out
         span.reach = reach.clone();
     }
     Some((plan, schema))
+}
+
+/// Emit the entry of `body`'s SELECT list named `name` under its qualified
+/// column, and return that key. `None` for an entry that is no such column.
+fn qualify_entry(body: &mut SqlPlan, name: &str) -> Option<String> {
+    let entry = nodedb_sql::planner::select::side_star_entries(body)
+        .iter_mut()
+        .find(|entry| match entry {
+            Projection::Column(key) => key.rsplit('.').next() == Some(name),
+            Projection::Computed { alias, .. } => alias == name,
+            Projection::Star | Projection::QualifiedStar(_) | Projection::CpComputed { .. } => {
+                false
+            }
+        })?;
+    let key = match entry {
+        Projection::Column(key) if key.contains('.') => return Some(key.clone()),
+        Projection::Computed {
+            expr:
+                SqlExpr::Column {
+                    table: Some(table),
+                    name,
+                },
+            ..
+        } => nodedb_sql::planner::qualified_name(Some(table), name),
+        _ => return None,
+    };
+    *entry = Projection::Column(key.clone());
+    Some(key)
 }
 
 impl SqlCatalog for CteTypesCatalog<'_> {

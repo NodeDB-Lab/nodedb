@@ -62,15 +62,15 @@ enum AggState {
     CountStar(i64),
     Count {
         count: i64,
-        distinct: Option<HashSet<Vec<u8>>>,
+        distinct: Option<HashSet<String>>,
     },
     Sum {
         acc: ExactSum,
-        distinct: Option<HashSet<Vec<u8>>>,
+        distinct: Option<HashSet<String>>,
     },
     Avg {
         acc: ExactSum,
-        distinct: Option<HashSet<Vec<u8>>>,
+        distinct: Option<HashSet<String>>,
     },
     Min(Option<Value>),
     Max(Option<Value>),
@@ -158,7 +158,7 @@ impl AggState {
 fn feed_numeric(
     fn_name: &str,
     acc: &mut ExactSum,
-    distinct: &mut Option<HashSet<Vec<u8>>>,
+    distinct: &mut Option<HashSet<String>>,
     value: Option<Value>,
 ) -> crate::Result<()> {
     let Some(v) = value.filter(|v| !v.is_null()) else {
@@ -187,27 +187,19 @@ fn eval_err(err: nodedb_query::EvalError) -> crate::Error {
     }
 }
 
-fn canonical_value_key(v: &Value) -> crate::Result<Vec<u8>> {
-    let normalized = match v {
-        Value::Float(f) if *f == 0.0 => Value::Float(0.0),
-        other => other.clone(),
-    };
-    zerompk::to_msgpack_vec(&normalized).map_err(|e| crate::Error::Codec {
-        detail: format!("MATCH aggregate key encode: {e}"),
-    })
+/// The identity of a value under DISTINCT and grouping, the one SQL uses: `7`
+/// and `7.0` are one value.
+fn canonical_value_key(v: &Value) -> crate::Result<String> {
+    encode_group_key(std::slice::from_ref(v))
 }
 
-fn encode_group_key(values: &[Value]) -> crate::Result<Vec<u8>> {
-    let normalized: Vec<Value> = values
+fn encode_group_key(values: &[Value]) -> crate::Result<String> {
+    let ordered: Vec<Value> = values
         .iter()
-        .map(|v| match v {
-            Value::Float(f) if *f == 0.0 => Value::Float(0.0),
-            other => other.clone(),
-        })
+        .cloned()
+        .map(crate::util::value_identity::ordered)
         .collect();
-    zerompk::to_msgpack_vec(&Value::Array(normalized)).map_err(|e| crate::Error::Codec {
-        detail: format!("MATCH group key encode: {e}"),
-    })
+    crate::util::value_identity::canonical_text(&ordered)
 }
 
 struct GroupBucket {
@@ -250,9 +242,10 @@ pub(super) fn aggregate_rows(
     }
 
     let order_sources = resolve_order_sources(query, &return_slots, &mut agg_specs)?;
+    refuse_uncounted_paths(query, &agg_specs)?;
 
     let mut buckets: Vec<GroupBucket> = Vec::new();
-    let mut index_by_key: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
 
     if rows.is_empty() && group_exprs.is_empty() {
         buckets.push(GroupBucket {
@@ -326,6 +319,30 @@ pub(super) fn aggregate_rows(
     }
 
     Ok(out)
+}
+
+/// Refuse an aggregate that needs every path over a variable-length
+/// relationship. The expansion visits each node once, so a second path to a
+/// node binds no row, and `count(*)` would miss it.
+fn refuse_uncounted_paths(query: &MatchQuery, agg_specs: &[OwnedAgg]) -> crate::Result<()> {
+    let variable_length = query
+        .clauses
+        .iter()
+        .flat_map(|clause| &clause.patterns)
+        .flat_map(|chain| &chain.triples)
+        .any(|triple| triple.edge.is_variable_length());
+    let counts_paths = agg_specs.iter().any(|spec| {
+        !spec.distinct && !matches!(spec.func, AggregateFunc::Min | AggregateFunc::Max)
+    });
+    if variable_length && counts_paths {
+        return Err(crate::Error::FeatureNotSupported {
+            detail: "MATCH: count, sum and avg over a variable-length relationship are not \
+                     supported: the expansion returns one path to each node. Use \
+                     count(DISTINCT node.id), or write each hop as its own relationship"
+                .into(),
+        });
+    }
+    Ok(())
 }
 
 fn resolve_order_sources(
