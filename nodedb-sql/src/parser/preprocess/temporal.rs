@@ -413,6 +413,15 @@ fn parse_as_of_expr(
         "INTERSECT",
         "FETCH",
         "OFFSET",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "NATURAL",
+        "ON",
+        "USING",
         ";",
     ];
     let mut end_rel = match boundary {
@@ -421,19 +430,47 @@ fn parse_as_of_expr(
             .find(|c: char| c.is_ascii_whitespace())
             .unwrap_or(trimmed.len()),
     };
+    // Stop at unmatched `)`, `,`, or `;` at parenthesis depth 0 so `NOW()`
+    // keeps its own matched parentheses while `9999999999999)` and `NOW())`
+    // end the temporal expression cleanly.
+    let mut depth: usize = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        if idx >= end_rel {
+            break;
+        }
+        match ch {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' | ',' | ';' if depth == 0 => {
+                end_rel = end_rel.min(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
     for stop in STOP_TOKENS {
-        // Only match at a word boundary (preceded by whitespace or start).
+        // Match only at leading and trailing word boundaries so keywords do
+        // not split inside identifiers.
         let mut search_from = 0;
         while let Some(abs_pos) = find_ascii_case_insensitive_from(trimmed, stop, search_from) {
-            let at_boundary = abs_pos == 0
+            if abs_pos >= end_rel {
+                break;
+            }
+            let at_start = abs_pos == 0
                 || trimmed
                     .get(..abs_pos)
                     .is_some_and(|p| p.ends_with(|c: char| c.is_ascii_whitespace()));
-            if at_boundary {
+            let stop_end = abs_pos + stop.len();
+            let at_end = *stop == ";"
+                || stop_end == trimmed.len()
+                || trimmed.get(stop_end..).is_some_and(|s| {
+                    s.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, ')' | ',' | ';'))
+                });
+            if at_start && at_end {
                 end_rel = end_rel.min(abs_pos);
                 break;
             }
-            search_from = abs_pos + stop.len();
+            search_from = stop_end;
         }
     }
     let token = trimmed.get(..end_rel).map(str::trim).unwrap_or_default();
@@ -815,5 +852,65 @@ mod system_as_of_tests {
     fn two_calls_in_one_statement_are_refused() {
         let err = extract("SELECT __system_as_of__(1), __system_as_of__(2) FROM t").unwrap_err();
         assert_eq!(err.0, "multiple __system_as_of__ clauses in one statement");
+    }
+
+    #[test]
+    fn as_of_stops_before_closing_paren_comma_and_join() {
+        for (sql, expected_scope) in [
+            (
+                "SELECT count(*) FROM (SELECT id FROM h AS OF SYSTEM TIME 9999999999999) AS m",
+                nodedb_types::SystemTimeScope::AsOf(9999999999999),
+            ),
+            (
+                "WITH q AS (SELECT id FROM h AS OF SYSTEM TIME 9999999999999) SELECT count(*) FROM q",
+                nodedb_types::SystemTimeScope::AsOf(9999999999999),
+            ),
+            (
+                "SELECT id FROM h WHERE id IN (SELECT id FROM h AS OF SYSTEM TIME 9999999999999)",
+                nodedb_types::SystemTimeScope::AsOf(9999999999999),
+            ),
+            (
+                "SELECT a.id FROM h a AS OF SYSTEM TIME 9999999999999 JOIN h b ON b.id = a.id",
+                nodedb_types::SystemTimeScope::AsOf(9999999999999),
+            ),
+        ] {
+            let extracted = extract(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+                .unwrap_or_else(|| panic!("{sql}: expected temporal extraction"));
+            assert_eq!(extracted.temporal.system_time, expected_scope, "{sql}");
+            assert!(
+                !extracted.sql.contains("9999999999999"),
+                "{sql} -> {}",
+                extracted.sql
+            );
+        }
+
+        let now = extract("SELECT count(*) FROM (SELECT id FROM h AS OF SYSTEM TIME NOW()) AS m")
+            .expect("NOW() before )")
+            .expect("expected temporal extraction");
+        assert!(matches!(
+            now.temporal.system_time,
+            nodedb_types::SystemTimeScope::AsOf(_)
+        ));
+        assert!(now.sql.contains(") AS m"), "{}", now.sql);
+
+        let valid =
+            extract("SELECT count(*) FROM (SELECT id FROM h AS OF VALID TIME 9999999999999) AS m")
+                .expect("VALID TIME before )")
+                .expect("expected temporal extraction");
+        assert_eq!(
+            valid.temporal.valid_time,
+            crate::temporal::ValidTime::At(9999999999999)
+        );
+        assert!(valid.sql.contains(") AS m"), "{}", valid.sql);
+
+        let comma = extract("SELECT count(*) FROM h AS OF SYSTEM TIME 9999999999999, other")
+            .expect("comma after AS OF")
+            .expect("expected temporal extraction");
+        assert_eq!(
+            comma.temporal.system_time,
+            nodedb_types::SystemTimeScope::AsOf(9999999999999)
+        );
+        assert!(comma.sql.contains(", other"), "{}", comma.sql);
     }
 }

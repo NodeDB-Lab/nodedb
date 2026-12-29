@@ -84,7 +84,11 @@ pub fn infer_subquery_relation_and_star(
         primary_key: Some("id".into()),
         has_auto_tier: false,
         indexes: Vec::new(),
-        bitemporal: false,
+        // A materialized subquery/CTE relation has already validated any
+        // `FOR VALID_TIME` / `AS OF VALID TIME` clause against its real base
+        // collections when planning `plan`.
+        bitemporal: plan.is_some()
+            && !matches!(temporal.valid_time, crate::temporal::ValidTime::Any),
         primary: nodedb_types::PrimaryEngine::Document,
         vector_primary: None,
         partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
@@ -219,7 +223,47 @@ fn infer_projection(
     functions: &FunctionRegistry,
     temporal: TemporalScope,
 ) -> Result<(Vec<ProjectedColumn>, bool)> {
-    infer_body(catalog, &query.body, functions, temporal)
+    let Some(with) = &query.with else {
+        return infer_body(catalog, &query.body, functions, temporal);
+    };
+    if with.cte_tables.is_empty() {
+        return infer_body(catalog, &query.body, functions, temporal);
+    }
+    if with.recursive {
+        let Some(cte) = with.cte_tables.first() else {
+            return infer_body(catalog, &query.body, functions, temporal);
+        };
+        let name = crate::reserved::check_ast_identifier(&cte.alias.name)?;
+        let cte_catalog = crate::planner::select::CteCatalog::open(catalog, &name);
+        return infer_body(&cte_catalog, &query.body, functions, temporal);
+    }
+    let mut relations = Vec::with_capacity(with.cte_tables.len());
+    let mut stars = Vec::with_capacity(with.cte_tables.len());
+    for cte in &with.cte_tables {
+        let name = crate::reserved::check_ast_identifier(&cte.alias.name)?;
+        let declared: Vec<String> = cte
+            .alias
+            .columns
+            .iter()
+            .map(|column| crate::reserved::check_ast_identifier(&column.name))
+            .collect::<Result<_>>()?;
+        let earlier = crate::planner::select::CteCatalog {
+            inner: catalog,
+            relations: relations.clone(),
+            stars: stars.clone(),
+        };
+        let (info, star) = infer_subquery_relation_and_star(
+            &earlier, &name, &cte.query, None, functions, temporal,
+        )?;
+        stars.push((name.clone(), rename_star_columns(star, &declared)));
+        relations.push((name, rename_output_columns(info, &declared)));
+    }
+    let cte_catalog = crate::planner::select::CteCatalog {
+        inner: catalog,
+        relations,
+        stars,
+    };
+    infer_body(&cte_catalog, &query.body, functions, temporal)
 }
 
 fn infer_body(
