@@ -358,6 +358,7 @@ mod lateral_scalar_subquery;
 mod lateral_star_open_outer;
 mod live_select_rls_and_syntax;
 mod materialized_sum_calvin_metering;
+mod materialized_sum_co_resident_decimal_move;
 mod materialized_sum_column_types;
 mod materialized_sum_crdt_delete_settlement_reads;
 mod materialized_sum_cross_shard_expanders;
