@@ -363,6 +363,33 @@ fn resolve_pair_with_pk(
     }
 }
 
+/// Refuse `number + interval` and `number - interval`, in either order: no
+/// such operator exists. A number of epoch units has no unit the interval
+/// can convert to.
+pub(crate) fn refuse_number_with_interval(
+    left: &SqlExpr,
+    op: BinaryOp,
+    right: &SqlExpr,
+    scope: &ColumnScope<'_>,
+) -> Result<()> {
+    let symbol = match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        _ => return Ok(()),
+    };
+    if let (OperandType::Typed(l), OperandType::Typed(r)) =
+        (operand_type(left, scope), operand_type(right, scope))
+        && matches!(
+            (l.class, r.class),
+            (CompareClass::Numeric, CompareClass::Interval)
+                | (CompareClass::Interval, CompareClass::Numeric)
+        )
+    {
+        return Err(undefined(symbol, l, r));
+    }
+    Ok(())
+}
+
 fn undefined(op: &'static str, left: PgType, right: PgType) -> SqlError {
     SqlError::UndefinedOperator {
         op,

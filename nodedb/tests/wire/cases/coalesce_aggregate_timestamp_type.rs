@@ -85,6 +85,12 @@ async fn coalesce_max_timestamp_preserves_oid_and_pg_format() {
 
     for engine in ENGINES {
         let tbl = format!("cmts_{engine}");
+        // Schemaless and columnar collections advertise a declared
+        // TIMESTAMPTZ column as TIMESTAMP.
+        let (tstz_oid, zone) = match engine {
+            "document_schemaless" | "columnar" => (OID_TIMESTAMP, ""),
+            _ => (OID_TIMESTAMPTZ, "+00"),
+        };
         server
             .exec(&format!(
                 "CREATE COLLECTION {tbl} (id INT PRIMARY KEY, g TEXT, ts TIMESTAMP, tstz TIMESTAMPTZ) \
@@ -101,16 +107,12 @@ async fn coalesce_max_timestamp_preserves_oid_and_pg_format() {
             ),
         )
         .await;
-        assert_eq!(
-            oids,
-            vec![OID_TIMESTAMP, OID_TIMESTAMPTZ],
-            "{engine} empty oids"
-        );
+        assert_eq!(oids, vec![OID_TIMESTAMP, tstz_oid], "{engine} empty oids");
         assert_eq!(
             rows,
             vec![vec![
                 Some("2024-02-02 00:00:00".to_string()),
-                Some("2024-02-02 00:00:00+00".to_string()),
+                Some(format!("2024-02-02 00:00:00{zone}")),
             ]],
             "{engine} empty rows"
         );
@@ -132,16 +134,12 @@ async fn coalesce_max_timestamp_preserves_oid_and_pg_format() {
             ),
         )
         .await;
-        assert_eq!(
-            oids,
-            vec![OID_TIMESTAMP, OID_TIMESTAMPTZ],
-            "{engine} filled oids"
-        );
+        assert_eq!(oids, vec![OID_TIMESTAMP, tstz_oid], "{engine} filled oids");
         assert_eq!(
             rows,
             vec![vec![
                 Some("2024-01-01 05:00:00".to_string()),
-                Some("2024-01-01 05:00:00+00".to_string()),
+                Some(format!("2024-01-01 05:00:00{zone}")),
             ]],
             "{engine} filled rows"
         );

@@ -68,13 +68,16 @@ fn req_interval_ms(v: &Value, position: usize) -> Result<i64, EvalError> {
             position,
             reason: format!("invalid positive interval \"{s}\""),
         })?,
-        Value::Duration(d) => {
-            parse_interval_to_ms(&d.to_human()).ok_or_else(|| EvalError::ArgumentValue {
+        // Buckets are whole milliseconds. A finer interval is refused rather
+        // than rounded to another width.
+        Value::Duration(d) if d.micros % 1_000 != 0 => {
+            return Err(EvalError::ArgumentValue {
                 function: "time_bucket",
                 position,
-                reason: "interval must be positive".into(),
-            })?
+                reason: format!("interval \"{d}\" is finer than one millisecond"),
+            });
         }
+        Value::Duration(d) => d.micros / 1_000,
         Value::Integer(secs) => {
             if *secs <= 0 {
                 return Err(EvalError::ArgumentValue {
@@ -191,5 +194,22 @@ mod tests {
             eval_time_bucket(&[Value::String("1 hour".into()), Value::Integer(-3_600_001)]),
             Ok(Value::Integer(-7_200_000))
         );
+    }
+
+    #[test]
+    fn a_typed_interval_buckets_by_its_exact_width() {
+        let interval = |micros| Value::Duration(nodedb_types::NdbDuration::from_micros(micros));
+        for (micros, bucket) in [
+            (5_400_000_000, "2020-03-05T10:30:00"),
+            (1_500_000, "2020-03-05T11:14:15"),
+        ] {
+            assert_eq!(
+                eval_time_bucket(&[interval(micros), naive("2020-03-05T11:14:16")]),
+                Ok(naive(bucket))
+            );
+        }
+        for micros in [0, -1_000_000, 1_500] {
+            assert!(eval_time_bucket(&[interval(micros), naive("2020-03-05T11:14:16")]).is_err());
+        }
     }
 }

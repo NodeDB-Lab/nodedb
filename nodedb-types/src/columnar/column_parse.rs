@@ -191,7 +191,7 @@ impl FromStr for ColumnType {
             "UUID" => Ok(Self::Uuid),
             "JSON" | "JSONB" => Ok(Self::Json),
             "ULID" => Ok(Self::Ulid),
-            "DURATION" => Ok(Self::Duration),
+            "DURATION" | "INTERVAL" => Ok(Self::Duration),
             "ARRAY" => Ok(Self::Array),
             "SET" => Ok(Self::Set),
             "REGEX" => Ok(Self::Regex),

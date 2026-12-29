@@ -201,6 +201,7 @@ mod drop_rls_policy_if_exists;
 mod dsl_describe_columns;
 mod dsl_vector_insert_in_transaction;
 mod duration_dml_all_engines;
+mod duration_exact_keys;
 mod emergency_break_glass;
 mod emergency_lockdown_doors;
 mod emergency_lockdown_engines;

@@ -73,19 +73,7 @@ pub(crate) fn group_row_column_types(
 }
 
 fn group_key_pg_type(expr: &SqlExpr, scope: &TableScope) -> Option<PgType> {
-    let col_scope = ColumnScope::Relations(scope);
-    if let SqlExpr::Function { name, args, .. } = expr
-        && name.eq_ignore_ascii_case("time_bucket")
-    {
-        let mut cols = args.iter().filter(|a| matches!(a, SqlExpr::Column { .. }));
-        if let (Some(col), None) = (cols.next(), cols.next())
-            && let OperandType::Typed(pg) = function_arg_type(col, &col_scope)
-            && matches!(pg.class, CompareClass::Instant | CompareClass::Numeric)
-        {
-            return Some(pg);
-        }
-    }
-    match function_arg_type(expr, &col_scope) {
+    match function_arg_type(expr, &ColumnScope::Relations(scope)) {
         OperandType::Typed(pg) => Some(pg),
         OperandType::Untyped | OperandType::Unknown => None,
     }

@@ -60,6 +60,7 @@ pub(super) fn convert_binary(
             left_expr, right_expr, scope,
         ));
     }
+    crate::planner::compare_type::refuse_number_with_interval(&left_expr, op, &right_expr, scope)?;
     Ok(SqlExpr::BinaryOp {
         left: Box::new(left_expr),
         op,

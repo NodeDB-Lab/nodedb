@@ -385,7 +385,16 @@ mod tests {
                 "{overflow} must fail with DatetimeFieldOverflow (22008)"
             );
         }
-        for bad in ["not-a-date", "2024/02/01", ""] {
+        for text in ["2024/02/01", "20240201", "20240201 10:00:00"] {
+            assert!(
+                matches!(
+                    TypedKind::Date.parse_text(text),
+                    Ok(SqlValue::String(date)) if date == "2024-02-01"
+                ),
+                "{text} spells 2024-02-01"
+            );
+        }
+        for bad in ["not-a-date", "2024/02", "2024021", ""] {
             assert!(
                 matches!(
                     TypedKind::Date.parse_text(bad),

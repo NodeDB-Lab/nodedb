@@ -363,8 +363,10 @@ fn parse_signed_digits(raw: &str, neg: bool) -> Option<i64> {
 }
 
 impl std::fmt::Display for NdbDuration {
+    /// The PostgreSQL interval text. It is exact, so two durations share a
+    /// text only when they are equal: a key and an index entry rely on it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_human())
+        f.write_str(&self.to_pg_interval())
     }
 }
 
@@ -561,6 +563,30 @@ mod tests {
             assert!(
                 NdbDuration::parse(bad).is_none(),
                 "expected None for {bad:?}"
+            );
+        }
+    }
+
+    /// `Display` is a key text: it keeps every microsecond and parses back.
+    #[test]
+    fn display_is_exact_and_parses_back() {
+        for micros in [
+            0,
+            1,
+            1_500,
+            1_000_000,
+            1_500_000,
+            5_400_000_000,
+            86_400_000_000,
+            95_400_000_001,
+            -1_500_000,
+            -95_400_000_000,
+        ] {
+            let text = NdbDuration::from_micros(micros).to_string();
+            assert_eq!(
+                NdbDuration::parse(&text).map(|d| d.micros),
+                Some(micros),
+                "{text}"
             );
         }
     }

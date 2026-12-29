@@ -109,8 +109,25 @@ fn validate_arg(
     }
 }
 
+/// The plan-time type of `expr`, a function call included.
+///
+/// `time_bucket` answers in the type of the column it buckets: an integer
+/// column of epoch milliseconds gives integers, not instants.
 pub(crate) fn function_arg_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
-    if let SqlExpr::Function { name, .. } = expr {
+    if let SqlExpr::Function { name, args, .. } = expr {
+        if name.eq_ignore_ascii_case("time_bucket") {
+            let mut cols = args.iter().filter(|a| matches!(a, SqlExpr::Column { .. }));
+            if let (Some(col), None) = (cols.next(), cols.next()) {
+                return match operand_type(col, scope) {
+                    OperandType::Typed(pg)
+                        if matches!(pg.class, CompareClass::Instant | CompareClass::Numeric) =>
+                    {
+                        OperandType::Typed(pg)
+                    }
+                    _ => OperandType::Unknown,
+                };
+            }
+        }
         let registry = crate::planner::const_fold::default_registry();
         if let Some(meta) = registry.lookup(&name.to_ascii_lowercase())
             && let Some(ret) = meta.return_type

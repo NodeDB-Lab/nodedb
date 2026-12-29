@@ -408,8 +408,11 @@ impl NdbDateTime {
     /// Validate a SQL `DATE` literal (`YYYY-MM-DD`, or a date-time whose date
     /// part is extracted), distinguishing syntax errors (`22007`) from
     /// out-of-range calendar fields such as `2024-02-30` (`22008`).
+    ///
+    /// `YYYY/MM/DD` and `YYYYMMDD` spell the same date, as in PostgreSQL.
     pub fn parse_date_strict(s: &str) -> Result<(i32, u32, u32), DateParseError> {
-        let trimmed = s.trim();
+        let dashed = dashed_date(s.trim());
+        let trimmed = dashed.as_ref();
         let date_part = match trimmed.split_once('T').or_else(|| trimmed.split_once(' ')) {
             Some((date, _)) => {
                 let parsed = parse_civil_date_strict(date)?;
@@ -427,6 +430,20 @@ impl NdbDateTime {
         }
         Ok((year, month, day))
     }
+}
+
+/// `text` with its leading `YYYY/MM/DD` or `YYYYMMDD` date written as
+/// `YYYY-MM-DD`. Any other text is unchanged.
+fn dashed_date(text: &str) -> std::borrow::Cow<'_, str> {
+    let end = text.find(['T', ' ']).unwrap_or(text.len());
+    let (date, rest) = text.split_at(end);
+    if date.contains('/') && !date.contains('-') {
+        return format!("{}{rest}", date.replace('/', "-")).into();
+    }
+    if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("{}-{}-{}{rest}", &date[..4], &date[4..6], &date[6..]).into();
+    }
+    text.into()
 }
 
 /// Parse `YYYY-MM-DD` strictly, separating format errors from calendar-range

@@ -125,7 +125,8 @@ pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -
             SqlValue::Timestamptz(_) => DdlColType::Timestamptz,
             SqlValue::Decimal(_) => DdlColType::Numeric,
             SqlValue::Uuid(_) => DdlColType::Uuid,
-            // String / Null / Bytes / Array: no certain non-TEXT wire type —
+            SqlValue::Bytes(_) => DdlColType::Bytea,
+            // String / Null / Array: no certain non-TEXT wire type —
             // stay Text.
             _ => DdlColType::Text,
         },
