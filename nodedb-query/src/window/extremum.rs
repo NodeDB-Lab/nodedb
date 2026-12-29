@@ -19,7 +19,7 @@ pub fn value_replaces(candidate: &Value, current: Option<&Value>, want_max: bool
     let Some(current) = current else {
         return true;
     };
-    let order = crate::value_ops::compare_sort_values(candidate, current);
+    let order = crate::value_ops::compare_extremum_values(candidate, current);
     let wanted = if want_max {
         Ordering::Greater
     } else {

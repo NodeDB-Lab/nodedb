@@ -85,14 +85,47 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
 }
 
 /// Order of two non-NULL values for an ORDER BY over output rows (window
-/// ORDER BY, post-aggregate ORDER BY). Text orders by its bytes, so `"10"`
-/// sorts before `"9"`. Booleans sort `false` first. Any other pair takes
-/// [`compare_values`]: numbers by their exact reading, NaN above every
-/// number. The caller places NULLs.
+/// ORDER BY, post-aggregate ORDER BY). Values sort by [`sort_class`] first,
+/// so the order is total over a column of mixed types: numbers, then
+/// instants, then every other value. Text orders by its bytes, so `"10"`
+/// sorts before `"9"`. Booleans sort `false` first. Numbers sort by their
+/// exact reading, NaN above every number. The caller places NULLs.
 pub fn compare_sort_values(a: &Value, b: &Value) -> Ordering {
+    sort_class(a)
+        .cmp(&sort_class(b))
+        .then_with(|| match (a, b) {
+            (Value::String(x), Value::String(y)) => x.cmp(y),
+            _ if sort_class(a) == SortClass::Text => {
+                value_to_display_string(a).cmp(&value_to_display_string(b))
+            }
+            _ => compare_values(a, b),
+        })
+}
+
+/// The values that share one order in [`compare_sort_values`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SortClass {
+    Number,
+    Instant,
+    Text,
+}
+
+fn sort_class(v: &Value) -> SortClass {
+    match v {
+        Value::Bool(_) | Value::Integer(_) | Value::Float(_) | Value::Decimal(_) => {
+            SortClass::Number
+        }
+        _ if v.as_instant().is_some() => SortClass::Instant,
+        _ => SortClass::Text,
+    }
+}
+
+/// Order of two non-NULL values for MIN, MAX, GREATEST and LEAST. Two texts
+/// order by their bytes. Any other pair takes [`compare_values`], so a
+/// number orders against numeric text and an instant against its text.
+pub fn compare_extremum_values(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         _ => compare_values(a, b),
     }
 }
@@ -442,5 +475,49 @@ mod tests {
         assert_eq!(values[0], Value::Float(9_007_199_254_740_992.0));
         assert_eq!(values[1], Value::Integer(9_007_199_254_740_993));
         assert!(matches!(values[2], Value::Decimal(_)));
+    }
+
+    /// `"10" < "9"` as text and `9 < 10` as numbers, so an order that reads
+    /// text beside a number as a number has a cycle.
+    #[test]
+    fn sort_order_is_total_over_mixed_types() {
+        let text = |s: &str| Value::String(s.into());
+        let at = |micros| Value::DateTime(nodedb_types::NdbDateTime::from_micros(micros));
+        let values = [
+            text("10"),
+            text("9"),
+            Value::Integer(9),
+            Value::Integer(10),
+            Value::Float(9.5),
+            Value::Bool(true),
+            at(0),
+            at(1_583_402_400_000_000),
+            text("1999-01-01"),
+            text("abc"),
+            Value::Array(vec![Value::Integer(1)]),
+        ];
+        for a in &values {
+            for b in &values {
+                assert_eq!(
+                    compare_sort_values(a, b),
+                    compare_sort_values(b, a).reverse()
+                );
+                for c in &values {
+                    if compare_sort_values(a, b) != Ordering::Greater
+                        && compare_sort_values(b, c) != Ordering::Greater
+                    {
+                        assert_ne!(
+                            compare_sort_values(a, c),
+                            Ordering::Greater,
+                            "{a:?} <= {b:?} <= {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            compare_extremum_values(&text("9.5"), &Value::Integer(10)),
+            Ordering::Less
+        );
     }
 }
