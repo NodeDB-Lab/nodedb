@@ -205,3 +205,20 @@ fn upsert_distinguishes_omitted_ttl_from_explicit_zero_ttl() {
         PhysicalPlan::Kv(KvOp::Put { ttl_ms: 0, .. })
     ));
 }
+
+#[test]
+fn kv_entry_value_encodes_timestamps_as_typed_instants() {
+    use nodedb_types::{NdbDateTime, Value};
+
+    let ts = NdbDateTime::from_micros(1_704_067_200_000_000);
+    let body = kv_entry_value(&[
+        ("x".into(), SqlValue::Timestamp(ts)),
+        ("z".into(), SqlValue::Timestamptz(ts)),
+    ])
+    .expect("encode kv row");
+    let Value::Object(map) = nodedb_types::value_from_msgpack(&body).expect("decode kv row") else {
+        panic!("expected msgpack object");
+    };
+    assert_eq!(map.get("x"), Some(&Value::NaiveDateTime(ts)));
+    assert_eq!(map.get("z"), Some(&Value::DateTime(ts)));
+}

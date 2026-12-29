@@ -20,6 +20,6 @@ pub(super) use convert::{
 pub(super) use document_body::document_row_body;
 pub(super) use msgpack_write::{
     InstantForm, row_to_msgpack_with, write_msgpack_array_header, write_msgpack_map_header,
-    write_msgpack_str, write_msgpack_value,
+    write_msgpack_str, write_msgpack_value, write_msgpack_value_with,
 };
 pub(super) use rows::rows_to_msgpack_array;

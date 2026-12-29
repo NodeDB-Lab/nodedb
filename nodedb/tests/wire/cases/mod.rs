@@ -625,6 +625,7 @@ mod sql_join_unqualified_columns;
 mod sql_join_using_bare_column;
 mod sql_json_path_ops;
 mod sql_keyword_column_names_453;
+mod sql_kv_timestamp_arithmetic;
 mod sql_lateral;
 mod sql_lateral_as_of;
 mod sql_lateral_multicore;

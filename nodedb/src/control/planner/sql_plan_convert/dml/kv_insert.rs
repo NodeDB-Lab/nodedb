@@ -14,8 +14,8 @@ use nodedb_physical::physical_plan::*;
 
 use super::super::convert::ConvertContext;
 use super::super::value::{
-    assignments_to_update_values, sql_value_to_bytes, sql_value_to_string,
-    write_msgpack_map_header, write_msgpack_str, write_msgpack_value,
+    InstantForm, assignments_to_update_values, sql_value_to_bytes, sql_value_to_string,
+    write_msgpack_map_header, write_msgpack_str, write_msgpack_value_with,
 };
 use super::insert::assign_for_pk;
 use super::key_assignment::check_assignments_keep_key;
@@ -318,7 +318,7 @@ fn kv_entry_value(value_cols: &[(String, SqlValue)]) -> crate::Result<Vec<u8>> {
     write_msgpack_map_header(&mut buf, value_cols.len());
     for (col, val) in value_cols {
         write_msgpack_str(&mut buf, col);
-        write_msgpack_value(&mut buf, val)?;
+        write_msgpack_value_with(&mut buf, val, InstantForm::Ext)?;
     }
     Ok(buf)
 }
