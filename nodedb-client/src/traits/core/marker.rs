@@ -23,3 +23,19 @@ impl<T: Send + Sync + ?Sized> NodeDbMarker for T {}
 pub trait NodeDbMarker {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> NodeDbMarker for T {}
+
+/// Marker bound for [`super::tx_def::NodeDbTransaction`] handles.
+///
+/// Every method on `NodeDbTransaction` takes `&mut self` or `self: Box<Self>`,
+/// so `Sync` is never needed. On native targets the bound is `Send` so the
+/// handle can cross `.await` points on multi-threaded runtimes; on `wasm32`
+/// the bound is empty.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait NodeDbTxMarker: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> NodeDbTxMarker for T {}
+
+#[cfg(target_arch = "wasm32")]
+pub trait NodeDbTxMarker {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> NodeDbTxMarker for T {}

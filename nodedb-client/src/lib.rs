@@ -58,7 +58,7 @@ mod remote_parse;
 pub mod native;
 
 pub use capabilities::Capabilities;
-pub use traits::{NodeDb, NodeDbGraph};
+pub use traits::{NodeDb, NodeDbGraph, NodeDbTransaction, RetryConfig, TxFuture, retry_tx};
 
 #[cfg(any(feature = "native", feature = "remote"))]
 pub use tls::TlsConfig;

@@ -28,6 +28,7 @@ use nodedb_types::{
 
 use super::default_impls;
 use super::graph_def::NodeDbGraph;
+use super::tx_def::NodeDbTransaction;
 use crate::traits::document::CollectionPurgedHandler;
 
 /// Unified database interface for NodeDB.
@@ -401,6 +402,15 @@ pub trait NodeDb: NodeDbGraph {
     /// The typed methods above cover most agent workloads. Use this for BI
     /// tools, ORMs, and ad-hoc queries.
     async fn execute_sql(&self, query: &str, params: &[Value]) -> NodeDbResult<QueryResult>;
+
+    /// Open a pinned transaction on this client.
+    ///
+    /// All statements run through the returned [`NodeDbTransaction`] execute
+    /// on the same connection or write handle until `commit`, `rollback`, or
+    /// drop (which rolls back automatically or discards the pinned socket).
+    async fn begin<'a>(&'a self) -> NodeDbResult<Box<dyn NodeDbTransaction + 'a>> {
+        default_impls::begin_default()
+    }
 
     /// Restore a soft-deleted collection within its retention window.
     ///

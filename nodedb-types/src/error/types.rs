@@ -63,6 +63,18 @@ impl NodeDbError {
         self
     }
 
+    /// Whether this error is a retryable transaction serialization conflict
+    /// (SQLSTATE `40001`: `WriteConflict` or `TransactionRollback`).
+    ///
+    /// Narrower than [`Self::is_retriable`]: transport timeouts, leadership
+    /// changes, and memory-pressure errors return `false`.
+    pub fn is_retryable_conflict(&self) -> bool {
+        matches!(
+            self.details,
+            ErrorDetails::WriteConflict { .. } | ErrorDetails::TransactionRollback { .. }
+        )
+    }
+
     /// Whether this error is retriable by the client.
     pub fn is_retriable(&self) -> bool {
         matches!(
@@ -336,5 +348,15 @@ mod tests {
         let e = NodeDbError::sql_not_enabled();
         assert!(e.to_string().contains("SQL not enabled"));
         assert_eq!(e.code(), ErrorCode::SQL_NOT_ENABLED);
+    }
+
+    #[test]
+    fn is_retryable_conflict_matches_only_40001_conflicts() {
+        assert!(NodeDbError::write_conflict("c", "1").is_retryable_conflict());
+        assert!(NodeDbError::transaction_rollback("conflict").is_retryable_conflict());
+        assert!(!NodeDbError::deadline_exceeded().is_retryable_conflict());
+        assert!(!NodeDbError::bad_request("bad").is_retryable_conflict());
+        assert!(!NodeDbError::no_leader("no leader").is_retryable_conflict());
+        assert!(!NodeDbError::memory_exhausted("doc").is_retryable_conflict());
     }
 }

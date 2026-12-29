@@ -18,6 +18,7 @@ use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::value::Value;
 
 use crate::traits::NodeDb;
+use crate::traits::core::NodeDbTransaction;
 
 use super::core::NativeClient;
 
@@ -193,6 +194,10 @@ impl NodeDb for NativeClient {
 
     async fn execute_sql(&self, query: &str, params: &[Value]) -> NodeDbResult<QueryResult> {
         self.execute_sql_impl(query, params).await
+    }
+
+    async fn begin<'a>(&'a self) -> NodeDbResult<Box<dyn NodeDbTransaction + 'a>> {
+        Ok(Box::new(self.begin_tx().await?))
     }
 
     async fn array_put_cells(

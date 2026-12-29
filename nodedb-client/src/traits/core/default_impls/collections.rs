@@ -41,3 +41,10 @@ pub(in crate::traits::core) fn on_collection_purged_default() -> NodeDbResult<()
          sync-enabled remote client)",
     ))
 }
+
+pub(in crate::traits::core) fn begin_default<'a>()
+-> NodeDbResult<Box<dyn super::super::tx_def::NodeDbTransaction + 'a>> {
+    Err(NodeDbError::storage(
+        "begin is not supported on this client",
+    ))
+}
