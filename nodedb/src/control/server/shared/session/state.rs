@@ -108,8 +108,9 @@ pub struct CursorState {
     /// The declaring SELECT's result set, shaped as the plain SELECT shapes
     /// it. FETCH reads its columns and a slice of its rows.
     pub result: crate::control::server::response_shape::types::ShapedRows,
-    /// Current position (next row to return).
-    pub position: usize,
+    /// Row-anchored cursor position: `-1` before the first row, `0..rows.len()`
+    /// on that row, and `rows.len()` past the last row.
+    pub position: isize,
     /// Whether this cursor supports backward fetching (SCROLL).
     pub scrollable: bool,
     /// Whether this cursor survives transaction commit (WITH HOLD).

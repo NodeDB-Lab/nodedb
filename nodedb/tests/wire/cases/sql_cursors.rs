@@ -89,3 +89,41 @@ async fn move_then_fetch() {
     server.exec("CLOSE c").await.unwrap();
     server.exec("COMMIT").await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scroll_cursor_fetch_prior_returns_preceding_row() {
+    let server = TestServer::start().await;
+
+    server
+        .exec("CREATE COLLECTION scroll_nums (id INT PRIMARY KEY) WITH (engine='document_strict')")
+        .await
+        .unwrap();
+    server
+        .exec("INSERT INTO scroll_nums (id) VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+
+    server.exec("BEGIN").await.unwrap();
+    server
+        .exec("DECLARE k SCROLL CURSOR FOR SELECT id FROM scroll_nums ORDER BY id")
+        .await
+        .unwrap();
+
+    let first_two = server.query_text("FETCH 2 FROM k").await.unwrap();
+    assert_eq!(first_two, vec!["1", "2"]);
+
+    let prior = server.query_text("FETCH PRIOR FROM k").await.unwrap();
+    assert_eq!(prior, vec!["1"]);
+
+    let next = server.query_text("FETCH NEXT FROM k").await.unwrap();
+    assert_eq!(next, vec!["2"]);
+
+    let tail = server.query_text("FETCH ALL FROM k").await.unwrap();
+    assert_eq!(tail, vec!["3"]);
+
+    let last = server.query_text("FETCH PRIOR FROM k").await.unwrap();
+    assert_eq!(last, vec!["3"]);
+
+    server.exec("CLOSE k").await.unwrap();
+    server.exec("COMMIT").await.unwrap();
+}
