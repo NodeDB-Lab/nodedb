@@ -27,7 +27,7 @@ use crate::control::trigger::fire_common::{FireErrorPolicy, FireReport};
 use crate::control::trigger::fire_statement::{FireAfterStatementParams, fire_after_statement};
 use crate::control::trigger::row_identity::inject_row_identity;
 use crate::event::action::ActionRetryQueue;
-use crate::event::types::{EventSource, WriteEvent, WriteOp, deserialize_event_payload};
+use crate::event::types::{EventSource, WriteEvent, WriteOp};
 use crate::types::TenantId;
 
 use super::enqueue::{ActionSource, record_row_failures, record_statement_failures};
@@ -255,19 +255,19 @@ fn event_row_fields(event: &WriteEvent) -> crate::Result<(RowFields, RowFields)>
 
 type RowFields = Option<std::collections::HashMap<String, nodedb_types::Value>>;
 
-/// One row image as fields. `None` when the event carries no image. An image
-/// that is not a row map is an error.
+/// One row image as typed fields. `None` when the event carries no image. An
+/// image that is not a row map is an error.
 fn row_fields(payload: Option<&[u8]>, row_id: &str) -> crate::Result<RowFields> {
     let Some(payload) = payload else {
         return Ok(None);
     };
-    let map = deserialize_event_payload(payload).ok_or_else(|| crate::Error::Internal {
-        detail: format!("trigger dispatch: the row image of '{row_id}' is not a row map"),
-    })?;
-    let mut fields: std::collections::HashMap<String, nodedb_types::Value> = map
-        .into_iter()
-        .map(|(k, v)| (k, nodedb_types::Value::from(v)))
-        .collect();
+    let Ok(nodedb_types::Value::Object(mut fields)) =
+        crate::data::executor::response_codec::decode_row_body(payload)
+    else {
+        return Err(crate::Error::Internal {
+            detail: format!("trigger dispatch: the row image of '{row_id}' is not a row map"),
+        });
+    };
     inject_row_identity(&mut fields, row_id);
     Ok(Some(fields))
 }

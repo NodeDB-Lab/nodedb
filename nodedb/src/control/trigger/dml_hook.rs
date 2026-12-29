@@ -8,8 +8,6 @@
 
 use std::collections::HashMap;
 
-use sonic_rs;
-
 use crate::control::security::audit::ArcAuditEmitter;
 use crate::control::security::auth_context::AuthContext;
 use crate::control::security::identity::{AuthenticatedIdentity, Permission};
@@ -176,25 +174,12 @@ fn classify_document_op(op: &DocumentOp) -> Option<DmlWriteInfo> {
     }
 }
 
-/// Deserialize a MessagePack/JSON value blob into a HashMap for trigger bindings.
+/// Deserialize a MessagePack/JSON value blob into a typed HashMap for trigger bindings.
 fn deserialize_value_to_fields(value: &[u8]) -> HashMap<String, nodedb_types::Value> {
-    // Try MessagePack first (primary format), fall back to JSON.
-    // A native body reads as the plain body of the same values.
-    if let Ok(serde_json::Value::Object(map)) =
-        crate::data::executor::response_codec::decode_body_plain_json(value)
-    {
-        return map
-            .into_iter()
-            .map(|(k, v)| (k, nodedb_types::Value::from(v)))
-            .collect();
+    match crate::data::executor::response_codec::decode_row_body(value) {
+        Ok(nodedb_types::Value::Object(map)) => map,
+        _ => HashMap::new(),
     }
-    if let Ok(serde_json::Value::Object(map)) = sonic_rs::from_slice::<serde_json::Value>(value) {
-        return map
-            .into_iter()
-            .map(|(k, v)| (k, nodedb_types::Value::from(v)))
-            .collect();
-    }
-    HashMap::new()
 }
 
 /// Patch a `PhysicalTask` with the NEW row a BEFORE trigger left.
@@ -449,19 +434,10 @@ pub async fn fetch_old_row(
 
     // A non-object payload is a transport failure, not evidence the row is absent.
     let bytes = resp.payload.as_ref();
-    if let Ok(serde_json::Value::Object(map)) =
-        crate::data::executor::response_codec::decode_body_plain_json(bytes)
+    if let Ok(nodedb_types::Value::Object(map)) =
+        crate::data::executor::response_codec::decode_row_body(bytes)
     {
-        return Ok(map
-            .into_iter()
-            .map(|(k, v)| (k, nodedb_types::Value::from(v)))
-            .collect());
-    }
-    if let Ok(serde_json::Value::Object(map)) = sonic_rs::from_slice::<serde_json::Value>(bytes) {
-        return Ok(map
-            .into_iter()
-            .map(|(k, v)| (k, nodedb_types::Value::from(v)))
-            .collect());
+        return Ok(map);
     }
 
     Err(crate::Error::PlanError {

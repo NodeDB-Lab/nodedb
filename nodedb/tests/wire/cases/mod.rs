@@ -832,6 +832,7 @@ mod trigger_predicate_writes;
 mod trigger_statement_granularity;
 mod trigger_statement_returning;
 mod trigger_statement_txn;
+mod trigger_typed_new_old;
 mod truncate_engine_conformance;
 mod truncate_engine_conformance_columnar_family;
 mod truncate_restart_identity_transports;
