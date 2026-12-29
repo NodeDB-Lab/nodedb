@@ -58,16 +58,25 @@ pub(super) async fn alter_table_add_column(
     // `DECIMAL(10, 2)` stays whole.
     let written_type = split_leading_identifier(col_def_str)
         .filter(|(_, declared)| !declared.is_empty())
-        .map(|(name, declared)| (name, declared.trim()));
+        .map(|(raw_name, declared)| (raw_name, declared.trim()));
+    // Decode the raw identifier once for validation and SERIAL sequence naming
+    // (avoiding literal quotes in `{table}_{name}_seq`), while keeping
+    // `raw_name` quoted for `parse_origin_column_def` so spaces and case stay intact.
+    let decoded_name = written_type
+        .map(|(raw_name, _)| {
+            nodedb_sql::reserved::check_identifier(raw_name)
+                .map_err(|e| err("42601", e.to_string()))
+        })
+        .transpose()?;
     // An invalid `DECIMAL(p,s)` typmod is refused with the SQLSTATE `CREATE`
     // gives it.
-    if let Some((name, declared)) = written_type {
+    if let (Some(name), Some((_, declared))) = (decoded_name.as_deref(), written_type) {
         validate_declared_typmod(name, declared)?;
     }
     // `SERIAL` / `BIGSERIAL` expand to the backing type plus a `nextval`
     // DEFAULT naming the sequence created below, as CREATE expands them.
-    let (written_type, serial_fields) = match written_type {
-        Some((name, declared)) => {
+    let (written_type, serial_fields) = match (decoded_name.as_deref(), written_type) {
+        (Some(name), Some((raw_name, declared))) => {
             let (expanded, serial_fields) = parse_fields_clause_from_pairs(
                 table_name,
                 &[(name.to_string(), declared.to_string())],
@@ -77,9 +86,9 @@ pub(super) async fn alter_table_add_column(
                 .next()
                 .map(|(_, declared)| declared)
                 .unwrap_or_else(|| declared.to_string());
-            (Some((name.to_string(), declared)), serial_fields)
+            (Some((raw_name.to_string(), declared)), serial_fields)
         }
-        None => (None, Vec::new()),
+        _ => (None, Vec::new()),
     };
     let column = match &written_type {
         Some((name, declared)) => parse_origin_column_def(&format!("{name} {declared}")),
