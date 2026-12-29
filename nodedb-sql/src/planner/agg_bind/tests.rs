@@ -186,3 +186,56 @@ fn an_alias_wins_over_a_column_without_input_columns() {
         "SUM(v) > 4"
     );
 }
+
+#[test]
+fn aggregates_with_uppercase_string_literals_plan_cleanly() {
+    use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlDataType, SqlPlan};
+    use crate::valid_time::test_catalog::{Catalog, plan};
+
+    let col = |name: &str, data_type: SqlDataType, is_primary_key: bool| ColumnInfo {
+        name: name.to_string(),
+        data_type,
+        nullable: !is_primary_key,
+        is_primary_key,
+        default: None,
+        raw_type: None,
+        int_width: None,
+        float_width: None,
+    };
+    let cat = Catalog(vec![CollectionInfo {
+        name: "orders".into(),
+        engine: EngineType::DocumentStrict,
+        columns: vec![
+            col("id", SqlDataType::Int64, true),
+            col("st", SqlDataType::String, false),
+            col("n", SqlDataType::Int64, false),
+        ],
+        primary_key: Some("id".into()),
+        has_auto_tier: false,
+        indexes: Vec::new(),
+        bitemporal: false,
+        primary: nodedb_types::PrimaryEngine::Document,
+        vector_primary: None,
+        partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+        open_schema: false,
+        text_indexes: None,
+        vector_indexes: None,
+    }]);
+
+    for sql in [
+        "SELECT sum(CASE WHEN st = 'ACTIVE' THEN n ELSE 0 END) FROM orders",
+        "SELECT count(*) FILTER (WHERE st = 'ACTIVE') FROM orders",
+        "SELECT count(DISTINCT length('B')) FROM orders",
+        "SELECT st, count(('ab' || 'B')) FROM orders GROUP BY st ORDER BY st",
+        "SELECT count(st || 'B'), max(st || 'B') FROM orders",
+    ] {
+        let planned = plan(sql, &cat).unwrap_or_else(|e| panic!("{sql} failed to plan: {e}"));
+        assert!(
+            matches!(
+                planned,
+                SqlPlan::Aggregate { .. } | SqlPlan::Subquery { .. }
+            ),
+            "unexpected plan for `{sql}`: {planned:?}"
+        );
+    }
+}

@@ -199,7 +199,7 @@ impl OutputColumns {
             return Ok(column(key.unwrap_or(name)));
         }
         // An unaliased expression column goes by its own text (`count(*)`).
-        let text = expr.to_string().to_lowercase();
+        let text = crate::planner::select::helpers::unaliased_item_name(expr);
         if let Some(index) = self.only_index(&text)? {
             return Ok(column(position_key(index + 1, &text)));
         }
