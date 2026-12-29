@@ -7,10 +7,11 @@
 //! transcoded here so consumers never re-decide the source format. The one
 //! exception is a raw vector-primary sidecar, below.
 //! `value_bytes` also carries the row identity under the collection's identity
-//! column via `sparse_row_to_doc`, so a Control-Plane filter sees the same
-//! identity the read paths produce. A `raw_bodies` scan adds no identity: the
-//! clone materializer copies the stored contents, which a `HASH_CHAIN` link
-//! covers and a strict schema accepts.
+//! column via `sparse_row_to_relational_doc`, so a Control-Plane filter or join
+//! source sees the same typed columns and identity the relational read paths
+//! produce. A `raw_bodies` scan adds no identity: the clone materializer copies
+//! the stored contents, which a `HASH_CHAIN` link covers and a strict schema
+//! accepts.
 //!
 //! `stamp` is the system-time ordinal and valid interval of the version read.
 //! A clone copy installs at exactly these stamps. A row a transaction overlay
@@ -32,7 +33,7 @@ use nodedb_types::{StorageKey, Surrogate};
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::transaction::overlay::SidecarRowShape;
-use crate::data::executor::scan_normalize::{sparse_body_to_msgpack, sparse_row_to_doc};
+use crate::data::executor::scan_normalize::{sparse_body_to_msgpack, sparse_row_to_relational_doc};
 use crate::data::executor::sparse_body_format::SparseBodyFormat;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::sparse::btree::{KeyedTable, invalid_storage_key_err};
@@ -222,7 +223,8 @@ impl CoreLoop {
             let shaped = if raw_bodies {
                 sparse_body_to_msgpack(value, format_ref).map(std::borrow::Cow::into_owned)
             } else {
-                sparse_row_to_doc(key, value, format_ref, &identity_column).map(|(_, body)| body)
+                sparse_row_to_relational_doc(key, value, format_ref, &identity_column)
+                    .map(|(_, body)| body)
             };
             *value = match shaped {
                 Ok(body) => body,

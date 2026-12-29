@@ -159,3 +159,22 @@ fn declared_vector_coerces_text_and_array_to_float_array() {
     );
     assert!(coerce_declared(&Value::String("[1.0, 2.0, 3.0]".into()), &col).is_err());
 }
+
+#[test]
+fn body_upgrades_plain_msgpack_to_native_for_duration_and_uuid() {
+    let dur_col = DeclaredColumn::from_column_def(&nodedb_types::columnar::ColumnDef::nullable(
+        "v",
+        ColumnType::Duration,
+    ))
+    .expect("duration declared column");
+    let rewritten =
+        coerce_declared_body(body(&Value::String("00:45:00".into())), &[dur_col]).expect("fits");
+    let decoded = crate::data::executor::doc_format::decode_document_value(&rewritten)
+        .expect("decode native");
+    assert_eq!(
+        decoded.get("v"),
+        Some(&Value::Duration(nodedb_types::NdbDuration::from_micros(
+            45 * 60 * 1_000_000
+        )))
+    );
+}

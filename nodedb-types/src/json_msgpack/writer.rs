@@ -127,6 +127,9 @@ fn write_typed_value<W: Write>(writer: &mut W, value: &crate::Value) -> zerompk:
             Some((ext_type, payload)) => writer.write_ext(ext_type, &payload),
             None => write_native_value(writer, value),
         },
+        crate::Value::Duration(d) => {
+            writer.write_ext(super::scalar_ext::EXT_DURATION, &d.micros.to_be_bytes())
+        }
         crate::Value::Array(items) => {
             writer.write_array_len(items.len())?;
             items
@@ -318,6 +321,7 @@ mod tests {
         let value = crate::Value::Array(vec![
             crate::Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into()),
             crate::Value::Decimal("12.50".parse().expect("decimal")),
+            crate::Value::Duration(crate::NdbDuration::from_micros(5_400_000_000)),
             crate::Value::Integer(1),
         ]);
         let bytes = value_to_typed_msgpack(&value).expect("encode");
@@ -327,11 +331,16 @@ mod tests {
         );
         assert_eq!(
             crate::json_msgpack::json_from_msgpack(&bytes).expect("json"),
-            serde_json::json!(["550e8400-e29b-41d4-a716-446655440000", "12.50", 1])
+            serde_json::json!([
+                "550e8400-e29b-41d4-a716-446655440000",
+                "12.50",
+                "01:30:00",
+                1
+            ])
         );
         assert_eq!(
             crate::json_msgpack::msgpack_to_json_string(&bytes).expect("json text"),
-            r#"["550e8400-e29b-41d4-a716-446655440000","12.50",1]"#
+            r#"["550e8400-e29b-41d4-a716-446655440000","12.50","01:30:00",1]"#
         );
     }
 

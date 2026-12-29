@@ -128,7 +128,7 @@ fn coerced_fields_append_to_the_memtable() {
             Value::String("5".into()),
             Value::Uuid("67e55044-10b1-426f-9247-bb680e5fe0c8".into()),
             Value::Array(vec![Value::Float(0.5), Value::Float(1.25)]),
-            Value::Integer(10),
+            Value::Duration(nodedb_types::NdbDuration::from_micros(10)),
             Value::Bytes(vec![1, 2]),
         ])
     );

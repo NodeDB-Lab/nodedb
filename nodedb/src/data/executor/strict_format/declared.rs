@@ -139,6 +139,7 @@ pub(crate) fn coerce_declared_body(
         return Ok(body);
     }
     let mut replaced: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut upgrade_to_native = false;
     for column in declared {
         let Some((start, end)) = nodedb_query::msgpack_scan::extract_field(&body, 0, &column.name)
         else {
@@ -156,12 +157,27 @@ pub(crate) fn coerce_declared_body(
         if stores_as(&value, &coerced) {
             continue;
         }
+        if !nodedb_types::plain_msgpack_keeps_type(&coerced) {
+            upgrade_to_native = true;
+            break;
+        }
         let encoded =
             nodedb_types::value_to_msgpack(&coerced).map_err(|e| crate::Error::Serialization {
                 format: "msgpack".into(),
                 detail: format!("column '{}': {e}", column.name),
             })?;
         replaced.push((column.name.as_str(), encoded));
+    }
+    if upgrade_to_native {
+        let mut doc = crate::data::executor::doc_format::decode_document_value(&body)?;
+        if let Value::Object(fields) = &mut doc {
+            coerce_declared_row(fields, declared)?;
+            return zerompk::to_msgpack_vec(&doc).map_err(|e| crate::Error::Serialization {
+                format: "msgpack".into(),
+                detail: format!("coerced native body: {e}"),
+            });
+        }
+        return Ok(body);
     }
     if replaced.is_empty() {
         return Ok(body);

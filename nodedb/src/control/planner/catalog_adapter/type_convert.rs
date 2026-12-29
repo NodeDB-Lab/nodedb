@@ -351,11 +351,10 @@ fn declared_column_type_to_sql(declared: nodedb_types::columnar::ColumnType) -> 
         // Bitemporal system time is engine-assigned and renders as text.
         ColumnType::SystemTimestamp => SqlDataType::String,
         // Stored as the client's own text: WKT geometry, JSON text, a vector
-        // or duration literal, and the collection literals.
+        // literal, and the collection literals.
         ColumnType::Geometry
         | ColumnType::Json
         | ColumnType::Vector(_)
-        | ColumnType::Duration
         | ColumnType::Array
         | ColumnType::Set
         | ColumnType::Range

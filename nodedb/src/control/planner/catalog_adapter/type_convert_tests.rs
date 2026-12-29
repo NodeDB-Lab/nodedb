@@ -361,3 +361,12 @@ fn schemaless_declared_serial_or_int_pk_keeps_its_declared_type() {
     assert_eq!(docs_cols[0].data_type, SqlDataType::String);
     assert_eq!(docs_cols[0].int_width, None);
 }
+
+/// A declared `DURATION` column on schemaless and columnar collections maps to
+/// `SqlDataType::Duration`, matching strict and KV collections.
+#[test]
+fn parse_type_str_maps_duration_to_sql_duration() {
+    assert_eq!(parse_type_str("DURATION"), SqlDataType::Duration);
+    assert_eq!(parse_type_str("duration NOT NULL"), SqlDataType::Duration);
+    assert_eq!(parse_type_str("INTERVAL"), SqlDataType::Duration);
+}

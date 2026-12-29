@@ -62,9 +62,8 @@ impl ColumnData {
     ///
     /// A time cell is typed by the column's declared type: an instant column
     /// yields `Value::NaiveDateTime` (`Timestamp`) or `Value::DateTime`
-    /// (`Timestamptz`) from the stored epoch microseconds, and every other
-    /// declared type backed by time storage (`SystemTimestamp`, `Duration`)
-    /// yields the integer stored.
+    /// (`Timestamptz`) from the stored epoch microseconds, `Duration` yields
+    /// `Value::Duration`, and `SystemTimestamp` yields the integer stored.
     ///
     /// Returns `MemtableCellCorrupt` for a cell whose bytes do not hold a
     /// value of its type: a JSON cell that is not MessagePack, a text cell

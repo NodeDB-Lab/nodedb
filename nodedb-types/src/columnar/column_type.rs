@@ -155,14 +155,17 @@ impl ColumnType {
     /// Type a stored time cell by this declared type.
     ///
     /// An instant column (`Timestamp`, `Timestamptz`) wraps `micros` as its
-    /// `instant_kind()` variant; every other declared type backed by
-    /// eight-byte time storage (`SystemTimestamp`, `Duration`) returns the
-    /// integer stored. The single mapping every segment-cell and memtable-cell
-    /// reader uses, so a row reads identically whether the reader inferred the
-    /// column's physical kind as `Int64` or `Timestamp`.
+    /// `instant_kind()` variant; `Duration` wraps `micros` as `Value::Duration`;
+    /// `SystemTimestamp` returns the integer stored. The single mapping every
+    /// segment-cell and memtable-cell reader uses, so a row reads identically
+    /// whether the reader inferred the column's physical kind as `Int64` or
+    /// `Timestamp`.
     pub fn time_cell(&self, micros: i64) -> Value {
         match self.instant_kind() {
             Some(kind) => kind.from_micros(micros),
+            None if matches!(self, Self::Duration) => {
+                Value::Duration(crate::NdbDuration::from_micros(micros))
+            }
             None => Value::Integer(micros),
         }
     }
@@ -290,6 +293,14 @@ mod tests {
         );
         assert_eq!(ColumnType::SystemTimestamp.instant_kind(), None);
         assert_eq!(ColumnType::Duration.instant_kind(), None);
+        assert_eq!(
+            ColumnType::Duration.time_cell(1_500),
+            Value::Duration(crate::NdbDuration::from_micros(1_500))
+        );
+        assert_eq!(
+            ColumnType::SystemTimestamp.time_cell(1_500),
+            Value::Integer(1_500)
+        );
         assert_eq!(ColumnType::Int64.instant_kind(), None);
         assert!(ColumnType::Timestamp.is_instant());
         assert!(!ColumnType::SystemTimestamp.is_instant());

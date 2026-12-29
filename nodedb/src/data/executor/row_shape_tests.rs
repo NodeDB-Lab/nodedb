@@ -48,8 +48,8 @@ fn a_declared_instant_column_reads_back_as_its_instant_variant() {
     );
 }
 
-/// A system-time column and a duration column share time storage but are
-/// not instants: they read back as the integer stored.
+/// A system-time column reads back as the integer stored; a duration column
+/// reads back as `Value::Duration`.
 #[test]
 fn a_non_instant_time_column_reads_back_as_the_integer_stored() {
     let col = time_column();
@@ -59,7 +59,7 @@ fn a_non_instant_time_column_reads_back_as_the_integer_stored() {
     );
     assert_eq!(
         decoded_col_to_value(&col, 0, &ColumnType::Duration),
-        Value::Integer(MICROS)
+        Value::Duration(nodedb_types::NdbDuration::from_micros(MICROS))
     );
 }
 

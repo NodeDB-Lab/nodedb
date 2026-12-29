@@ -315,7 +315,7 @@ mod tests {
                 nodedb_types::geometry::Geometry::point(1.0, 1.0)
             ))
         );
-        assert_eq!(first[15], Value::Integer(3));
+        assert_eq!(first[15], Value::Duration(NdbDuration::from_micros(3)));
         assert_eq!(first[16], Value::String("^r1$".into()));
         assert_eq!(expected[4][10], Value::Null);
     }
