@@ -46,6 +46,78 @@ pub(super) fn plan_exists_subquery(
     functions: &FunctionRegistry,
     temporal: crate::TemporalScope,
 ) -> Result<SubqueryJoin> {
+    if let Some(with) = &subquery.with
+        && !with.cte_tables.is_empty()
+    {
+        if with.recursive {
+            let inner_plan = plan_query(subquery, catalog, functions, temporal)?;
+            return Ok(SubqueryJoin {
+                on: Vec::new(),
+                outer_fields: Vec::new(),
+                inner_plan,
+                join_type: exists_join_type(negated),
+                condition: None,
+            });
+        }
+        let mut definitions = Vec::with_capacity(with.cte_tables.len());
+        let mut relations = Vec::with_capacity(with.cte_tables.len());
+        let mut stars = Vec::with_capacity(with.cte_tables.len());
+        for cte in &with.cte_tables {
+            let name = crate::reserved::check_ast_identifier(&cte.alias.name)?;
+            crate::resolver::derived::check_materialized_column_aliases(
+                catalog,
+                &name,
+                cte.alias.columns.len(),
+            )?;
+            let declared: Vec<String> = cte
+                .alias
+                .columns
+                .iter()
+                .map(|column| crate::reserved::check_ast_identifier(&column.name))
+                .collect::<Result<_>>()?;
+            let earlier = crate::planner::select::CteCatalog {
+                inner: catalog,
+                relations: relations.clone(),
+                stars: stars.clone(),
+            };
+            let cte_plan = plan_query(&cte.query, &earlier, functions, temporal)?;
+            let (info, star) = crate::resolver::derived::infer_subquery_relation_and_star(
+                &earlier,
+                &name,
+                &cte.query,
+                Some(&cte_plan),
+                functions,
+                temporal,
+            )?;
+            definitions.push((
+                name.clone(),
+                crate::planner::select::rekey_join_output(cte_plan),
+            ));
+            stars.push((
+                name.clone(),
+                crate::resolver::derived::rename_star_columns(star, &declared),
+            ));
+            relations.push((
+                name,
+                crate::resolver::derived::rename_output_columns(info, &declared),
+            ));
+        }
+        let cte_catalog = crate::planner::select::CteCatalog {
+            inner: catalog,
+            relations,
+            stars,
+        };
+        let mut stripped = subquery.clone();
+        stripped.with = None;
+        let mut join =
+            plan_exists_subquery(&stripped, negated, outer, &cte_catalog, functions, temporal)?;
+        join.inner_plan = SqlPlan::Cte(CtePlan {
+            definitions,
+            outer: Box::new(join.inner_plan),
+        });
+        return Ok(join);
+    }
+
     let SetExpr::Select(select) = &*subquery.body else {
         return Err(SqlError::Unsupported {
             detail: SET_OPERATION.into(),
