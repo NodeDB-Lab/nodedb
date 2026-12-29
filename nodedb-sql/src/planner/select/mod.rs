@@ -28,6 +28,7 @@ mod order_by;
 mod post_process;
 mod query_tail;
 mod relation_leaf;
+mod select_into;
 mod select_stmt;
 mod set_tail;
 mod subquery_wrap;
