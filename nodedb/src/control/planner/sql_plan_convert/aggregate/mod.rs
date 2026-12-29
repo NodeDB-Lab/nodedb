@@ -11,10 +11,14 @@
 
 mod cost;
 mod input_sourced;
+mod join_side;
 mod plan;
 mod projection;
 mod spec;
 
+pub(in crate::control::planner::sql_plan_convert) use join_side::{
+    extract_collection_name, inline_join_side, join_side_collection, scan_qualifier,
+};
 pub(in crate::control::planner::sql_plan_convert) use plan::{
     ConvertAggregateParams, convert_aggregate,
 };
@@ -23,7 +27,4 @@ pub(in crate::control::planner::sql_plan_convert) use projection::{
     extract_projection_names, has_star, keeps_source_key, serialize_column_map,
     serialize_join_computed_projection, serialize_recursive_columns, serialize_window_functions,
 };
-pub(in crate::control::planner::sql_plan_convert) use spec::{
-    agg_expr_to_pair, extract_collection_name, inline_join_side, join_side_collection,
-    scan_qualifier,
-};
+pub(in crate::control::planner::sql_plan_convert) use spec::agg_expr_to_pair;
