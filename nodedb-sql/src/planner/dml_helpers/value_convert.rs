@@ -91,9 +91,10 @@ pub fn parse_values_cell_with_session(
     crs: &CrsContext<'_>,
     session: &SessionEvalContext,
 ) -> Result<(SqlValue, bool)> {
+    let normalized = crate::parser::pg16_literals::normalize_pg16_literals(text)?;
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
     let mut parser = sqlparser::parser::Parser::new(&dialect)
-        .try_with_sql(text)
+        .try_with_sql(&normalized)
         .map_err(|e| SqlError::Parse {
             detail: e.to_string(),
         })?;

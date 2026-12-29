@@ -26,8 +26,9 @@ impl Visitor for TopFinder {
 
 /// Parse a SQL string into one or more statements.
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
+    let normalized = super::pg16_literals::normalize_pg16_literals(sql)?;
     let dialect = PostgreSqlDialect {};
-    let mut statements = Parser::parse_sql(&dialect, sql)?;
+    let mut statements = Parser::parse_sql(&dialect, &normalized)?;
     if statements.is_empty() {
         return Err(SqlError::Parse {
             detail: "empty SQL statement".into(),

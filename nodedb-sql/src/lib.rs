@@ -73,13 +73,13 @@ pub fn parse_expr_string(expr_text: &str) -> Result<SqlExpr> {
     use sqlparser::dialect::GenericDialect;
     use sqlparser::parser::Parser;
 
+    let normalized = parser::pg16_literals::normalize_pg16_literals(expr_text)?;
     let dialect = GenericDialect {};
-    let mut parser =
-        Parser::new(&dialect)
-            .try_with_sql(expr_text)
-            .map_err(|e| SqlError::Parse {
-                detail: e.to_string(),
-            })?;
+    let mut parser = Parser::new(&dialect)
+        .try_with_sql(&normalized)
+        .map_err(|e| SqlError::Parse {
+            detail: e.to_string(),
+        })?;
     let ast_expr = parser.parse_expr().map_err(|e| SqlError::Parse {
         detail: e.to_string(),
     })?;
