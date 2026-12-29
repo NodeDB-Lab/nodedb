@@ -97,6 +97,11 @@ impl SessionStore {
 
 /// Parse a SET command: `SET [SESSION|LOCAL] key = value` or `SET key TO value`.
 ///
+/// Supports plain single-quoted strings (`'it''s'`), escape strings (`E'a\nb'`),
+/// dollar-quoted strings (`$$a=b$$`, `$tag$a$$b$tag$`), double-quoted values,
+/// and unquoted values. Returns `(key, value)` on success, or `None` if not a
+/// valid SET command.
+///
 /// Strips SQL comments outside literals/identifiers and returns `None` on
 /// unterminated block comments or invalid syntax.
 pub fn parse_set_command(sql: &str) -> Option<(String, String)> {
@@ -110,35 +115,101 @@ pub fn parse_set_command(sql: &str) -> Option<(String, String)> {
 
     let rest = rest.trim();
 
-    // Split on = or TO.
-    let (key, value) = if let Some(eq_pos) = rest.find('=') {
-        let k = rest[..eq_pos].trim();
-        let v = rest[eq_pos + 1..].trim();
-        (k, v)
+    // Split on `=` only when it precedes any quote or ` TO ` separator, so
+    // `SET key TO $$a=b$$` or `SET key TO 'a=b'` never splits inside the value.
+    let eq_pos = rest.find('=').filter(|&pos| {
+        let prefix = rest[..pos].trim();
+        !prefix.is_empty()
+            && !prefix.contains(['\'', '"', '$'])
+            && find_ascii_case_insensitive(prefix, " TO ").is_none()
+    });
+    let (key, raw_value) = if let Some(eq_pos) = eq_pos {
+        (rest[..eq_pos].trim(), rest[eq_pos + 1..].trim())
     } else {
-        // Try TO separator.
         let to_pos = find_ascii_case_insensitive(rest, " TO ")?;
-        let k = rest[..to_pos].trim();
-        let v = rest[to_pos + 4..].trim();
-        (k, v)
+        (rest[..to_pos].trim(), rest[to_pos + 4..].trim())
     };
 
     if key.is_empty() {
         return None;
     }
 
-    let value = strip_matching_quotes(value);
+    let value = decode_set_value(raw_value)?;
     Some((key.to_lowercase(), value))
 }
 
-fn strip_matching_quotes(value: &str) -> String {
-    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
-        return value[1..value.len() - 1].replace("''", "'");
+/// Decode a `SET` RHS value literal: dollar-quoted (`$$...$$`, `$tag$...$tag$`),
+/// escape string (`E'...'`), single-quoted (`'...'` with `''` escapes),
+/// double-quoted (`"..."` with `""` escapes), or unquoted text.
+fn decode_set_value(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_end_matches(';').trim();
+    if raw.is_empty() {
+        return Some(String::new());
     }
-    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        return value[1..value.len() - 1].replace("\"\"", "\"");
+
+    // Dollar-quoted string: `$$...$$` or `$tag$...$tag$`.
+    if raw.starts_with('$') {
+        let close = raw[1..].find('$')? + 1;
+        let tag = &raw[1..close];
+        if !tag.is_empty()
+            && (!tag
+                .chars()
+                .next()
+                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+                || !tag.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
+        {
+            return None;
+        }
+        let delim = &raw[..=close];
+        if raw.len() < delim.len() * 2 || !raw.ends_with(delim) {
+            return None;
+        }
+        let inner = &raw[delim.len()..raw.len() - delim.len()];
+        if inner.contains(delim) {
+            return None;
+        }
+        return Some(inner.to_string());
     }
-    value.to_string()
+
+    // PostgreSQL escape string: `E'...'` / `e'...'`.
+    if (raw.starts_with("E'") || raw.starts_with("e'")) && raw.len() >= 3 {
+        let std::borrow::Cow::Owned(plain) = nodedb_types::escape_string::plain_escape_strings(raw)
+        else {
+            return None;
+        };
+        return decode_quoted_literal(&plain, '\'');
+    }
+
+    // Plain single-quoted string: `'...'` with `''` escape.
+    if raw.starts_with('\'') {
+        return decode_quoted_literal(raw, '\'');
+    }
+
+    // Double-quoted value: `"..."` with `""` escape.
+    if raw.starts_with('"') {
+        return decode_quoted_literal(raw, '"');
+    }
+
+    Some(raw.to_string())
+}
+
+/// Unquote a single- or double-quoted SQL literal, unescaping doubled quotes
+/// and rejecting unterminated strings or stray unescaped interior quotes.
+fn decode_quoted_literal(raw: &str, quote: char) -> Option<String> {
+    let inner = raw.strip_prefix(quote)?.strip_suffix(quote)?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            if chars.next() != Some(quote) {
+                return None;
+            }
+            out.push(quote);
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
 }
 
 /// Known PostgreSQL runtime parameters that `SHOW <name>` is allowed to
@@ -420,6 +491,34 @@ mod tests {
         let (k, v) = parse_set_command("SET nodedb.tenant_id = 5").unwrap();
         assert_eq!(k, "nodedb.tenant_id");
         assert_eq!(v, "5");
+    }
+
+    #[test]
+    fn parse_set_escape_and_dollar_quoted_values() {
+        let (k, v) = parse_set_command(r"SET application_name = E'a\nb\tc\'d'").unwrap();
+        assert_eq!(k, "application_name");
+        assert_eq!(v, "a\nb\tc'd");
+
+        let (k, v) = parse_set_command(r"SET application_name = e'line1\nline2'").unwrap();
+        assert_eq!(k, "application_name");
+        assert_eq!(v, "line1\nline2");
+
+        let (k, v) = parse_set_command("SET application_name = $$it's=ok$$").unwrap();
+        assert_eq!(k, "application_name");
+        assert_eq!(v, "it's=ok");
+
+        let (k, v) = parse_set_command("SET application_name TO $tag$a=$$b$tag$").unwrap();
+        assert_eq!(k, "application_name");
+        assert_eq!(v, "a=$$b");
+
+        let (k, v) = parse_set_command("SET application_name = 'it''s'").unwrap();
+        assert_eq!(k, "application_name");
+        assert_eq!(v, "it's");
+
+        // Malformed escape or dollar-quoted values are refused.
+        assert_eq!(parse_set_command(r"SET application_name = E'open"), None);
+        assert_eq!(parse_set_command(r"SET application_name = E'\0'"), None);
+        assert_eq!(parse_set_command("SET application_name = $$open"), None);
     }
 
     #[test]

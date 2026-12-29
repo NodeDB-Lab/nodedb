@@ -516,6 +516,7 @@ mod session_kill_resp_ilp;
 mod session_plan_cache_permission_tree_revoke;
 mod session_plan_cache_recreate;
 mod session_plan_cache_rls_revoke;
+mod session_set_string_literals;
 mod session_statement_timeout;
 mod set_op_branch_computed;
 mod several_key_delete;
