@@ -624,6 +624,7 @@ mod sql_object_literal_insert;
 mod sql_on_conflict_primary_key_identity;
 mod sql_order_by;
 mod sql_order_by_indexed;
+mod sql_order_by_unnamed_scalar_subquery;
 mod sql_parser_string_handling;
 mod sql_path_jail;
 mod sql_prepared_statements;

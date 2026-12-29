@@ -161,6 +161,19 @@ pub(crate) fn name_scalar_sort_keys(
     changed.then_some(renamed)
 }
 
+/// Output names attached to unaliased SELECT items that hold a scalar subquery.
+pub(crate) fn unnamed_scalar_output_names(items: &[ast::SelectItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ast::SelectItem::UnnamedExpr(expr) if holds_scalar(expr) => {
+                Some(scalar_item_name(expr))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The output name of an item that holds a scalar subquery: its alias, or
 /// the name [`scalar_item_name`] gives it.
 fn scalar_item_alias(expr: &Expr, alias: Option<&ast::Ident>) -> ast::Ident {
@@ -599,6 +612,105 @@ mod tests {
                     }
                 ),
                 "column {i} should be Computed(QuantifiedCompare), got {item:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn order_by_position_resolves_unnamed_scalar_and_exists_items() {
+        use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlDataType, SqlExpr, SqlPlan};
+        use crate::valid_time::test_catalog::{Catalog, plan};
+
+        let col = |name: &str, data_type: SqlDataType, is_primary_key: bool| ColumnInfo {
+            name: name.to_string(),
+            data_type,
+            nullable: !is_primary_key,
+            is_primary_key,
+            default: None,
+            raw_type: None,
+            int_width: None,
+            float_width: None,
+        };
+        let make_tbl = |name: &str, engine: EngineType, open_schema: bool| CollectionInfo {
+            name: name.into(),
+            engine,
+            columns: vec![
+                col("id", SqlDataType::Int64, true),
+                col("n", SqlDataType::Int64, false),
+                col("a", SqlDataType::Int64, false),
+                col("k", SqlDataType::Bool, false),
+            ],
+            primary_key: Some("id".into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema,
+            text_indexes: None,
+            vector_indexes: None,
+        };
+
+        for (engine, open) in [
+            (EngineType::DocumentStrict, false),
+            (EngineType::DocumentSchemaless, true),
+        ] {
+            let cat = Catalog(vec![
+                make_tbl("t", engine, open),
+                make_tbl("u", engine, open),
+            ]);
+
+            let sql1 = "SELECT (n > (SELECT min(n) FROM t)) FROM t ORDER BY 1";
+            let planned1 = plan(sql1, &cat).unwrap_or_else(|e| panic!("{engine:?} `{sql1}`: {e}"));
+            let SqlPlan::Subquery { sort_keys, .. } = planned1 else {
+                panic!("expected Subquery tail for `{sql1}`, got {planned1:?}");
+            };
+            assert_eq!(sort_keys.len(), 1);
+            assert!(
+                matches!(
+                    &sort_keys[0].expr,
+                    SqlExpr::BinaryOp {
+                        op: crate::types::BinaryOp::Gt,
+                        ..
+                    }
+                ),
+                "{engine:?}: expected substituted Gt sort key, got {:?}",
+                sort_keys[0].expr
+            );
+
+            let sql2 = "SELECT CASE WHEN (NOT EXISTS (SELECT 1 FROM u z WHERE z.a = x.a AND z.k)) \
+                        THEN nullif(-1, y.a) ELSE length('x') END \
+                        FROM t x LEFT JOIN u y ON x.id = y.id ORDER BY 1";
+            let planned2 = plan(sql2, &cat).unwrap_or_else(|e| panic!("{engine:?} `{sql2}`: {e}"));
+            let SqlPlan::Subquery {
+                input, sort_keys, ..
+            } = planned2
+            else {
+                panic!("expected Subquery tail for `{sql2}`, got {planned2:?}");
+            };
+            let expected_alias = "case when (not exists (select 1 from u z where z.a = x.a and z.k)) \
+                                  then nullif(-1, y.a) else length('x') end";
+            assert_eq!(sort_keys.len(), 1);
+            assert!(
+                matches!(
+                    &sort_keys[0].expr,
+                    SqlExpr::Column { table: None, name } if name == expected_alias
+                ),
+                "{engine:?}: expected bare output alias sort key, got {:?}",
+                sort_keys[0].expr
+            );
+            assert!(
+                matches!(
+                    input.as_ref(),
+                    SqlPlan::Join { projection, .. }
+                        if matches!(
+                            projection.as_slice(),
+                            [crate::types::Projection::Computed { expr: SqlExpr::Case { .. }, alias }]
+                                if alias == expected_alias
+                        )
+                ),
+                "{engine:?}: expected Join projecting matching CASE alias, got {input:?}"
             );
         }
     }

@@ -8,7 +8,7 @@
 
 use sqlparser::ast;
 
-use super::aliases::{resolve_order_by_target, select_output_aliases};
+use super::aliases::{order_by_output_names, resolve_order_by_target};
 use super::computed_alias::sort_by_computed_expressions;
 use super::group_keys::group_row_exprs;
 use super::triggers::{SortSearch, try_extract_sort_search};
@@ -159,7 +159,7 @@ pub(in crate::planner::select) fn apply_order_by(
             scope,
         )?
     } else {
-        let sort_scope = scope.with_output_names(select_output_aliases(select_items));
+        let sort_scope = scope.with_output_names(order_by_output_names(select_items));
         exprs
             .iter()
             .map(|o| {
@@ -380,7 +380,7 @@ fn post_process_score_order(
     scope: &TableScope,
 ) -> Result<SqlPlan> {
     let first = &exprs[0];
-    let sort_scope = scope.with_output_names(select_output_aliases(select_items));
+    let sort_scope = scope.with_output_names(order_by_output_names(select_items));
     let mut keys = vec![SortKey {
         expr: SqlExpr::Column {
             table: None,
