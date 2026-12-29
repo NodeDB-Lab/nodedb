@@ -263,6 +263,11 @@ fn a_qualified_aggregate_over_one_table_matches_the_plan() {
         "SELECT q.st, sum(q.n) * 2 FROM (SELECT st, n FROM orders) q GROUP BY q.st",
         "WITH q AS (SELECT st, n FROM orders) SELECT sum(q.n) * 2 FROM q",
         "SELECT id FROM orders WHERE n > (SELECT round(avg(o.n)) FROM orders o)",
+        "SELECT o.st, max(o.n) + 1 FROM orders o WHERE o.n > (SELECT count(*) FROM orders) - 9 \
+         GROUP BY o.st ORDER BY max(o.n) + 1",
+        "SELECT st, max(n) + 1 FROM orders WHERE n IN (SELECT n FROM orders) GROUP BY st ORDER BY st",
+        "SELECT round(avg(o.n)) FROM orders o WHERE NOT EXISTS (SELECT 1 FROM orders x WHERE x.n = o.n)",
+        "SELECT DISTINCT max(o.n) + 1 FROM orders o WHERE o.n IN (SELECT n FROM orders) GROUP BY o.st",
     ] {
         plan(sql, &cat).unwrap_or_else(|e| panic!("{sql} failed to plan: {e}"));
     }

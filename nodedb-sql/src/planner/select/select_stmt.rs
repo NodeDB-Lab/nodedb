@@ -282,16 +282,17 @@ pub(super) fn plan_select(
             );
             **input = wrap_where_and_select_joins(*base_input, subquery_joins, argument_joins);
         }
+        // Over merged input rows the group rows name each field by its output
+        // name, as the group rows of a join do. The query's ORDER BY and its
+        // computed items read the rows in the same naming.
+        let group_scope = if input_joins {
+            scope.clone().with_column_naming(ColumnNaming::OutputRow)
+        } else {
+            scope
+        };
         let plan = if select_scalars.is_some() || !having_joins.is_empty() {
             let scalars = select_scalars
                 .unwrap_or_else(|| SelectListScalars::without_scalars(&select.projection));
-            // Over merged input rows the group rows name each field by its
-            // output name, as the group rows of a join do.
-            let group_scope = if input_joins {
-                scope.clone().with_column_naming(ColumnNaming::OutputRow)
-            } else {
-                scope.clone()
-            };
             crate::planner::group_pk_dep::expand_scalar_outer_deps(
                 &mut plan,
                 &having_joins,
@@ -317,7 +318,10 @@ pub(super) fn plan_select(
         } else {
             plan
         };
-        return Ok(PlannedSelect { plan, scope });
+        return Ok(PlannedSelect {
+            plan,
+            scope: group_scope,
+        });
     }
     let select_joins = select_scalars.map_or_else(Vec::new, |scalars| scalars.joins);
     let joined = !subquery_joins.is_empty() || !select_joins.is_empty();

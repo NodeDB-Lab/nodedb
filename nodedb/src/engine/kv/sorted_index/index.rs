@@ -205,12 +205,12 @@ impl SortedIndex {
 }
 
 /// The sort key of a MessagePack-encoded KV value. `None` when the value is
-/// not a map, or a sort column is missing or NULL.
+/// not an object, or a sort column is missing or NULL.
 pub(super) fn extract_sort_key_from_value(
     def: &SortedIndexDef,
     value_bytes: &[u8],
 ) -> Option<Vec<u8>> {
-    let doc: serde_json::Value = nodedb_types::json_from_msgpack(value_bytes).ok()?;
+    let doc = crate::engine::kv::engine_helpers::decode_document(value_bytes)?;
     def.encoder.key_for_document(&doc)
 }
 

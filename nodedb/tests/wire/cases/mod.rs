@@ -313,6 +313,7 @@ mod kv_batch_per_row_ttl;
 mod kv_bitemporal_refusal;
 mod kv_column_defaults;
 mod kv_counter_fresh_row;
+mod kv_index_typed_rows;
 mod kv_json_vector_literals;
 mod kv_predicate_dml;
 mod kv_put_owner_takeover;

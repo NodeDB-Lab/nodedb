@@ -337,7 +337,7 @@ fn value_refusals_carry_their_postgres_sqlstate() {
         ),
         (
             Value::Array(vec![text("a")]),
-            ColumnType::String,
+            ColumnType::Ulid,
             "42804",
             "Array",
         ),
