@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use nodedb_array::types::{ArrayId, TileId};
 
 use crate::data::executor::handlers::spill::tiered::{RevSpool, SpillSpace, SpillWeight};
+use crate::data::executor::handlers::transaction::undo::fts_doc::FtsDocUndo;
 use crate::data::executor::handlers::transaction::undo::spilled::SpilledUndo;
 use crate::data::executor::handlers::transaction::undo::{UndoEntry, UndoError};
 use crate::types::{DatabaseId, TenantId};
@@ -188,6 +189,7 @@ pub(super) fn ram_weight(entry: &UndoEntry) -> usize {
                     * std::mem::size_of::<
                         crate::data::executor::handlers::transaction::undo::row_version::RowVersionFloor,
                     >()
+                + undo.texts.iter().map(FtsDocUndo::held_bytes).sum::<usize>()
         }
         _ => 0,
     };

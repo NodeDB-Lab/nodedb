@@ -9,6 +9,7 @@ use nodedb_types::Value;
 
 use crate::data::executor::handlers::spill::tiered::SpillWeight;
 
+use super::super::fts_doc::FtsDocUndo;
 use super::super::row_version::RowVersionFloor;
 use super::super::vector_payload::PayloadRow;
 use super::entry::SpilledUndo;
@@ -162,6 +163,7 @@ impl SpilledUndo {
                                 + fields_bytes(fields)
                         })
                         .sum::<usize>()
+                    + undo.texts.iter().map(FtsDocUndo::held_bytes).sum::<usize>()
             }
             Self::VectorPayloadRows(undo) => {
                 undo.index_key.2.len()

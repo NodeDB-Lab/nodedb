@@ -12,9 +12,10 @@ use tracing::debug;
 
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::task::ExecutionTask;
 
-use super::returning_rows::VectorRowColumns;
+use super::returning_rows::{VectorRowColumns, vector_stored_rows_payload};
 use super::rls_write_gate;
 
 /// Parameters for [`CoreLoop::execute_vector_direct_delete`].
@@ -106,8 +107,19 @@ impl CoreLoop {
             }
         }
 
+        // A name with no vShard here is refused before the first row changes.
+        if let Err(e) = collection_vshard(task.request.database_id, collection) {
+            return self.response_error(task, e);
+        }
+        // A row that fails puts every removed row back, so the statement
+        // leaves no effect.
         let mut removed: Vec<(StorageKey, Vec<u8>, Vec<f32>)> =
             Vec::with_capacity(surrogates.len());
+        let undo = match self.capture_vector_rows_removal(&index_key, tid, collection, &surrogates)
+        {
+            Ok(undo) => vec![undo],
+            Err(e) => return self.undo_vector_direct_write(task, tid, Vec::new(), e),
+        };
         for (at, surrogate) in surrogates.iter().enumerate() {
             // The pre-image vector a `RETURNING` reports, read before the
             // node goes.
@@ -120,49 +132,50 @@ impl CoreLoop {
                     *surrogate,
                 ) {
                     Ok(vector) => vector,
-                    Err(e) => {
-                        // The rows before this one are removed.
-                        let before = &surrogates[..at];
-                        if let Err(note_error) = self
-                            .finish_vector_direct_write(task, &index_key, tid, collection, before)
-                        {
-                            return self.response_error(task, note_error);
-                        }
-                        return self.response_error(task, e);
-                    }
+                    Err(e) => return self.undo_vector_direct_write(task, tid, undo, e.into()),
                 },
                 None => Vec::new(),
             };
-            match self.remove_vector_direct_row(&index_key, tid, collection, *surrogate) {
+            let gone = self.check_later_removal(at).and_then(|()| {
+                self.remove_vector_direct_row(&index_key, tid, collection, *surrogate)
+            });
+            match gone {
                 Ok(Some(row)) => {
                     removed.push((StorageKey::for_surrogate(*surrogate), row.bytes, vector))
                 }
                 Ok(None) => {}
-                Err(e) => {
-                    // The failed row stays whole. The rows before it are removed.
-                    let before = &surrogates[..at];
-                    if let Err(note_error) =
-                        self.finish_vector_direct_write(task, &index_key, tid, collection, before)
-                    {
-                        return self.response_error(task, note_error);
-                    }
-                    return self.response_error(task, e);
-                }
+                Err(e) => return self.undo_vector_direct_write(task, tid, undo, e),
             }
         }
+        // The answer is built while the rows can still be put back.
+        let returned = match returning {
+            Some(spec) => {
+                let rows: Vec<(&StorageKey, &[u8], &[f32])> = removed
+                    .iter()
+                    .map(|(k, b, v)| (k, b.as_slice(), v.as_slice()))
+                    .collect();
+                match vector_stored_rows_payload(
+                    spec,
+                    rls_filters,
+                    columns,
+                    &rows,
+                    &self.crs_context(),
+                ) {
+                    Ok(payload) => Some(payload),
+                    Err(e) => return self.undo_vector_direct_write(task, tid, undo, e.into()),
+                }
+            }
+            None => None,
+        };
         if !removed.is_empty()
             && let Err(e) =
-                self.finish_vector_direct_write(task, &index_key, tid, collection, &surrogates)
+                self.settle_vector_direct_write(task, &index_key, tid, collection, &surrogates)
         {
             return self.response_error(task, e);
         }
 
-        if let Some(spec) = returning {
-            let rows: Vec<(&StorageKey, &[u8], &[f32])> = removed
-                .iter()
-                .map(|(k, b, v)| (k, b.as_slice(), v.as_slice()))
-                .collect();
-            return self.vector_stored_returning_response(task, spec, rls_filters, columns, &rows);
+        if let Some(payload) = returned {
+            return self.response_with_payload(task, payload);
         }
         self.response_affected(task, removed.len() as u64)
     }

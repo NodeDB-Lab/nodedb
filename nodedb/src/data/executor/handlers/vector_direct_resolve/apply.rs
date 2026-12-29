@@ -19,7 +19,10 @@ use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::handlers::rls_write_gate;
+use crate::data::executor::handlers::transaction::undo::UndoEntry;
+use crate::data::executor::handlers::transaction::undo::vector_write::VectorWriteTarget;
 use crate::data::executor::handlers::vector_direct_row::{
     VectorDirectIndexSpec, VectorDirectRowWrite, VectorIndexKey,
 };
@@ -94,26 +97,77 @@ impl CoreLoop {
         ) {
             return self.response_error(task, e);
         }
-        let touched = match self.apply_vector_resolved_mutations(
-            task,
-            tid,
-            index,
-            mutations,
-            rls_write_check,
-        ) {
-            Ok(touched) => touched,
-            Err(e) => return self.response_error(task, e),
-        };
+        // A name with no vShard here is refused before the first row changes.
+        if let Err(e) = collection_vshard(task.request.database_id, index.collection) {
+            return self.response_error(task, e);
+        }
+        // A mutation that fails is put back with the ones before it.
+        let mut touched = Vec::with_capacity(mutations.len());
+        let mut undo_log = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            match self.apply_vector_resolved_mutation(
+                task,
+                tid,
+                index,
+                mutation,
+                rls_write_check,
+                &mut undo_log,
+            ) {
+                Ok(mut rows) => touched.append(&mut rows),
+                Err(e) => return self.undo_vector_direct_write(task, tid, undo_log, e),
+            }
+        }
         if !touched.is_empty() {
             let index_key =
                 CoreLoop::vector_index_key(database_id, tid, index.collection, index.field);
             if let Err(e) =
-                self.finish_vector_direct_write(task, &index_key, tid, index.collection, &touched)
+                self.settle_vector_direct_write(task, &index_key, tid, index.collection, &touched)
             {
                 return self.response_error(task, e);
             }
         }
         self.response_with_payload(task, response_payload.to_vec())
+    }
+
+    /// Apply one mutation of a write and return the surrogates it touched.
+    /// `undo_log` holds an entry for each mutation applied before it, and gets
+    /// this one's entry before anything changes.
+    fn apply_vector_resolved_mutation(
+        &mut self,
+        task: &ExecutionTask,
+        tid: u64,
+        index: VectorResolvedIndexSpec<'_>,
+        mutation: &VectorResolvedMutation,
+        rls_write_check: &RlsWriteCheck,
+        undo_log: &mut Vec<UndoEntry>,
+    ) -> Result<Vec<Surrogate>, ErrorCode> {
+        if !undo_log.is_empty() {
+            crate::fail_point_err!(
+                self.fail_scope,
+                "vector_direct::resolved_later_row",
+                |detail: String| ErrorCode::Internal { detail }
+            );
+        }
+        let database_id = task.request.database_id.as_u64();
+        let index_key = CoreLoop::vector_index_key(database_id, tid, index.collection, index.field);
+        let undo = self
+            .capture_vector_write_undo(VectorWriteTarget {
+                index_key: &index_key,
+                tid,
+                collection: index.collection,
+                surrogates: &[mutation.surrogate()],
+                ids: &[],
+                sidecars: true,
+            })
+            .map_err(ErrorCode::from)?;
+        undo_log.push(undo);
+        self.apply_vector_resolved_mutations(
+            task,
+            tid,
+            index,
+            std::slice::from_ref(mutation),
+            rls_write_check,
+        )
     }
 
     /// Refuse the whole write when any row moved past what the resolve read.
