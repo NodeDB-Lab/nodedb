@@ -92,7 +92,7 @@ enum Arm {
     DropIndex,
 }
 
-fn classify(sql: &str, upper: &str, database_id: DatabaseId) -> Option<Arm> {
+fn classify(sql: &str, upper: &str, _database_id: DatabaseId) -> Option<Arm> {
     if super::route_tokens::is_audit_log_truncation(sql) {
         return Some(Arm::AuditLogTruncation);
     }
@@ -283,7 +283,7 @@ fn classify(sql: &str, upper: &str, database_id: DatabaseId) -> Option<Arm> {
     if upper.starts_with("SHOW INDEXES") || upper.starts_with("SHOW INDEX") {
         return Some(Arm::ShowIndexes);
     }
-    if parse_drop_index(sql, upper, database_id).is_some() {
+    if parse_drop_index(sql).is_some() {
         return Some(Arm::DropIndex);
     }
     None
@@ -402,73 +402,127 @@ pub(super) async fn try_string(
         Arm::ShowCollections => collection::show_collections(state, identity, database_id),
         Arm::ShowIndexes => collection::show_indexes(state, identity, &parts, database_id),
         Arm::DropIndex => {
-            let request = parse_drop_index(sql, upper, database_id)?;
+            let (index_name, if_exists, kind) = parse_drop_index(sql)?;
             if read_only {
                 return Some(Err(read_only_ddl_error("DROP INDEX")));
             }
+            let request = collection::DropIndexRequest {
+                index_name: &index_name,
+                if_exists,
+                kind,
+                database_id,
+            };
             collection::drop_index(state, identity, &request).await
         }
     })
 }
 
-/// Parse `DROP [<KIND>] INDEX [IF EXISTS] <name>`, returning `None` when the
-/// statement is not a drop-index statement at all.
-///
-/// A trailing `ON <collection>` is accepted and ignored: the index name is
-/// unique per database, so the collection adds nothing to the resolution.
-fn parse_drop_index<'a>(
-    sql: &'a str,
-    upper: &str,
-    database_id: crate::types::DatabaseId,
-) -> Option<collection::DropIndexRequest<'a>> {
+/// Tokenize a `DROP INDEX` statement into `(text, quoted)` tokens, handling
+/// `"..."` with doubled `""` escapes and standalone `;`.
+fn tokenize_drop_index(sql: &str) -> Option<Vec<(String, bool)>> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b';' {
+            out.push((";".to_owned(), false));
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let mut text = String::new();
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        text.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = sql[i..].chars().next()?;
+                text.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return None;
+            }
+            out.push((text, true));
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b';'
+            && bytes[i] != b'"'
+        {
+            i += 1;
+        }
+        out.push((sql[start..i].to_owned(), false));
+    }
+    Some(out)
+}
+
+/// Parse `DROP [<KIND>] INDEX [IF EXISTS] <name> [ON <collection>] [;]`,
+/// preserving exact case and spaces in double-quoted identifiers.
+fn parse_drop_index(
+    sql: &str,
+) -> Option<(
+    String,
+    bool,
+    Option<crate::control::security::catalog::IndexKind>,
+)> {
     use crate::control::security::catalog::IndexKind;
 
-    let tokens: Vec<&str> = sql.split_whitespace().collect();
-    let upper_tokens: Vec<&str> = upper.split_whitespace().collect();
-    if upper_tokens.first() != Some(&"DROP") {
+    let toks = tokenize_drop_index(sql)?;
+    let word = |idx: usize| match toks.get(idx) {
+        Some((text, false)) if text != ";" => Some(text.as_str()),
+        _ => None,
+    };
+    if !word(0).is_some_and(|w| w.eq_ignore_ascii_case("DROP")) {
         return None;
     }
-
-    // Optional kind qualifier between DROP and INDEX.
-    let (kind, mut cursor) = match upper_tokens.get(1) {
-        Some(&"INDEX") => (None, 2),
-        Some(keyword) => match IndexKind::from_drop_keyword(keyword) {
-            Some(kind) if upper_tokens.get(2) == Some(&"INDEX") => (Some(kind), 3),
+    let (kind, mut cursor) = match word(1) {
+        Some(w) if w.eq_ignore_ascii_case("INDEX") => (None, 2),
+        Some(w) => match IndexKind::from_drop_keyword(&w.to_ascii_uppercase()) {
+            Some(kind) if word(2).is_some_and(|n| n.eq_ignore_ascii_case("INDEX")) => {
+                (Some(kind), 3)
+            }
             _ => return None,
         },
         None => return None,
     };
-
-    // Optional IF EXISTS.
-    let if_exists = upper_tokens.get(cursor) == Some(&"IF");
+    let if_exists = word(cursor).is_some_and(|w| w.eq_ignore_ascii_case("IF"));
     if if_exists {
-        if upper_tokens.get(cursor + 1) != Some(&"EXISTS") {
+        if !word(cursor + 1).is_some_and(|w| w.eq_ignore_ascii_case("EXISTS")) {
             return None;
         }
         cursor += 2;
     }
-
-    let index_name = tokens.get(cursor)?.trim_end_matches(';');
-    if index_name.is_empty() {
-        return None;
-    }
-    // Only `ON <collection>` can follow. Any other tail goes to the SQL
-    // planner, which reads it or refuses it.
-    let tail: Vec<&str> = upper_tokens[cursor + 1..]
+    let (index_name, _) = toks
+        .get(cursor)
+        .filter(|(t, _)| !t.is_empty() && t != ";")?;
+    let rest: Vec<&(String, bool)> = toks[cursor + 1..]
         .iter()
-        .copied()
-        .filter(|token| *token != ";")
+        .filter(|(t, q)| *q || t != ";")
         .collect();
-    if !matches!(tail.as_slice(), [] | ["ON", _]) {
+    let valid_tail = rest.is_empty()
+        || (rest.len() == 2
+            && !rest[0].1
+            && rest[0].0.eq_ignore_ascii_case("ON")
+            && !rest[1].0.is_empty());
+    if !valid_tail {
         return None;
     }
-
-    Some(collection::DropIndexRequest {
-        index_name,
-        if_exists,
-        kind,
-        database_id,
-    })
+    Some((index_name.clone(), if_exists, kind))
 }
 
 #[cfg(test)]

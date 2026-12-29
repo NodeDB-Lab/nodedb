@@ -24,7 +24,9 @@ use crate::control::server::shared::ddl::neutral::collection::crdt_generated::re
 use crate::control::server::shared::ddl::neutral::collection::create::build_post_create::{
     refuse_taken_sequences, serial_sequence_entries,
 };
-use crate::control::server::shared::ddl::neutral::collection::helpers::parse_origin_column_def;
+use crate::control::server::shared::ddl::neutral::collection::helpers::{
+    parse_origin_column_def, split_leading_identifier,
+};
 use crate::control::server::shared::ddl::neutral::column_default::{
     DeclaredColumn, validate_column_default,
 };
@@ -54,9 +56,8 @@ pub(super) async fn alter_table_add_column(
     // column. `ColumnDef::column_type` cannot supply this: it has one `Int64`
     // variant for every integer width. A spaced parameter list such as
     // `DECIMAL(10, 2)` stays whole.
-    let written_type = col_def_str
-        .trim_start()
-        .split_once(char::is_whitespace)
+    let written_type = split_leading_identifier(col_def_str)
+        .filter(|(_, declared)| !declared.is_empty())
         .map(|(name, declared)| (name, declared.trim()));
     // An invalid `DECIMAL(p,s)` typmod is refused with the SQLSTATE `CREATE`
     // gives it.
@@ -144,7 +145,9 @@ pub(super) async fn alter_table_add_column(
             CollectionType::Document(DocumentMode::Schemaless) => {
                 add_schemaless_column(coll, &column, &declared_type)?
             }
-            CollectionType::KeyValue(config) => add_kv_column(coll, config, column)?,
+            CollectionType::KeyValue(config) => {
+                add_kv_column(coll, config, column, &declared_type)?
+            }
             CollectionType::Columnar(profile) => {
                 add_columnar_column(state, identity, coll, &profile, column, &declared_type)?
             }

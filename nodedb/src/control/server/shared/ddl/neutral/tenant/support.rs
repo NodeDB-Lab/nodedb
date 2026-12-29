@@ -99,10 +99,18 @@ pub(super) fn tenant_exists(state: &SharedState, tenant_id: TenantId) -> Result<
 }
 
 /// Whether `tenant_id` exists in an explicit [`SystemCatalog`].
+///
+/// The built-in default tenant `0` is always treated as existing even though
+/// it has no persisted row in `load_all_tenants()`, so its quota can be read
+/// and updated. Destructive operations (`DROP`/`PURGE TENANT 0`) refuse it
+/// explicitly.
 pub(super) fn tenant_exists_in(
     catalog: &SystemCatalog,
     tenant_id: TenantId,
 ) -> Result<bool, DdlError> {
+    if tenant_id == TenantId::new(0) {
+        return Ok(true);
+    }
     let present = catalog
         .load_all_tenants()
         .map_err(|e| DdlError::from_error_in_context("catalog read", &e))?
@@ -137,11 +145,15 @@ pub(super) fn authorize_and_resolve_tenant_in_database(
         let tenants = catalog
             .load_all_tenants()
             .map_err(|e| DdlError::from_error_in_context("tenant load failed", &e))?;
-        let tenant_id = tenants
-            .iter()
-            .find(|t| t.name == name)
-            .map(|t| TenantId::new(t.tenant_id))
-            .ok_or_else(|| ddl_err("42704", format!("tenant '{name}' does not exist")))?;
+        let tenant_id = if name == "0" {
+            TenantId::new(0)
+        } else {
+            tenants
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| TenantId::new(t.tenant_id))
+                .ok_or_else(|| ddl_err("42704", format!("tenant '{name}' does not exist")))?
+        };
 
         return Ok((db_id, tenant_id));
     }
@@ -162,9 +174,10 @@ pub(super) fn authorize_and_resolve_tenant_in_database(
     let tenants = catalog
         .load_all_tenants()
         .map_err(|e| DdlError::from_error_in_context("tenant load failed", &e))?;
-    let matches_own = tenants
-        .iter()
-        .any(|t| t.tenant_id == identity.tenant_id.as_u64() && t.name == name);
+    let matches_own = (identity.tenant_id == TenantId::new(0) && name == "0")
+        || tenants
+            .iter()
+            .any(|t| t.tenant_id == identity.tenant_id.as_u64() && t.name == name);
     if !matches_own {
         let msg = format!(
             "permission denied: only superuser or cluster_admin can {action} for another tenant"

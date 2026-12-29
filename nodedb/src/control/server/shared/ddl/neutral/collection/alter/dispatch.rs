@@ -41,7 +41,8 @@ pub async fn dispatch_alter_collection(
             not_null,
             default_expr,
         } => {
-            let mut col_def = format!("{column_name} {column_type}");
+            let quoted_name = format!("\"{}\"", column_name.replace('"', "\"\""));
+            let mut col_def = format!("{quoted_name} {column_type}");
             if *not_null {
                 col_def.push_str(" NOT NULL");
             }
