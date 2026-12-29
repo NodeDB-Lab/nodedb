@@ -136,29 +136,37 @@ pub(crate) fn holds_select_list_scalar(items: &[ast::SelectItem]) -> bool {
 /// position resolves to or as written out, replaced by the item's alias.
 /// The key then reads the value the item projects. `None` when no key is
 /// such an item.
+///
+/// The returned items spell that alias out. A single-table SELECT drops its
+/// table qualifiers later, which changes the text an unaliased item is
+/// named by, and the key and the item keep one name only when it is written.
 pub(crate) fn name_scalar_sort_keys(
     order_by: &ast::OrderBy,
     items: &[ast::SelectItem],
-) -> Option<ast::OrderBy> {
+) -> Option<(ast::OrderBy, Vec<ast::SelectItem>)> {
     let mut renamed = order_by.clone();
     let ast::OrderByKind::Expressions(keys) = &mut renamed.kind else {
         return None;
     };
+    let mut named = items.to_vec();
     let mut changed = false;
     for key in keys.iter_mut() {
         if !holds_scalar(&key.expr) {
             continue;
         }
-        let alias = items
-            .iter()
-            .filter_map(item_expr)
-            .find_map(|(expr, alias)| (*expr == key.expr).then(|| scalar_item_alias(expr, alias)));
-        if let Some(alias) = alias {
-            key.expr = Expr::Identifier(alias);
+        let found = items.iter().enumerate().find_map(|(index, item)| {
+            let (expr, alias) = item_expr(item)?;
+            (*expr == key.expr).then(|| (index, scalar_item_alias(expr, alias)))
+        });
+        if let Some((index, alias)) = found {
+            named[index] = ast::SelectItem::ExprWithAlias {
+                expr: std::mem::replace(&mut key.expr, Expr::Identifier(alias.clone())),
+                alias,
+            };
             changed = true;
         }
     }
-    changed.then_some(renamed)
+    changed.then_some((renamed, named))
 }
 
 /// Output names attached to unaliased SELECT items that hold a scalar subquery.
@@ -661,23 +669,30 @@ mod tests {
                 make_tbl("u", engine, open),
             ]);
 
-            let sql1 = "SELECT (n > (SELECT min(n) FROM t)) FROM t ORDER BY 1";
-            let planned1 = plan(sql1, &cat).unwrap_or_else(|e| panic!("{engine:?} `{sql1}`: {e}"));
-            let SqlPlan::Subquery { sort_keys, .. } = planned1 else {
-                panic!("expected Subquery tail for `{sql1}`, got {planned1:?}");
-            };
-            assert_eq!(sort_keys.len(), 1);
-            assert!(
-                matches!(
-                    &sort_keys[0].expr,
-                    SqlExpr::BinaryOp {
-                        op: crate::types::BinaryOp::Gt,
-                        ..
-                    }
-                ),
-                "{engine:?}: expected substituted Gt sort key, got {:?}",
-                sort_keys[0].expr
-            );
+            for sql1 in [
+                "SELECT (n > (SELECT min(n) FROM t)) FROM t ORDER BY 1",
+                "SELECT (x.n > (SELECT min(z.n) FROM t z)) FROM t x ORDER BY 1",
+                "SELECT (x.n > (SELECT min(z.n) FROM t z)) FROM t x \
+                 ORDER BY (x.n > (SELECT min(z.n) FROM t z))",
+            ] {
+                let planned1 =
+                    plan(sql1, &cat).unwrap_or_else(|e| panic!("{engine:?} `{sql1}`: {e}"));
+                let SqlPlan::Subquery { sort_keys, .. } = planned1 else {
+                    panic!("expected Subquery tail for `{sql1}`, got {planned1:?}");
+                };
+                assert_eq!(sort_keys.len(), 1);
+                assert!(
+                    matches!(
+                        &sort_keys[0].expr,
+                        SqlExpr::BinaryOp {
+                            op: crate::types::BinaryOp::Gt,
+                            ..
+                        }
+                    ),
+                    "{engine:?}: expected substituted Gt sort key, got {:?}",
+                    sort_keys[0].expr
+                );
+            }
 
             let sql2 = "SELECT CASE WHEN (NOT EXISTS (SELECT 1 FROM u z WHERE z.a = x.a AND z.k)) \
                         THEN nullif(-1, y.a) ELSE length('x') END \
