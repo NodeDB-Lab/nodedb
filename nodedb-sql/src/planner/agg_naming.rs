@@ -34,25 +34,13 @@ pub fn aggregate_function_name(a: &AggregateExpr) -> String {
     }
 }
 
-/// The field name an aggregate accumulates over: the bare column when the
-/// argument is one, and `*` for a wildcard or a computed argument (which the
-/// accumulator receives as an expression rather than a field).
-pub fn aggregate_field_name(a: &AggregateExpr) -> String {
-    a.args
-        .first()
-        .map(|arg| match arg {
-            SqlExpr::Column { name, .. } => name.clone(),
-            _ => "*".to_string(),
-        })
-        .unwrap_or_else(|| "*".to_string())
-}
-
 /// The canonical output-column key an aggregate's value is stored under in a
 /// finalized group row.
 ///
 /// A computed argument is named by its source text and a `FILTER` clause is
 /// appended, so `SUM(a * 2)`, `SUM(b * 3)` and `COUNT(*) FILTER (WHERE ...)`
-/// each land under their own key.
+/// each land under their own key. A column argument keeps its relation
+/// qualifier, so `SUM(x.n)` and `SUM(y.n)` over a join do too.
 pub fn aggregate_output_key(a: &AggregateExpr) -> String {
     let arg = a.arg_text.clone().unwrap_or_else(|| {
         if a.args.len() > 1 {
@@ -62,7 +50,15 @@ pub fn aggregate_output_key(a: &AggregateExpr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         } else {
-            aggregate_field_name(a)
+            a.args.first().map_or_else(
+                || "*".to_string(),
+                |arg| match arg {
+                    SqlExpr::Column { table, name } => {
+                        crate::planner::qualified_name(table.as_deref(), name)
+                    }
+                    _ => "*".to_string(),
+                },
+            )
         }
     });
     let base = nodedb_query::agg_key::canonical_agg_key(&aggregate_function_name(a), &arg);
@@ -74,7 +70,9 @@ pub fn aggregate_output_key(a: &AggregateExpr) -> String {
 
 fn format_agg_arg_expr(expr: &SqlExpr) -> String {
     match expr {
-        SqlExpr::Column { name, .. } => name.to_lowercase(),
+        SqlExpr::Column { table, name } => {
+            crate::planner::qualified_name(table.as_deref(), name).to_lowercase()
+        }
         SqlExpr::Wildcard => "*".to_string(),
         other => format!("{other:?}").to_lowercase(),
     }
