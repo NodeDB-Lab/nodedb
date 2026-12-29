@@ -275,6 +275,8 @@ pub fn dispatch<V: PlanVisitor>(visitor: &mut V, plan: &SqlPlan) -> Result<V::Ou
         }),
         SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection,
+            // Read by a join over this scan, which qualifies its columns.
+            alias: _,
             time_range,
             bucket_interval_ms,
             group_by,
