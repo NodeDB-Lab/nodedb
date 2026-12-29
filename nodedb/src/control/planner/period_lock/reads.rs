@@ -16,8 +16,9 @@ use nodedb_physical::physical_task::PhysicalTask;
 use nodedb_types::{CollectionKey, QualifiedCollection, StorageKey};
 
 use super::gate::period_lock_targets;
+use super::lookup::body_period_key;
 use crate::control::planner::calvin::TxnReads;
-use crate::control::planner::materialized_sum::join_value_from_body;
+use crate::control::planner::materialized_sum::SourceCoercer;
 use crate::control::planner::materialized_sum::recon::{read_cut, recon_point_row};
 use crate::control::security::catalog::PeriodLockDef;
 use crate::control::server::shared::session::read_set::{
@@ -50,6 +51,7 @@ struct GatedWrite<'a> {
     collection: String,
     reference: QualifiedCollection,
     def: PeriodLockDef,
+    coercer: SourceCoercer,
     targets: &'a [ResolvedSumTarget],
 }
 
@@ -62,9 +64,10 @@ impl GatedWrite<'_> {
     }
 
     /// Refuse any submitted body whose period column failed to resolve.
-    fn refuse_unknown_periods(&self) -> crate::Result<()> {
+    fn refuse_unknown_periods(&self, crs: &nodedb_crs::CrsContext<'_>) -> crate::Result<()> {
         for body in submitted_bodies(self.op) {
-            let Some(period) = join_value_from_body(body, &self.def.period_column) else {
+            let Some(period) = body_period_key(&self.coercer, body, &self.def.period_column, crs)?
+            else {
                 continue;
             };
             let known = self
@@ -176,12 +179,15 @@ fn gated_writes<'a>(
         else {
             continue;
         };
+        let coercer =
+            SourceCoercer::for_collection(state, task.tenant_id, task.database_id, collection)?;
         gated.push(GatedWrite {
             task,
             op,
             collection: source.name().to_owned(),
             reference: QualifiedCollection::new(task.database_id, &def.ref_table),
             def,
+            coercer,
             targets,
         });
     }
@@ -196,9 +202,10 @@ pub(crate) async fn judge_period_references(
     reads: TxnReads<'_>,
 ) -> crate::Result<Option<JudgedReads>> {
     let gated = gated_writes(state, tasks)?;
+    let crs = crate::control::crs_context::crs_context_for(state);
     let mut rows: Vec<(&GatedWrite<'_>, &ResolvedSumTarget, ReadSetEntry)> = Vec::new();
     for write in &gated {
-        write.refuse_unknown_periods()?;
+        write.refuse_unknown_periods(&crs)?;
         for target in write.reference_targets() {
             let read = write.reference_read(target);
             if !rows.iter().any(|(_, _, seen)| *seen == read) {

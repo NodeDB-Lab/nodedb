@@ -27,23 +27,9 @@ pub(super) struct PeriodLockScope<'a> {
 }
 
 /// The period key a stored row holds in `period_column`, as the text the
-/// reference row is bound under. A text and an integer hold a key, the same
-/// rule the Data Plane's lock check reads the row by. `None` for a row with no
-/// period.
-pub(super) fn period_key_text(row: &serde_json::Value, period_column: &str) -> Option<String> {
-    match row.get(period_column)? {
-        serde_json::Value::String(text) => Some(text.clone()),
-        serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => {
-            Some(number.to_string())
-        }
-        _ => None,
-    }
-}
-
-/// Typed counterpart of [`period_key_text`] over a `nodedb_types::Value` row,
-/// aligned with `nodedb_types::value_to_pk_string` for every scalar type that
-/// JSON renders as text or an exact integer (while keeping floats, booleans,
-/// and nulls excluded).
+/// reference row is bound under, aligned with `nodedb_types::value_to_pk_string`
+/// for every scalar type that a period lock accepts (while keeping floats,
+/// booleans, and nulls excluded). `None` for a row with no period.
 pub(super) fn period_key_text_value(
     row: &nodedb_types::Value,
     period_column: &str,
@@ -62,6 +48,24 @@ pub(super) fn period_key_text_value(
         nodedb_types::Value::Bytes(bytes) => Some(format!("\\x{}", hex::encode(bytes))),
         _ => None,
     }
+}
+
+/// Extract the period key from a submitted MessagePack body after evaluating
+/// generated columns and coercing declared types under `coercer`, matching the
+/// row the Data Plane installs and checks.
+pub(super) fn body_period_key(
+    coercer: &crate::control::planner::materialized_sum::SourceCoercer,
+    body: &[u8],
+    period_column: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Option<String>> {
+    let Ok(mut doc) = crate::data::executor::response_codec::decode_row_body(body) else {
+        return Ok(
+            crate::control::planner::materialized_sum::join_value_from_body(body, period_column),
+        );
+    };
+    coercer.coerce_row(&mut doc, crs)?;
+    Ok(period_key_text_value(&doc, period_column))
 }
 
 /// Resolve one period value to its reference row's surrogate, `None` when no

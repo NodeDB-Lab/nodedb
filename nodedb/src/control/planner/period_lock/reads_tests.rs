@@ -57,6 +57,7 @@ fn refuse_unknown_periods_checks_singular_and_batch_and_skips_null() {
         deferred_sum_targets: Vec::new(),
         valid_times: vec![ValidTimeBounds::default(); 2],
     };
+    let crs = nodedb_crs::CrsContext::builtin_only();
     let (task, op) = gated_for(batch_op);
     let write = GatedWrite {
         task: &task,
@@ -64,9 +65,10 @@ fn refuse_unknown_periods_checks_singular_and_batch_and_skips_null() {
         collection: "entries".into(),
         reference: QualifiedCollection::new(DatabaseId::new(7), "periods"),
         def: def(),
+        coercer: SourceCoercer::none(),
         targets: period_lock_targets(&op).expect("targets").1,
     };
-    assert!(write.refuse_unknown_periods().is_ok());
+    assert!(write.refuse_unknown_periods(&crs).is_ok());
     assert_eq!(
         write.reference_targets().collect::<Vec<_>>(),
         vec![&resolved]
@@ -95,10 +97,11 @@ fn refuse_unknown_periods_checks_singular_and_batch_and_skips_null() {
         collection: "entries".into(),
         reference: QualifiedCollection::new(DatabaseId::new(7), "periods"),
         def: def(),
+        coercer: SourceCoercer::none(),
         targets: period_lock_targets(&op).expect("targets").1,
     };
     assert!(matches!(
-        bad_write.refuse_unknown_periods(),
+        bad_write.refuse_unknown_periods(&crs),
         Err(crate::Error::PeriodLocked { .. })
     ));
 }

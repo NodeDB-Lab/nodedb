@@ -33,7 +33,7 @@ enum CoercionMode {
 /// Materializes stored generated columns and coerces declared fields on a
 /// source row image under its collection's catalog schema.
 #[derive(Debug, Clone)]
-pub(super) struct SourceCoercer {
+pub(in crate::control::planner) struct SourceCoercer {
     mode: CoercionMode,
     generated: Vec<GeneratedColumnSpec>,
     generated_order: Vec<usize>,
@@ -41,7 +41,7 @@ pub(super) struct SourceCoercer {
 
 impl SourceCoercer {
     /// A no-op coercer for collections without schema or generated columns.
-    pub(super) fn none() -> Self {
+    pub(in crate::control::planner) fn none() -> Self {
         Self {
             mode: CoercionMode::None,
             generated: Vec::new(),
@@ -50,7 +50,7 @@ impl SourceCoercer {
     }
 
     #[cfg(test)]
-    pub(super) fn strict(
+    pub(in crate::control::planner) fn strict(
         schema: StrictSchema,
         generated: Vec<GeneratedColumnSpec>,
     ) -> crate::Result<Self> {
@@ -63,7 +63,7 @@ impl SourceCoercer {
     }
 
     #[cfg(test)]
-    pub(super) fn declared(
+    pub(in crate::control::planner) fn declared(
         declared: Vec<DeclaredColumn>,
         generated: Vec<GeneratedColumnSpec>,
     ) -> crate::Result<Self> {
@@ -83,7 +83,7 @@ impl SourceCoercer {
     ///
     /// Returns [`SourceCoercer::none`] when the collection is absent from the
     /// catalog or carries neither declared columns nor generated columns.
-    pub(super) fn for_collection(
+    pub(in crate::control::planner) fn for_collection(
         state: &SharedState,
         tenant_id: TenantId,
         database_id: DatabaseId,
@@ -122,7 +122,7 @@ impl SourceCoercer {
     }
 
     /// Whether the source collection defines any stored generated columns.
-    pub(super) fn has_generated_columns(&self) -> bool {
+    pub(in crate::control::planner) fn has_generated_columns(&self) -> bool {
         !self.generated.is_empty()
     }
 
@@ -168,7 +168,7 @@ impl SourceCoercer {
     /// Evaluate stored generated columns in dependency order and coerce every
     /// declared field present in `row`, in place, matching
     /// `FrozenDocumentBody::freeze` and `build_point_update_image`.
-    pub(super) fn coerce_row(
+    pub(in crate::control::planner) fn coerce_row(
         &self,
         row: &mut Value,
         crs: &nodedb_crs::CrsContext<'_>,

@@ -7,8 +7,8 @@
 use nodedb_physical::physical_plan::{ResolvedSumTarget, UpdateValue};
 
 use super::lookup::{PeriodLockScope, lookup_period_surrogate, period_key_text_value};
-use crate::control::planner::materialized_sum::ResolvedTargets;
 use crate::control::planner::materialized_sum::recon::recon_scan_row_values;
+use crate::control::planner::materialized_sum::{ResolvedTargets, SourceCoercer};
 use crate::control::security::catalog::PeriodLockDef;
 
 /// What a predicate-driven statement does to each row it matches — decides
@@ -46,18 +46,27 @@ pub(super) async fn resolve_predicate_period_values(
     )
     .await?;
 
+    let crs = crate::control::crs_context::crs_context_for(scope.state);
+    let coercer = if matches!(effect, PeriodLockEffect::Assign) {
+        Some(SourceCoercer::for_collection(
+            scope.state,
+            scope.tenant_id,
+            scope.database_id,
+            collection,
+        )?)
+    } else {
+        None
+    };
+
     // `ResolvedTargets` dedupes on `(target, value)` itself, so every row's
     // pre- and post-image resolves through the same call regardless of how
     // many rows or images share a period value.
     let mut resolved = ResolvedTargets::new();
     for row in &rows {
         resolve_period_value(scope, def, row, &mut resolved).await?;
-        if matches!(effect, PeriodLockEffect::Assign) {
-            let new_row = crate::query::apply_update_assignments_value(
-                row,
-                updates,
-                &crate::control::crs_context::crs_context_for(scope.state),
-            )?;
+        if let Some(coercer) = coercer.as_ref() {
+            let mut new_row = crate::query::apply_update_assignments_value(row, updates, &crs)?;
+            coercer.coerce_row(&mut new_row, &crs)?;
             resolve_period_value(scope, def, &new_row, &mut resolved).await?;
         }
     }

@@ -26,6 +26,7 @@ pub mod resolve_target;
 pub mod settle;
 pub mod stored;
 
+pub(in crate::control::planner) use coerce::SourceCoercer;
 pub use cross_shard::append_cross_shard_balance_tasks;
 pub use extract::join_value_from_body;
 pub use index::MaterializedSumIndex;

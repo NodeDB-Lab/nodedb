@@ -418,6 +418,7 @@ mod otlp_metrics_export;
 mod outer_join_shared_column_name;
 mod owner_to_tenant_scope;
 mod period_lock;
+mod period_lock_coerced_and_generated;
 mod period_lock_integer_key;
 mod period_lock_shapes;
 mod permission_tree_database_scope;

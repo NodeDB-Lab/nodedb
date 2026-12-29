@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-use super::period_key_text;
+use super::period_key_text_value;
 
 /// An integer key reads as the decimal text its reference row is bound
 /// under. A value the lock holds no key in names no period.
 #[test]
 fn a_text_and_an_integer_hold_a_period_key() {
-    let row = serde_json::json!({
+    let row = nodedb_types::Value::from(serde_json::json!({
         "text": "2026-01",
         "int": 202601,
         "negative": -7,
@@ -14,8 +14,8 @@ fn a_text_and_an_integer_hold_a_period_key() {
         "float": 1.5,
         "null": null,
         "flag": true,
-    });
-    let key = |column: &str| period_key_text(&row, column);
+    }));
+    let key = |column: &str| period_key_text_value(&row, column);
     assert_eq!(key("text").as_deref(), Some("2026-01"));
     assert_eq!(key("int").as_deref(), Some("202601"));
     assert_eq!(key("negative").as_deref(), Some("-7"));
@@ -100,4 +100,62 @@ fn period_key_text_value_handles_typed_decimal_timestamp_duration_uuid_and_bytes
     for col in ["float", "flag", "null", "absent"] {
         assert_eq!(super::period_key_text_value(&row, col), None, "{col}");
     }
+}
+
+#[test]
+fn body_period_key_evaluates_generated_and_coerces_uuid_and_int() {
+    use crate::control::planner::materialized_sum::SourceCoercer;
+    use nodedb_physical::physical_plan::GeneratedColumnSpec;
+    use nodedb_query::expr::SqlExpr;
+    use nodedb_types::Value;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+    use std::collections::HashMap;
+
+    let crs = nodedb_crs::CrsContext::builtin_only();
+    let schema = StrictSchema::new(vec![
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ColumnDef::nullable("raw_fp", ColumnType::String),
+        ColumnDef::nullable("fp", ColumnType::String),
+        ColumnDef::nullable("u", ColumnType::Uuid),
+        ColumnDef::nullable("i", ColumnType::Int64),
+    ])
+    .expect("schema");
+    let gen_spec = GeneratedColumnSpec {
+        name: "fp".to_string(),
+        expr: SqlExpr::Function {
+            name: "lower".to_string(),
+            args: vec![SqlExpr::Column("raw_fp".to_string())],
+        },
+        depends_on: vec!["raw_fp".to_string()],
+    };
+    let coercer = SourceCoercer::strict(schema, vec![gen_spec]).expect("coercer");
+    let body = zerompk::to_msgpack_vec(&Value::Object(HashMap::from([
+        ("id".to_string(), Value::Integer(1)),
+        ("raw_fp".to_string(), Value::String("2026-Q1".into())),
+        (
+            "u".to_string(),
+            Value::String("550E8400-E29B-41D4-A716-446655440000".into()),
+        ),
+        ("i".to_string(), Value::Decimal("2.0".parse().expect("dec"))),
+    ])))
+    .expect("encode");
+
+    assert_eq!(
+        super::body_period_key(&coercer, &body, "fp", &crs)
+            .expect("gen")
+            .as_deref(),
+        Some("2026-q1")
+    );
+    assert_eq!(
+        super::body_period_key(&coercer, &body, "u", &crs)
+            .expect("uuid")
+            .as_deref(),
+        Some("550e8400-e29b-41d4-a716-446655440000")
+    );
+    assert_eq!(
+        super::body_period_key(&coercer, &body, "i", &crs)
+            .expect("int")
+            .as_deref(),
+        Some("2")
+    );
 }
