@@ -187,6 +187,9 @@ pub(super) fn group_by_key_column(
     let (row_name, display_name, ty) = match expr {
         SqlExpr::Column { table, name } => (
             match table {
+                // Another relation's key shares the name, so the row holds
+                // this one under a key of its own.
+                _ if final_name != name => final_name.to_string(),
                 Some(t) => format!("{t}.{name}"),
                 None => name.clone(),
             },

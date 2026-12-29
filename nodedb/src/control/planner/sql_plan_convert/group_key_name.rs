@@ -29,14 +29,16 @@ pub(in crate::control::planner::sql_plan_convert) fn computed_group_key_name(
     nodedb_sql::planner::agg_naming::computed_group_key_name(index)
 }
 
-/// The output/lookup name for one GROUP BY key. A bare column keeps its own
-/// (unqualified) column name so bare-column output stays byte-identical to the
-/// string-keyed form; a computed expression uses [`computed_group_key_name`].
+/// The output/lookup name for the GROUP BY key at `index` of `keys`. A bare
+/// column keeps its own (unqualified) column name so bare-column output stays
+/// byte-identical to the string-keyed form. A computed expression, and a
+/// column whose name another relation's key shares, use
+/// [`computed_group_key_name`].
 pub(in crate::control::planner::sql_plan_convert) fn group_key_output_name(
-    expr: &SqlExpr,
+    keys: &[SqlExpr],
     index: usize,
 ) -> String {
-    nodedb_sql::planner::agg_naming::group_key_row_name(expr, index)
+    nodedb_sql::planner::agg_naming::group_key_row_name(keys, index)
 }
 
 /// Give each aggregate whose alias is a GROUP BY key's row name a row key of

@@ -27,21 +27,21 @@ use crate::resolver::columns::{BareColumn, TableScope};
 use crate::resolver::expr::convert_expr;
 use crate::types::SqlExpr;
 
-/// The row name of each computed (non-column) GROUP BY key, in key order.
+/// The row name of each GROUP BY key that is not read by its column name, in
+/// key order.
 pub(crate) fn computed_key_row_names(group_by: &[SqlExpr]) -> Vec<String> {
-    group_by
-        .iter()
-        .enumerate()
-        .filter_map(|(index, key)| computed_row_name(key, index))
+    (0..group_by.len())
+        .filter_map(|index| computed_row_name(group_by, index))
         .collect()
 }
 
-/// The row name of the GROUP BY key `key` at `index`. `None` for a column
-/// key, which a clause reads as the column itself.
-fn computed_row_name(key: &SqlExpr, index: usize) -> Option<String> {
-    match key {
-        SqlExpr::Column { .. } => None,
-        _ => Some(group_key_row_name(key, index)),
+/// The row name of the GROUP BY key at `index`. `None` for a column key the
+/// row holds under its own name, which a clause reads as the column itself.
+fn computed_row_name(group_by: &[SqlExpr], index: usize) -> Option<String> {
+    let row_name = group_key_row_name(group_by, index);
+    match group_by.get(index) {
+        Some(SqlExpr::Column { name, .. }) if *name == row_name => None,
+        _ => Some(row_name),
     }
 }
 
@@ -80,7 +80,7 @@ impl<'a> GroupKeyColumns<'a> {
             .enumerate()
             .map(|(index, key)| KeyForm {
                 rendering: render(key.clone(), key_scope),
-                computed_row_name: computed_row_name(key, index),
+                computed_row_name: computed_row_name(group_by, index),
             })
             .collect();
         Self { keys, key_scope }
@@ -187,8 +187,10 @@ impl VisitorMut for KeyBinder<'_, '_> {
 
 /// Whether `expr` can equal a computed key.
 ///
-/// A plain column or literal is never a computed key, except a bare identifier
-/// that `FULL OUTER JOIN ... USING` coalesces into `COALESCE(left.col, right.col)`.
+/// A literal is never a key, and a bare identifier is one only when
+/// `FULL OUTER JOIN ... USING` coalesces it into
+/// `COALESCE(left.col, right.col)`. A qualified column is one when another
+/// relation's key shares its name.
 /// An expression holding a subquery is never converted here: the clause's own
 /// conversion plans it.
 fn is_key_candidate(expr: &ast::Expr, scope: &TableScope) -> bool {
@@ -196,7 +198,7 @@ fn is_key_candidate(expr: &ast::Expr, scope: &TableScope) -> bool {
         ast::Expr::Identifier(ident) => scope
             .using_coalesce_qualifiers(&normalize_ident(ident))
             .is_some(),
-        ast::Expr::CompoundIdentifier(_) | ast::Expr::Value(_) => false,
+        ast::Expr::Value(_) => false,
         _ => !contains_query(expr),
     }
 }

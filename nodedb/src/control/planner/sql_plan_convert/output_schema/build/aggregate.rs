@@ -164,11 +164,7 @@ pub(super) fn aggregate_schema<C: SqlCatalog + ?Sized>(
     // missing/`None` entry as "no alias".
     // Each key's row key is decided by the rule the aggregate's rename
     // applies, so an alias another cell already holds reads its row name.
-    let row_names: Vec<String> = group_by
-        .iter()
-        .enumerate()
-        .map(|(index, key)| nodedb_sql::planner::agg_naming::group_key_row_name(key, index))
-        .collect();
+    let row_names = nodedb_sql::planner::agg_naming::group_key_row_names(group_by);
     let aggregate_names: Vec<&str> = aggregates.iter().map(|agg| agg.alias.as_str()).collect();
     let final_names = nodedb_sql::planner::agg_naming::group_key_final_names(
         &row_names,

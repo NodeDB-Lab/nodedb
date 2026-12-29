@@ -88,27 +88,37 @@ pub fn computed_group_key_name(index: usize) -> String {
     format!("group_{index}")
 }
 
-/// The key a finalized group row carries one GROUP BY key under. A column
-/// key keeps its bare column name; a computed key uses
-/// [`computed_group_key_name`].
-pub fn group_key_row_name(key: &SqlExpr, index: usize) -> String {
-    match key {
-        SqlExpr::Column { name, .. } => name.clone(),
-        SqlExpr::Function { .. }
-        | SqlExpr::BinaryOp { .. }
-        | SqlExpr::UnaryOp { .. }
-        | SqlExpr::Cast { .. }
-        | SqlExpr::IsNull { .. }
-        | SqlExpr::Case { .. }
-        | SqlExpr::InList { .. }
-        | SqlExpr::QuantifiedCompare { .. }
-        | SqlExpr::Between { .. }
-        | SqlExpr::Like { .. }
-        | SqlExpr::ArrayLiteral(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Subquery(_)
-        | SqlExpr::Wildcard => computed_group_key_name(index),
+/// The key a finalized group row carries the GROUP BY key at `index` under.
+///
+/// A column key keeps its bare column name. A computed key uses
+/// [`computed_group_key_name`], and so does a column key whose bare name
+/// another relation's key shares (`GROUP BY x.name, y.name`): one row key
+/// holds one of the two values.
+pub fn group_key_row_name(keys: &[SqlExpr], index: usize) -> String {
+    match keys.get(index) {
+        Some(SqlExpr::Column { table, name })
+            if !shares_bare_name(keys, table.as_deref(), name) =>
+        {
+            name.clone()
+        }
+        _ => computed_group_key_name(index),
     }
+}
+
+/// [`group_key_row_name`] of each key, in key order.
+pub fn group_key_row_names(keys: &[SqlExpr]) -> Vec<String> {
+    (0..keys.len())
+        .map(|index| group_key_row_name(keys, index))
+        .collect()
+}
+
+/// Whether a key of `keys` reads the column `name` of another relation than
+/// `table`.
+fn shares_bare_name(keys: &[SqlExpr], table: Option<&str>, name: &str) -> bool {
+    keys.iter().any(|key| {
+        matches!(key, SqlExpr::Column { table: other, name: named }
+            if named == name && other.as_deref() != table)
+    })
 }
 
 /// The key each GROUP BY key ends under in a final aggregate row, once its
@@ -218,6 +228,7 @@ pub fn aggregate_final_name(alias: &str, row_names: &[String], key_names: &[Stri
 mod final_name_tests {
     use super::{
         aggregate_final_name, aggregate_row_name, aggregate_select_name, group_key_final_names,
+        group_key_row_names,
     };
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -288,5 +299,25 @@ mod final_name_tests {
             ),
             names(&["a", "b"])
         );
+    }
+
+    #[test]
+    fn keys_of_one_name_from_two_relations_get_a_row_key_each() {
+        let column = |table: Option<&str>, name: &str| crate::types::SqlExpr::Column {
+            table: table.map(str::to_string),
+            name: name.to_string(),
+        };
+        let keys = [
+            column(Some("x"), "k"),
+            column(Some("y"), "k"),
+            column(Some("x"), "id"),
+        ];
+        assert_eq!(
+            group_key_row_names(&keys),
+            names(&["group_0", "group_1", "id"])
+        );
+        assert_eq!(group_key_row_names(&[column(None, "k")]), names(&["k"]));
+        let repeated = [column(Some("x"), "k"), column(Some("x"), "k")];
+        assert_eq!(group_key_row_names(&repeated), names(&["k", "k"]));
     }
 }

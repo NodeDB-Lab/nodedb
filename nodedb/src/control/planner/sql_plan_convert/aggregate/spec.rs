@@ -494,12 +494,12 @@ pub(super) fn group_by_to_specs(exprs: &[SqlExpr], names: InputFieldNames) -> Ve
         .enumerate()
         .map(|(index, e)| match e {
             SqlExpr::Column { table, name } => GroupKeySpec {
-                output_name: group_key_output_name(e, index),
+                output_name: group_key_output_name(exprs, index),
                 field: Some(names.field(table.as_deref(), name)),
                 expr: None,
             },
             _ => GroupKeySpec {
-                output_name: group_key_output_name(e, index),
+                output_name: group_key_output_name(exprs, index),
                 field: None,
                 expr: Some(names.expr(e)),
             },

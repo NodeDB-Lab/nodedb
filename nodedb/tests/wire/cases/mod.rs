@@ -273,6 +273,7 @@ mod graph_truncate_edges;
 mod graph_truncate_implicit_txn;
 mod graph_vector_write_row_level_security;
 mod group_by_computed_key;
+mod group_by_shared_column_name;
 mod group_by_typed_columns;
 mod group_by_unaliased_aggregate;
 mod grouped_window_refusal;

@@ -10,7 +10,7 @@ use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::normalize_ident;
 use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
-use crate::planner::agg_naming::group_key_row_name;
+use crate::planner::agg_naming::group_key_row_names;
 use crate::planner::aggregate_order::compute_output_order_by_item;
 use crate::planner::cp_projection::ast_calls_sequence_accessor;
 use crate::planner::group_key_bind::{
@@ -174,11 +174,7 @@ fn names_field(table: Option<&str>, name: &str, field: &str) -> bool {
 
 /// The pre-rename row name of each GROUP BY key.
 fn key_names(group_by: &[SqlExpr]) -> Vec<String> {
-    group_by
-        .iter()
-        .enumerate()
-        .map(|(index, key)| group_key_row_name(key, index))
-        .collect()
+    group_key_row_names(group_by)
 }
 
 /// The projection restating `plan`'s output columns in SELECT-list order.

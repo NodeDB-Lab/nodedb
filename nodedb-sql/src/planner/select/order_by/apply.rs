@@ -14,7 +14,7 @@ use super::group_keys::group_row_exprs;
 use super::triggers::{SortSearch, try_extract_sort_search};
 use crate::error::Result;
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::agg_naming::{aggregate_row_name, group_key_row_name};
+use crate::planner::agg_naming::{aggregate_row_name, group_key_row_names};
 use crate::planner::ast_helpers::single_table_qualifiers;
 use crate::planner::column_qualifiers::unqualify_columns;
 use crate::planner::select::post_process::post_process;
@@ -110,11 +110,7 @@ pub(in crate::planner::select) fn apply_order_by(
     {
         // The executor sorts group rows that key each value by row name, so
         // a sort on an aggregate's alias reads the aggregate's own row key.
-        let row_names: Vec<String> = group_by
-            .iter()
-            .enumerate()
-            .map(|(index, key)| group_key_row_name(key, index))
-            .collect();
+        let row_names: Vec<String> = group_key_row_names(group_by);
         let mut extended = aggregates.clone();
         for aggregate in &mut extended {
             aggregate.alias = aggregate_row_name(&aggregate.alias, &row_names);

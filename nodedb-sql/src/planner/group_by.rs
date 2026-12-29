@@ -10,6 +10,7 @@ use sqlparser::ast::{self, GroupByExpr};
 
 use crate::error::Result;
 use crate::parser::normalize::normalize_ident;
+use crate::planner::agg_naming::group_key_row_name;
 use crate::planner::group_key_bind::GroupKeyColumns;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
@@ -177,15 +178,17 @@ pub fn group_by_output_aliases(
         .iter()
         .enumerate()
         .map(|(index, key)| {
-            let computed = !matches!(key, SqlExpr::Column { .. });
+            let row_name = group_key_row_name(group_by, index);
+            let computed = !matches!(key, SqlExpr::Column { name, .. } if *name == row_name);
             projection_alias_for_key(projection, &keys, index, computed)
         })
         .collect()
 }
 
 /// The explicit alias of the projection item whose expression equals the
-/// GROUP BY key at `index`, or the bare identifier name when a coalesced
-/// `USING` key lowers to a computed expression (`COALESCE(...)`).
+/// GROUP BY key at `index`. A column the row does not hold under its own name
+/// (`computed`) takes that name as its alias: a coalesced `USING` key, or a
+/// key whose name another relation's key shares.
 fn projection_alias_for_key(
     projection: &[ast::SelectItem],
     keys: &GroupKeyColumns<'_>,
@@ -196,10 +199,8 @@ fn projection_alias_for_key(
         ast::SelectItem::ExprWithAlias { expr, alias } if keys.is_key(expr, index) => {
             Some(normalize_ident(alias))
         }
-        ast::SelectItem::UnnamedExpr(expr @ ast::Expr::Identifier(ident))
-            if computed && keys.is_key(expr, index) =>
-        {
-            Some(normalize_ident(ident))
+        ast::SelectItem::UnnamedExpr(expr) if computed && keys.is_key(expr, index) => {
+            expr_column_name(expr)
         }
         ast::SelectItem::ExprWithAlias { .. }
         | ast::SelectItem::UnnamedExpr(_)
