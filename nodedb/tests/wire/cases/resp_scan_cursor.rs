@@ -109,3 +109,80 @@ async fn resp_scan_pages_full_keyspace_with_decimal_cursors() {
         "SCAN COUNT 0 must return an error, got {zero_count:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resp_scan_25_keys_count_10_and_mid_scan_write() {
+    let server = TestServer::start().await;
+    server
+        .exec("CREATE COLLECTION scan_25_kv (key TEXT PRIMARY KEY, value TEXT) WITH (engine='kv')")
+        .await
+        .expect("create kv collection");
+
+    let pw = format!("scan-25-{}-secret", std::process::id());
+    server.create_user("scan_25_user", &pw, "readwrite").await;
+    let mut resp =
+        resp_client::session(resp_addr(&server), "scan_25_user", &pw, "scan_25_kv").await;
+
+    let mut expected = BTreeSet::new();
+    for i in 1..=25 {
+        let key = format!("item:{i:02}");
+        let set = resp.cmd(&["SET", &key, "v"]).await;
+        assert!(!set.is_error(), "SET {key} failed: {set:?}");
+        expected.insert(key);
+    }
+
+    // 1. Steady-state scan with COUNT 10: every key returned once, ends at "0".
+    let mut seen_list = Vec::new();
+    let mut cursor = "0".to_string();
+    let mut pages = 0usize;
+    loop {
+        let (next, keys) = parse_scan_reply(resp.cmd(&["SCAN", &cursor, "COUNT", "10"]).await);
+        pages += 1;
+        seen_list.extend(keys);
+        cursor = next;
+        if cursor == "0" {
+            break;
+        }
+        assert!(pages < 50, "SCAN did not terminate");
+    }
+    assert!(pages >= 2, "25 keys with COUNT 10 must span multiple pages");
+    let seen_set: BTreeSet<String> = seen_list.iter().cloned().collect();
+    assert_eq!(seen_set, expected, "every key must be returned");
+    assert_eq!(
+        seen_list.len(),
+        expected.len(),
+        "steady-state SCAN must not duplicate keys"
+    );
+
+    // 2. Write a new key between page 1 and page 2: scan still terminates at "0"
+    // and returns every pre-existing key without skipping any.
+    let mut seen_with_write = BTreeSet::new();
+    let mut cursor = "0".to_string();
+    let mut pages = 0usize;
+    loop {
+        let (next, keys) = parse_scan_reply(resp.cmd(&["SCAN", &cursor, "COUNT", "10"]).await);
+        pages += 1;
+        seen_with_write.extend(keys);
+        if pages == 1 {
+            let write = resp.cmd(&["SET", "item:mid", "v_mid"]).await;
+            assert!(!write.is_error(), "mid-scan SET failed: {write:?}");
+        }
+        cursor = next;
+        if cursor == "0" {
+            break;
+        }
+        assert!(pages < 50, "mid-scan write SCAN did not terminate");
+    }
+    assert!(
+        expected.is_subset(&seen_with_write),
+        "all 25 pre-existing keys must be returned; missing: {:?}",
+        expected.difference(&seen_with_write).collect::<Vec<_>>()
+    );
+    let mut allowed = expected;
+    allowed.insert("item:mid".to_string());
+    assert!(
+        seen_with_write.is_subset(&allowed),
+        "unexpected keys returned: {:?}",
+        seen_with_write.difference(&allowed).collect::<Vec<_>>()
+    );
+}
