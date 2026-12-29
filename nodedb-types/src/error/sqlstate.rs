@@ -234,6 +234,10 @@ pub const DUPLICATE_OBJECT: &str = "42710";
 /// relation in scope)
 pub const UNDEFINED_COLUMN: &str = "42703";
 
+/// `42701` — `duplicate_column`: a column name appears more than once in
+/// a table definition or `INSERT` column list.
+pub const DUPLICATE_COLUMN: &str = "42701";
+
 /// `42702` — `ambiguous_column`: a bare column name that resolves against
 /// more than one relation in scope.
 pub const AMBIGUOUS_COLUMN: &str = "42702";
@@ -511,6 +515,7 @@ mod tests {
             SYNTAX_ERROR,
             RAISE_EXCEPTION,
             UNDEFINED_COLUMN,
+            DUPLICATE_COLUMN,
             AMBIGUOUS_COLUMN,
             GROUPING_ERROR,
             INVALID_COLUMN_REFERENCE,
@@ -580,6 +585,7 @@ mod tests {
     fn spot_check_well_known_codes() {
         assert_eq!(UNIQUE_VIOLATION, "23505");
         assert_eq!(UNDEFINED_COLUMN, "42703");
+        assert_eq!(DUPLICATE_COLUMN, "42701");
         assert_eq!(AMBIGUOUS_COLUMN, "42702");
         assert_eq!(GROUPING_ERROR, "42803");
         assert_eq!(INVALID_COLUMN_REFERENCE, "42P10");

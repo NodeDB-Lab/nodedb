@@ -123,6 +123,12 @@ pub enum SqlError {
     #[error("{detail}")]
     DatatypeMismatch { detail: String },
 
+    /// A column name appears more than once in a table definition or `INSERT`
+    /// column list. PostgreSQL rejects the same input with SQLSTATE `42701`
+    /// (`duplicate_column`).
+    #[error("{detail}")]
+    DuplicateColumn { detail: String },
+
     /// A clause names a column or expression it cannot take, such as
     /// `DISTINCT ON` keys that do not match the leftmost ORDER BY keys.
     /// PostgreSQL rejects the same input with SQLSTATE `42P10`

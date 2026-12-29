@@ -226,6 +226,7 @@ pub(super) fn convert_assignments(
     declared_columns: &[ColumnInfo],
     catalog: &dyn SqlCatalog,
 ) -> Result<(Vec<(String, SqlExpr)>, bool)> {
+    let mut seen = std::collections::HashSet::with_capacity(assignments.len());
     let mut out = Vec::with_capacity(assignments.len());
     let mut volatile = false;
     for a in assignments {
@@ -255,6 +256,11 @@ pub(super) fn convert_assignments(
         };
         for name in col.split(',') {
             target_scope.check_write_name(name)?;
+            if !seen.insert(name.to_string()) {
+                return Err(SqlError::Parse {
+                    detail: format!("multiple assignments to same column \"{name}\""),
+                });
+            }
         }
         let (val, col_volatile) = if is_default_keyword(&a.value) {
             resolve_assignment_default(&col, declared_columns, catalog)?
