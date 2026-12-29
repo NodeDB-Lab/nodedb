@@ -301,3 +301,45 @@ fn a_star_with_no_table_is_refused() {
     }
     assert!(try_plan_select_sql("SELECT 1").is_ok());
 }
+
+/// A SELECT with no FROM answers as the same expression over a row does. It
+/// never turns an operator it cannot fold into NULL.
+#[test]
+fn a_constant_select_evaluates_every_operator() {
+    let t = || SqlValue::Bool(true);
+    let f = || SqlValue::Bool(false);
+    let text = |s: &str| SqlValue::String(s.into());
+    for (expr, expected) in [
+        ("'abc' LIKE 'a%'", t()),
+        ("'abc' NOT LIKE 'a%'", f()),
+        ("'ABC' ILIKE 'a%'", t()),
+        ("'a%b' LIKE 'a!%b' ESCAPE '!'", t()),
+        ("'axb' LIKE 'a!%b' ESCAPE '!'", f()),
+        ("NULL LIKE 'a%'", SqlValue::Null),
+        ("3 IN (1, 2, 3)", t()),
+        ("3 NOT IN (1, 2, 3)", f()),
+        ("4 IN (1, NULL)", SqlValue::Null),
+        ("1 IN (1, NULL)", t()),
+        ("3 BETWEEN 1 AND 5", t()),
+        ("3 NOT BETWEEN 1 AND 5", f()),
+        ("3 BETWEEN NULL AND 5", SqlValue::Null),
+        ("'a' || 1", text("a1")),
+        ("1 || 'a'", text("1a")),
+        ("'a' || true", text("atrue")),
+        ("'a' || 1.5", text("a1.5")),
+        ("'x' || 2 || 'y'", text("x2y")),
+        ("'a' || NULL", SqlValue::Null),
+        ("1 + NULL", SqlValue::Null),
+        (
+            "CASE WHEN 'abc' LIKE 'a%' THEN 'yes' ELSE 'no' END",
+            text("yes"),
+        ),
+        ("upper('a' || 1)", text("A1")),
+    ] {
+        let SqlPlan::ConstantResult { values, .. } = plan_select_sql(&format!("SELECT {expr}"))
+        else {
+            panic!("{expr} must fold");
+        };
+        assert_eq!(values, [expected], "{expr}");
+    }
+}

@@ -128,6 +128,7 @@ mod columnar_write_row_level_security;
 mod command_complete_tag_conformance;
 mod computed_alias_shadow;
 mod concurrent_zero_row_delete;
+mod constant_select_operators;
 mod continuous_aggregate_restart;
 mod continuous_aggregate_serving;
 mod continuous_aggregate_snapshot;
