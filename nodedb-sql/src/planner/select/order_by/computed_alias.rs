@@ -10,15 +10,18 @@
 //! `ORDER BY <alias>` means in SQL.
 
 use crate::error::{Result, SqlError};
-use crate::types::plan::contains_sequence_accessor;
+use crate::resolver::columns::TableScope;
+use crate::types::plan::{contains_sequence_accessor, referenced_columns};
 use crate::types::{
     LateralLoopPlan, LateralTopKPlan, Projection, SortKey, SqlExpr, SqlPlan, WindowSpec,
 };
 
 /// `keys` with each bare column reference that names a computed alias of
-/// `projection` replaced by that entry's expression — both at the top level
-/// (`ORDER BY x`) and inside compound expressions (`ORDER BY 0 - x`,
-/// `ORDER BY abs(x)`).
+/// `projection` replaced by that entry's expression.
+///
+/// A key that is the bare name reads the alias. Inside an expression
+/// (`ORDER BY 0 - x`) a name an input column has reads that column, as in
+/// PostgreSQL, and any other name reads the alias.
 ///
 /// A window alias stays: its window function fills the column before the
 /// sort runs. An entry that calls a sequence function evaluates only on the
@@ -29,10 +32,19 @@ pub(crate) fn sort_by_computed_expressions(
     keys: Vec<SortKey>,
     projection: &[Projection],
     window_functions: &[WindowSpec],
+    scope: &TableScope,
 ) -> Result<Vec<SortKey>> {
+    let entries = AliasEntries {
+        projection,
+        window_functions,
+        scope,
+    };
     keys.into_iter()
         .map(|key| {
-            let expr = substitute_aliases(key.expr, projection, window_functions)?;
+            let expr = match key.expr {
+                bare @ SqlExpr::Column { table: None, .. } => entries.alias_expr(bare)?,
+                compound => substitute_aliases(compound, &entries)?,
+            };
             Ok(SortKey { expr, ..key })
         })
         .collect()
@@ -47,6 +59,7 @@ pub(super) fn substitute_join_order_keys(
     plan: &SqlPlan,
     keys: Vec<SortKey>,
     clears_merged: bool,
+    scope: &TableScope,
 ) -> Result<Vec<SortKey>> {
     let has_star = |projection: &[Projection]| {
         projection
@@ -55,11 +68,11 @@ pub(super) fn substitute_join_order_keys(
     };
     match plan {
         SqlPlan::Join { projection, .. } if has_star(projection) || clears_merged => {
-            sort_by_computed_expressions(keys, projection, &[])
+            sort_by_computed_expressions(keys, projection, &[], scope)
         }
         SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })
         | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. }) => {
-            sort_by_computed_expressions(keys, projection, &[])
+            sort_by_computed_expressions(keys, projection, &[], scope)
         }
         SqlPlan::Join { projection, .. } | SqlPlan::Subquery { projection, .. } => {
             substitute_scalar_order_keys(keys, projection)
@@ -111,54 +124,83 @@ fn resolve_indexed_item(index: usize, name: String, projection: &[Projection]) -
     }
 }
 
-/// Recursively replace bare `SqlExpr::Column { table: None, name }` nodes
-/// matching a computed alias in `projection` with the alias's expression.
-fn substitute_aliases(
-    expr: SqlExpr,
-    projection: &[Projection],
-    window_functions: &[WindowSpec],
-) -> Result<SqlExpr> {
-    match expr {
-        SqlExpr::Column { table: None, name } => {
-            if let Some(index) = crate::planner::subquery::parse_scalar_order_item_key(&name) {
-                return resolve_indexed_item(index, name, projection);
-            }
-            if window_functions.iter().any(|spec| spec.alias == name) {
-                return Ok(SqlExpr::Column { table: None, name });
-            }
-            let entry = projection.iter().find_map(|p| match p {
-                Projection::Computed { expr, alias } if alias == &name => Some((expr, false)),
-                Projection::CpComputed { expr, alias } if alias == &name => Some((expr, true)),
-                Projection::Computed { .. }
-                | Projection::CpComputed { .. }
-                | Projection::Column(_)
-                | Projection::Star
-                | Projection::QualifiedStar(_) => None,
-            });
-            match entry {
-                None => Ok(SqlExpr::Column { table: None, name }),
-                Some((alias_expr, true)) if contains_sequence_accessor(alias_expr) => {
-                    Err(SqlError::Unsupported {
-                        detail: format!(
-                            "ORDER BY names '{name}', which calls a sequence function. The \
-                             sequence value exists only after the rows are sorted. Order by a \
-                             column instead"
-                        ),
-                    })
-                }
-                Some((alias_expr, _)) => Ok(alias_expr.clone()),
-            }
+/// The SELECT-list entries a sort key can name.
+struct AliasEntries<'a> {
+    projection: &'a [Projection],
+    window_functions: &'a [WindowSpec],
+    scope: &'a TableScope,
+}
+
+impl AliasEntries<'_> {
+    /// The expression the bare name `column` stands for as an output name.
+    /// `column` itself when no computed entry has the name.
+    fn alias_expr(&self, column: SqlExpr) -> Result<SqlExpr> {
+        let SqlExpr::Column { table: None, name } = column else {
+            return Ok(column);
+        };
+        if let Some(index) = crate::planner::subquery::parse_scalar_order_item_key(&name) {
+            return resolve_indexed_item(index, name, self.projection);
         }
+        if self.window_functions.iter().any(|spec| spec.alias == name) {
+            return Ok(SqlExpr::Column { table: None, name });
+        }
+        match self.computed_entry(&name) {
+            None => Ok(SqlExpr::Column { table: None, name }),
+            Some((alias_expr, true)) if contains_sequence_accessor(alias_expr) => {
+                Err(SqlError::Unsupported {
+                    detail: format!(
+                        "ORDER BY names '{name}', which calls a sequence function. The \
+                         sequence value exists only after the rows are sorted. Order by a \
+                         column instead"
+                    ),
+                })
+            }
+            Some((alias_expr, _)) => Ok(alias_expr.clone()),
+        }
+    }
+
+    /// The computed entry named `name`, and whether the Control Plane
+    /// evaluates it.
+    fn computed_entry(&self, name: &str) -> Option<(&SqlExpr, bool)> {
+        self.projection.iter().find_map(|p| match p {
+            Projection::Computed { expr, alias } if alias == name => Some((expr, false)),
+            Projection::CpComputed { expr, alias } if alias == name => Some((expr, true)),
+            Projection::Computed { .. }
+            | Projection::CpComputed { .. }
+            | Projection::Column(_)
+            | Projection::Star
+            | Projection::QualifiedStar(_) => None,
+        })
+    }
+
+    /// Whether `name` is an input column: a relation declares it, or the
+    /// entry of that name reads a column of the same name.
+    fn is_input_column(&self, name: &str) -> bool {
+        self.scope.declared_column(None, name).is_some()
+            || self
+                .computed_entry(name)
+                .is_some_and(|(expr, _)| referenced_columns(expr).iter().any(|read| read == name))
+    }
+}
+
+/// Recursively replace each bare name inside a compound sort key that is not
+/// an input column with the expression of the computed entry it names.
+fn substitute_aliases(expr: SqlExpr, entries: &AliasEntries<'_>) -> Result<SqlExpr> {
+    match expr {
+        SqlExpr::Column { table: None, name } if entries.is_input_column(&name) => {
+            Ok(SqlExpr::Column { table: None, name })
+        }
+        column @ SqlExpr::Column { table: None, .. } => entries.alias_expr(column),
         SqlExpr::Column { .. } | SqlExpr::Literal(_) | SqlExpr::Wildcard => Ok(expr),
         SqlExpr::Subquery(_) => Ok(expr),
         SqlExpr::BinaryOp { left, op, right } => Ok(SqlExpr::BinaryOp {
-            left: Box::new(substitute_aliases(*left, projection, window_functions)?),
+            left: Box::new(substitute_aliases(*left, entries)?),
             op,
-            right: Box::new(substitute_aliases(*right, projection, window_functions)?),
+            right: Box::new(substitute_aliases(*right, entries)?),
         }),
         SqlExpr::UnaryOp { op, expr } => Ok(SqlExpr::UnaryOp {
             op,
-            expr: Box::new(substitute_aliases(*expr, projection, window_functions)?),
+            expr: Box::new(substitute_aliases(*expr, entries)?),
         }),
         SqlExpr::Function {
             name,
@@ -168,7 +210,7 @@ fn substitute_aliases(
             name,
             args: args
                 .into_iter()
-                .map(|arg| substitute_aliases(arg, projection, window_functions))
+                .map(|arg| substitute_aliases(arg, entries))
                 .collect::<Result<Vec<_>>>()?,
             distinct,
         }),
@@ -178,27 +220,27 @@ fn substitute_aliases(
             else_expr,
         } => Ok(SqlExpr::Case {
             operand: operand
-                .map(|e| substitute_aliases(*e, projection, window_functions).map(Box::new))
+                .map(|e| substitute_aliases(*e, entries).map(Box::new))
                 .transpose()?,
             when_then: when_then
                 .into_iter()
                 .map(|(w, t)| {
                     Ok((
-                        substitute_aliases(w, projection, window_functions)?,
-                        substitute_aliases(t, projection, window_functions)?,
+                        substitute_aliases(w, entries)?,
+                        substitute_aliases(t, entries)?,
                     ))
                 })
                 .collect::<Result<Vec<_>>>()?,
             else_expr: else_expr
-                .map(|e| substitute_aliases(*e, projection, window_functions).map(Box::new))
+                .map(|e| substitute_aliases(*e, entries).map(Box::new))
                 .transpose()?,
         }),
         SqlExpr::Cast { expr, to_type } => Ok(SqlExpr::Cast {
-            expr: Box::new(substitute_aliases(*expr, projection, window_functions)?),
+            expr: Box::new(substitute_aliases(*expr, entries)?),
             to_type,
         }),
         SqlExpr::IsNull { expr, negated } => Ok(SqlExpr::IsNull {
-            expr: Box::new(substitute_aliases(*expr, projection, window_functions)?),
+            expr: Box::new(substitute_aliases(*expr, entries)?),
             negated,
         }),
         SqlExpr::InList {
@@ -206,10 +248,10 @@ fn substitute_aliases(
             list,
             negated,
         } => Ok(SqlExpr::InList {
-            expr: Box::new(substitute_aliases(*expr, projection, window_functions)?),
+            expr: Box::new(substitute_aliases(*expr, entries)?),
             list: list
                 .into_iter()
-                .map(|item| substitute_aliases(item, projection, window_functions))
+                .map(|item| substitute_aliases(item, entries))
                 .collect::<Result<Vec<_>>>()?,
             negated,
         }),
@@ -219,9 +261,9 @@ fn substitute_aliases(
             high,
             negated,
         } => Ok(SqlExpr::Between {
-            expr: Box::new(substitute_aliases(*expr, projection, window_functions)?),
-            low: Box::new(substitute_aliases(*low, projection, window_functions)?),
-            high: Box::new(substitute_aliases(*high, projection, window_functions)?),
+            expr: Box::new(substitute_aliases(*expr, entries)?),
+            low: Box::new(substitute_aliases(*low, entries)?),
+            high: Box::new(substitute_aliases(*high, entries)?),
             negated,
         }),
         SqlExpr::Like {
@@ -231,8 +273,8 @@ fn substitute_aliases(
             negated,
             case_insensitive,
         } => Ok(SqlExpr::Like {
-            expr: Box::new(substitute_aliases(*expr, projection, window_functions)?),
-            pattern: Box::new(substitute_aliases(*pattern, projection, window_functions)?),
+            expr: Box::new(substitute_aliases(*expr, entries)?),
+            pattern: Box::new(substitute_aliases(*pattern, entries)?),
             escape,
             negated,
             case_insensitive,
@@ -240,7 +282,7 @@ fn substitute_aliases(
         SqlExpr::ArrayLiteral(items) => Ok(SqlExpr::ArrayLiteral(
             items
                 .into_iter()
-                .map(|item| substitute_aliases(item, projection, window_functions))
+                .map(|item| substitute_aliases(item, entries))
                 .collect::<Result<Vec<_>>>()?,
         )),
         SqlExpr::QuantifiedCompare {
@@ -249,10 +291,10 @@ fn substitute_aliases(
             all,
             right,
         } => Ok(SqlExpr::QuantifiedCompare {
-            left: Box::new(substitute_aliases(*left, projection, window_functions)?),
+            left: Box::new(substitute_aliases(*left, entries)?),
             op,
             all,
-            right: Box::new(substitute_aliases(*right, projection, window_functions)?),
+            right: Box::new(substitute_aliases(*right, entries)?),
         }),
     }
 }
@@ -291,8 +333,13 @@ mod tests {
             },
             Projection::Star,
         ];
-        let keys = sort_by_computed_expressions(vec![key("neg"), key("n")], &projection, &[])
-            .expect("keys");
+        let keys = sort_by_computed_expressions(
+            vec![key("neg"), key("n")],
+            &projection,
+            &[],
+            &TableScope::new(),
+        )
+        .expect("keys");
         assert!(matches!(keys[0].expr, SqlExpr::BinaryOp { .. }));
         assert!(!keys[0].ascending);
         assert!(matches!(&keys[1].expr, SqlExpr::Column { name, .. } if name == "n"));
@@ -309,7 +356,7 @@ mod tests {
             alias: "n".into(),
         }];
         assert!(matches!(
-            sort_by_computed_expressions(vec![key("n")], &projection, &[]),
+            sort_by_computed_expressions(vec![key("n")], &projection, &[], &TableScope::new()),
             Err(SqlError::Unsupported { .. })
         ));
     }
@@ -334,7 +381,9 @@ mod tests {
             ascending: true,
             nulls_first: false,
         };
-        let keys = sort_by_computed_expressions(vec![sub_key], &projection, &[]).expect("keys");
+        let keys =
+            sort_by_computed_expressions(vec![sub_key], &projection, &[], &TableScope::new())
+                .expect("keys");
         let SqlExpr::BinaryOp { right, .. } = &keys[0].expr else {
             panic!("expected binary op, got {:?}", keys[0].expr);
         };
@@ -347,8 +396,10 @@ mod tests {
         ));
     }
 
+    /// `SELECT n + 1 AS n ... ORDER BY n, abs(n)`: the bare key is the alias,
+    /// the name inside `abs` is the input column.
     #[test]
-    fn a_self_referencing_alias_terminates() {
+    fn a_name_inside_an_expression_reads_the_input_column() {
         let plus_one = SqlExpr::BinaryOp {
             left: Box::new(column("n")),
             op: crate::types::BinaryOp::Add,
@@ -367,17 +418,18 @@ mod tests {
             ascending: false,
             nulls_first: false,
         };
-        let keys = sort_by_computed_expressions(vec![wrapped], &projection, &[]).expect("keys");
-        let SqlExpr::Function { args, .. } = &keys[0].expr else {
-            panic!("expected function, got {:?}", keys[0].expr);
+        let keys = sort_by_computed_expressions(
+            vec![key("n"), wrapped],
+            &projection,
+            &[],
+            &TableScope::new(),
+        )
+        .expect("keys");
+        assert!(matches!(keys[0].expr, SqlExpr::BinaryOp { .. }));
+        let SqlExpr::Function { args, .. } = &keys[1].expr else {
+            panic!("expected function, got {:?}", keys[1].expr);
         };
-        assert!(matches!(
-            &args[0],
-            SqlExpr::BinaryOp {
-                op: crate::types::BinaryOp::Add,
-                ..
-            }
-        ));
+        assert!(matches!(&args[0], SqlExpr::Column { table: None, name } if name == "n"));
     }
 
     #[test]
@@ -400,7 +452,7 @@ mod tests {
             nulls_first: false,
         };
         assert!(matches!(
-            sort_by_computed_expressions(vec![neg_seq], &projection, &[]),
+            sort_by_computed_expressions(vec![neg_seq], &projection, &[], &TableScope::new()),
             Err(SqlError::Unsupported { .. })
         ));
     }
@@ -419,7 +471,9 @@ mod tests {
             ascending: true,
             nulls_first: false,
         };
-        let keys = sort_by_computed_expressions(vec![qualified], &projection, &[]).expect("keys");
+        let keys =
+            sort_by_computed_expressions(vec![qualified], &projection, &[], &TableScope::new())
+                .expect("keys");
         assert!(matches!(
             &keys[0].expr,
             SqlExpr::Column { table: Some(t), name } if t == "t" && name == "x"
@@ -454,7 +508,8 @@ mod tests {
             projection,
             filters: Vec::new(),
         };
-        let keys = substitute_join_order_keys(&join, vec![key("yn")], false).expect("keys");
+        let keys = substitute_join_order_keys(&join, vec![key("yn")], false, &TableScope::new())
+            .expect("keys");
         assert!(
             matches!(
                 &keys[0].expr,

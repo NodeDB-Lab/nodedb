@@ -133,16 +133,7 @@ fn coerce_transition_post_image(
         return Ok(());
     };
     if let nodedb_physical::physical_plan::StorageMode::Strict { schema } = &config.storage_mode {
-        for column in &schema.columns {
-            if nodedb_types::columnar::schema::is_reserved_bitemporal_column(&column.name) {
-                continue;
-            }
-            if let Some(value) = fields.get_mut(&column.name)
-                && !matches!(value, nodedb_types::Value::Null)
-            {
-                *value = strict_format::coerce_value(value, column)?;
-            }
-        }
+        strict_format::coerce_strict_row(fields, schema)?;
     }
     strict_format::coerce_declared_row(fields, &config.declared_columns)?;
     Ok(())

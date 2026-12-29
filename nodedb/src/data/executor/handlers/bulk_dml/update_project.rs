@@ -290,6 +290,10 @@ impl CoreLoop {
             });
         }
         let encode_schema = rewrite.or(strict_schema);
+        // The gates below judge the value the tuple stores.
+        if let (Some(schema), nodedb_types::Value::Object(fields)) = (encode_schema, &mut post) {
+            crate::data::executor::strict_format::coerce_strict_row(fields, schema)?;
+        }
 
         // The new version keeps the row's current interval except for the
         // bounds the SET clause names.

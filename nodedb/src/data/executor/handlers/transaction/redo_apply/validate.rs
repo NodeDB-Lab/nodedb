@@ -291,17 +291,18 @@ impl CoreLoop {
                     // column the definition can read.
                     (_, None) => return Ok(Vec::new()),
                 };
-                Ok(balanced::entries_for(def, &images))
+                balanced::entries_for(scope.collection, def, &images)
             }
             RedoDocOp::Delete { .. } => {
                 let Some(bytes) = prior else {
                     return Ok(Vec::new());
                 };
                 let old_doc = self.decode_stored_value(scope.config, bytes)?;
-                Ok(balanced::entries_for(
+                balanced::entries_for(
+                    scope.collection,
                     def,
                     &RowImages::Delete { old_doc: &old_doc },
-                ))
+                )
             }
         }
     }

@@ -176,7 +176,8 @@ impl CoreLoop {
                 .collect();
             self.balanced_entries_for_updates(database_id, tid, collection, &images)
         };
-        if let Err(e) = self.settle_balanced_entries(database_id, tid, collection, balanced_entries)
+        if let Err(e) = balanced_entries
+            .and_then(|entries| self.settle_balanced_entries(database_id, tid, collection, entries))
         {
             return self.response_error(task, e);
         }

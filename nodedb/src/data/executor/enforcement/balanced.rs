@@ -48,55 +48,93 @@ impl BalancedEntry {
 /// rather than a document plus a flag: a caller cannot describe a delete as an
 /// insert, and an update always carries both legs — the old contribution out,
 /// the new one in.
+///
+/// A new row that is a debit or a credit and holds a group key or an amount
+/// the definition cannot read is refused: its leg has no weight, so no sum
+/// over the group is true. A stored row like that counted for nothing, and
+/// its removal counts for nothing.
 pub(in crate::data::executor) fn entries_for(
+    collection: &str,
     def: &BalancedDef,
     images: &RowImages<'_>,
-) -> Vec<BalancedEntry> {
-    match images {
-        RowImages::Insert { new_doc } => extract_entry_value(def, new_doc).into_iter().collect(),
-        RowImages::Delete { old_doc } => extract_entry_value(def, old_doc)
+) -> crate::Result<Vec<BalancedEntry>> {
+    let removed = |doc| {
+        read_entry(def, doc)
+            .ok()
+            .flatten()
             .map(BalancedEntry::negated)
+    };
+    let added = |doc| {
+        read_entry(def, doc).map_err(|unreadable| crate::Error::BalanceViolation {
+            collection: collection.to_string(),
+            detail: format!(
+                "column '{}' of a debit or credit row holds {}, which is no {}",
+                unreadable.column, unreadable.value, unreadable.expected
+            ),
+        })
+    };
+    Ok(match images {
+        RowImages::Insert { new_doc } => added(new_doc)?.into_iter().collect(),
+        RowImages::Delete { old_doc } => removed(old_doc).into_iter().collect(),
+        RowImages::Update { old_doc, new_doc } => removed(old_doc)
             .into_iter()
+            .chain(added(new_doc)?)
             .collect(),
-        RowImages::Update { old_doc, new_doc } => extract_entry_value(def, old_doc)
-            .map(BalancedEntry::negated)
-            .into_iter()
-            .chain(extract_entry_value(def, new_doc))
-            .collect(),
+    })
+}
+
+/// A present field of a debit or credit row that the definition cannot read.
+#[derive(Debug)]
+struct UnreadableLeg {
+    column: String,
+    value: String,
+    expected: &'static str,
+}
+
+/// The text a group key or an entry type is compared by, one text for equal
+/// values: the document index's rule.
+fn key_text(value: &nodedb_types::Value) -> Option<String> {
+    match value {
+        nodedb_types::Value::String(text) => Some(text.clone()),
+        other => crate::engine::document::store::index_value_text(other),
     }
 }
 
-/// Render a scalar typed group key via the single document-index text rule
-/// (`index_value_text`), so `DECIMAL`, `TIMESTAMP`, `TIMESTAMPTZ`, `DURATION`,
-/// `UUID`, `INT`, `BOOL`, `BYTEA`, and `TEXT` keys all participate in the
-/// balanced boundary instead of failing open as `None`.
-fn value_group_key(value: &nodedb_types::Value) -> Option<String> {
-    crate::engine::document::store::index_value_text(value)
-}
-
-/// Extract a balanced entry from a typed document using the constraint definition.
+/// Read a balanced entry from a typed document.
 ///
-/// Returns `None` if any required field is missing (the row is not part of
-/// the balanced group and is ignored by the constraint).
-pub fn extract_entry_value(def: &BalancedDef, doc: &nodedb_types::Value) -> Option<BalancedEntry> {
+/// `None` when a required field is missing or NULL, or when the entry type is
+/// neither the debit nor the credit value: the row is not part of a group.
+fn read_entry(
+    def: &BalancedDef,
+    doc: &nodedb_types::Value,
+) -> Result<Option<BalancedEntry>, UnreadableLeg> {
     let nodedb_types::Value::Object(obj) = doc else {
-        return None;
+        return Ok(None);
+    };
+    let field = |column: &str| obj.get(column).filter(|value| !value.is_null());
+    let unreadable = |column: &str, value: &nodedb_types::Value, expected| UnreadableLeg {
+        column: column.to_string(),
+        value: value.to_string(),
+        expected,
     };
 
-    let group_key = obj.get(&def.group_key_column).and_then(value_group_key)?;
-
-    let entry_type = match obj.get(&def.entry_type_column)? {
-        nodedb_types::Value::String(s) => s.clone(),
-        _ => return None,
+    let Some(entry_type) = field(&def.entry_type_column)
+        .and_then(key_text)
+        .filter(|kind| *kind == def.debit_value || *kind == def.credit_value)
+    else {
+        return Ok(None);
     };
-
-    let amount = crate::query::value_to_decimal(obj.get(&def.amount_column)?)?;
-
-    Some(BalancedEntry {
-        group_key,
+    let (Some(group), Some(amount)) = (field(&def.group_key_column), field(&def.amount_column))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(BalancedEntry {
+        group_key: key_text(group)
+            .ok_or_else(|| unreadable(&def.group_key_column, group, "scalar group key"))?,
         entry_type,
-        amount,
-    })
+        amount: crate::query::value_to_decimal(amount)
+            .ok_or_else(|| unreadable(&def.amount_column, amount, "number"))?,
+    }))
 }
 
 /// Validate the balanced constraint across every entry a boundary produced.
@@ -120,7 +158,6 @@ pub fn check_balanced(
         } else if entry.entry_type == def.credit_value {
             add_to_group_sum(collection, &entry.group_key, credit_sum, entry.amount)?;
         }
-        // Unknown entry_type values are ignored (not debits or credits).
     }
 
     for (group_key, (debit_sum, credit_sum)) in groups {

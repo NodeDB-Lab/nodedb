@@ -2,7 +2,7 @@
 
 //! Value coercion and JSON conversion for strict document columns.
 
-use nodedb_types::columnar::{ColumnDef, ColumnType, FloatWidth, IntWidth};
+use nodedb_types::columnar::{ColumnDef, ColumnType, FloatWidth, IntWidth, StrictSchema};
 use nodedb_types::value::Value;
 
 /// Coerce a `nodedb_types::Value` to the value `column` stores.
@@ -18,6 +18,26 @@ pub fn coerce_value(val: &Value, column: &ColumnDef) -> crate::Result<Value> {
         column.float_width,
         &column.name,
     )
+}
+
+/// Coerce each field of `row` to its column's declared type, as the tuple
+/// encoder stores it. A gate that judges a row before it encodes judges the
+/// stored value: `9.996` in a `DECIMAL(10,2)` column is `10.00`.
+pub(crate) fn coerce_strict_row(
+    row: &mut std::collections::HashMap<String, Value>,
+    schema: &StrictSchema,
+) -> crate::Result<()> {
+    for column in &schema.columns {
+        if nodedb_types::columnar::schema::is_reserved_bitemporal_column(&column.name) {
+            continue;
+        }
+        if let Some(value) = row.get_mut(&column.name)
+            && !value.is_null()
+        {
+            *value = coerce_value(value, column)?;
+        }
+    }
+    Ok(())
 }
 
 /// The declared numeric rule every write path applies: re-type `val` to

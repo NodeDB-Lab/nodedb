@@ -96,9 +96,10 @@ impl CoreLoop {
                 continue;
             };
             entries.extend(balanced::entries_for(
+                collection,
                 &def,
                 &RowImages::Delete { old_doc: &doc },
-            ));
+            )?);
         }
         Ok(entries)
     }
@@ -124,12 +125,13 @@ impl CoreLoop {
                 continue;
             };
             entries.extend(balanced::entries_for(
+                collection,
                 &def,
                 &RowImages::Update {
                     old_doc: &old_doc,
                     new_doc: &new_doc,
                 },
-            ));
+            )?);
         }
         Ok(entries)
     }
@@ -142,18 +144,19 @@ impl CoreLoop {
         tid: u64,
         collection: &str,
         images: &[(&nodedb_types::Value, &nodedb_types::Value)],
-    ) -> Vec<BalancedEntry> {
+    ) -> crate::Result<Vec<BalancedEntry>> {
         let Some(def) = self.balanced_def(database_id, tid, collection) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut entries = Vec::new();
         for (old_doc, new_doc) in images {
             entries.extend(balanced::entries_for(
+                collection,
                 &def,
                 &RowImages::Update { old_doc, new_doc },
-            ));
+            )?);
         }
-        entries
+        Ok(entries)
     }
 
     /// Decode a stored body in the collection's own storage mode.

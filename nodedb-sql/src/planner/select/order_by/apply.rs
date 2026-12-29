@@ -193,7 +193,7 @@ pub(in crate::planner::select) fn apply_order_by(
             filters: filters.clone(),
             projection: projection.clone(),
             sort_keys: one_relation_keys(
-                sort_by_computed_expressions(sort_keys, projection, window_functions)?,
+                sort_by_computed_expressions(sort_keys, projection, window_functions, scope)?,
                 scope,
             ),
             limit: *limit,
@@ -212,6 +212,7 @@ pub(in crate::planner::select) fn apply_order_by(
                         sort_keys,
                         &lookup.projection,
                         &lookup.window_functions,
+                        scope,
                     )?,
                     scope,
                 ),
@@ -270,7 +271,7 @@ pub(in crate::planner::select) fn apply_order_by(
             // A raw scan sorts before it evaluates the SELECT list. A grouped
             // scan sorts its finished groups, which carry each alias.
             let sort_keys = if aggregates.is_empty() && *bucket_interval_ms == 0 {
-                sort_by_computed_expressions(sort_keys, projection, &[])?
+                sort_by_computed_expressions(sort_keys, projection, &[], scope)?
             } else {
                 sort_keys
             };
@@ -327,7 +328,8 @@ pub(in crate::planner::select) fn apply_order_by(
         {
             // A key on a computed alias sorts by the entry's expression, so
             // a bare key names a field the rows carry, never an alias.
-            let sort_keys = sort_by_computed_expressions(sort_keys, projection, window_functions)?;
+            let sort_keys =
+                sort_by_computed_expressions(sort_keys, projection, window_functions, scope)?;
             let sort_keys = if reads_joined_rows(input) {
                 sort_keys
             } else {
@@ -357,7 +359,7 @@ pub(in crate::planner::select) fn apply_order_by(
                         .any(|key| !matches!(key.expr, SqlExpr::Column { .. }))
             };
             let initial_clears = clears_merged(&sort_keys);
-            let sort_keys = substitute_join_order_keys(other, sort_keys, initial_clears)?;
+            let sort_keys = substitute_join_order_keys(other, sort_keys, initial_clears, scope)?;
             let sort_keys = if clears_merged(&sort_keys)
                 || (reads_joined_rows(other) && !projects_one_relation(other, scope))
             {
