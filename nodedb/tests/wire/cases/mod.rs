@@ -352,6 +352,7 @@ mod materialized_sum_nonempty_source;
 mod materialized_sum_overflow;
 mod materialized_sum_recon_settlement_reads;
 mod materialized_sum_same_request;
+mod materialized_sum_schemaless_types;
 mod materialized_sum_source_grant;
 mod materialized_sum_target_join_key;
 mod materialized_sum_truncate_edge_bearing;

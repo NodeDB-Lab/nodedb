@@ -116,12 +116,12 @@ impl CoreLoop {
         key: &DocConfigKey,
         surrogate: u32,
         stored: &[u8],
-        doc: &mut serde_json::Value,
+        doc: &mut nodedb_types::Value,
     ) -> crate::Result<Option<Rc<RowLayout>>> {
         let Some(schema) = self.rewrite_schema(key, stored)? else {
             return Ok(None);
         };
-        if let Some(object) = doc.as_object_mut() {
+        if let nodedb_types::Value::Object(object) = doc {
             object.retain(|field, _| rewrite_keeps_field(&schema, field, false));
         }
         self.row_layout_of(key, surrogate, schema)

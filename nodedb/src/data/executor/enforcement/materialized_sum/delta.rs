@@ -78,7 +78,13 @@ pub(in crate::data::executor) fn fold_sum_deltas(
         .collect())
 }
 
+/// Convert a typed `nodedb_types::Value` to `rust_decimal::Decimal`.
+pub(in crate::data::executor) fn value_to_decimal(v: &nodedb_types::Value) -> Option<Decimal> {
+    crate::query::value_to_decimal(v)
+}
+
 /// Convert a JSON value to `rust_decimal::Decimal`.
+#[cfg(test)]
 pub(in crate::data::executor) fn json_to_decimal(v: &serde_json::Value) -> Option<Decimal> {
     crate::query::json_to_decimal(v)
 }

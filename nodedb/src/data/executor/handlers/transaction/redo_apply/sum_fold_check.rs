@@ -33,13 +33,13 @@ use crate::data::executor::doc_format;
 use crate::data::executor::enforcement::images::RowImages;
 use crate::data::executor::enforcement::materialized_sum::apply::coalesce;
 use crate::data::executor::enforcement::materialized_sum::delta::{
-    fold_sum_deltas, json_to_decimal,
+    fold_sum_deltas, value_to_decimal,
 };
 use crate::data::executor::enforcement::typeguard::GuardScope;
 use crate::data::executor::enforcement::unique::{claimed_values, violation};
 use crate::data::executor::enforcement::unique_paths::{UniqueTarget, judged_unique_paths};
-use crate::data::executor::handlers::document::read::decode::decode_scanned_document;
 use crate::data::executor::handlers::point::apply_put::stored_body::StoredBodyInput;
+use crate::data::executor::row_shape::sparse_body_to_native_value;
 use crate::data::executor::sparse_body_format::SparseBodyFormat;
 use crate::engine::document::store::{DocumentEngine, StorageKey};
 use crate::types::SharedInstalledDocument;
@@ -166,8 +166,8 @@ impl CoreLoop {
             });
         }
         let folded_row = folded.folded(step.target_collection, step.surrogate)?;
-        let (mut target_doc, prior_stored) = match folded_row.as_deref() {
-            Some(row) => (row.doc.clone(), Cow::Borrowed(row.stored.as_slice())),
+        let prior_stored: Cow<'_, [u8]> = match folded_row.as_deref() {
+            Some(row) => Cow::Borrowed(row.stored.as_slice()),
             None => {
                 let key = StorageKey::for_surrogate(nodedb_types::Surrogate::new(step.surrogate));
                 let Some(bytes) = self.current_row_body(
@@ -183,22 +183,25 @@ impl CoreLoop {
                         join_value: step.join_value.to_string(),
                     });
                 };
-                (
-                    decode_scanned_document(&bytes, format.as_format_ref())?,
-                    Cow::Owned(bytes),
-                )
+                Cow::Owned(bytes)
             }
         };
+        let mut target_value =
+            sparse_body_to_native_value(prior_stored.as_ref(), format.as_format_ref())?;
         // The folded row encodes under the newer of the pin's schema and its
         // stored layout, as the install's fold encodes it.
         let config_key = (database_id, tenant, step.target_collection.to_string());
-        let layout =
-            self.fold_target_layout(&config_key, step.surrogate, &prior_stored, &mut target_doc)?;
-        let current = target_doc
+        let layout = self.fold_target_layout(
+            &config_key,
+            step.surrogate,
+            &prior_stored,
+            &mut target_value,
+        )?;
+        let current = target_value
             .get(step.target_column)
-            .and_then(json_to_decimal)
+            .and_then(value_to_decimal)
             .unwrap_or(Decimal::ZERO);
-        let Some(object) = target_doc.as_object_mut() else {
+        let nodedb_types::Value::Object(object) = &mut target_value else {
             return Err(crate::Error::Storage {
                 engine: "materialized_sum".into(),
                 detail: format!(
@@ -215,10 +218,11 @@ impl CoreLoop {
         )?;
         object.insert(
             step.target_column.to_string(),
-            serde_json::Value::String(updated.to_string()),
+            nodedb_types::Value::Decimal(updated),
         );
+        let submitted = doc_format::encode_typed_resolved_body(&target_value)?;
         let outer_layout = self.set_row_layout(layout);
-        let stored = self.check_folded_image_size(scope, &step, &target_doc, &prior_stored);
+        let stored = self.check_folded_image_size(scope, &step, &submitted, &prior_stored);
         self.set_row_layout(outer_layout);
         let stored = stored?;
         drop(prior_stored);
@@ -228,8 +232,9 @@ impl CoreLoop {
             &*folded,
             step.target_collection,
             step.surrogate,
-            &target_doc,
+            &submitted,
         )?;
+        let target_doc = crate::util::wire_json::value_to_wire_json(&target_value);
         folded.put(
             step.target_collection,
             step.surrogate,
@@ -255,7 +260,7 @@ impl CoreLoop {
         &self,
         scope: &CollectionScope<'_>,
         step: &FoldStep<'_>,
-        target_doc: &serde_json::Value,
+        submitted: &[u8],
         prior_stored: &[u8],
     ) -> crate::Result<Vec<u8>> {
         let config_key = (
@@ -265,8 +270,7 @@ impl CoreLoop {
         );
         let surrogate = nodedb_types::Surrogate::new(step.surrogate);
         let storage_key = StorageKey::for_surrogate(surrogate);
-        let submitted = doc_format::encode_to_msgpack(target_doc);
-        let installed = self.folded_target_image(&config_key, surrogate, &submitted)?;
+        let installed = self.folded_target_image(&config_key, surrogate, submitted)?;
         self.check_installed_image_size(
             scope.database_id,
             scope.tid,
@@ -275,7 +279,7 @@ impl CoreLoop {
             &installed,
         )?;
         let identity = nodedb_types::RowIdentity::of_stored_row(
-            &submitted,
+            submitted,
             step.declared_primary_key,
             storage_key,
         );
@@ -367,7 +371,7 @@ impl CoreLoop {
         folded: &impl FoldedStore,
         collection: &str,
         surrogate: u32,
-        target_doc: &serde_json::Value,
+        submitted: &[u8],
     ) -> crate::Result<nodedb_types::Value> {
         let config_key = (
             DatabaseId::new(scope.database_id),
@@ -381,7 +385,7 @@ impl CoreLoop {
             return Ok(nodedb_types::Value::Null);
         }
         // The install indexes the encoded body, with its generated columns.
-        let image = self.unique_image(config, &doc_format::encode_to_msgpack(target_doc))?;
+        let image = self.unique_image(config, submitted)?;
         let paths = judged_unique_paths(
             &self.maintained_indexes,
             UniqueTarget {

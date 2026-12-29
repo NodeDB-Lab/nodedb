@@ -1433,3 +1433,71 @@ fn the_calvin_path_reports_its_affected_count() {
         "one row was inserted, so the flush reports one"
     );
 }
+
+/// A schemaless target row with typed `Decimal` and `NaiveDateTime` fields
+/// keeps every untouched column's native type and stores the updated balance
+/// as a typed `Value::Decimal` rather than flattening the row through JSON.
+#[test]
+fn a_schemaless_target_preserves_decimal_and_timestamp_types() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req, _resp) = make_core_with_dir(dir.path());
+
+    core.doc_configs.insert(
+        (DatabaseId::DEFAULT, TenantId::new(TID), TARGET.to_string()),
+        CollectionConfig::new(TARGET),
+    );
+    register_source(&mut core);
+
+    let created_at =
+        nodedb_types::NdbDateTime::parse("2024-01-01 02:00:00").expect("valid timestamp");
+    let credit_limit: rust_decimal::Decimal =
+        "123456789012345678.95".parse().expect("valid decimal");
+    let initial_balance: rust_decimal::Decimal = "10.50".parse().expect("valid decimal");
+    let mut seed_fields = std::collections::HashMap::new();
+    seed_fields.insert("id".to_string(), Value::String(ACCOUNT.into()));
+    seed_fields.insert("created_at".to_string(), Value::NaiveDateTime(created_at));
+    seed_fields.insert("credit_limit".to_string(), Value::Decimal(credit_limit));
+    seed_fields.insert("balance".to_string(), Value::Decimal(initial_balance));
+    let body = doc_format::encode_typed_resolved_body(&Value::Object(seed_fields))
+        .expect("encode typed schemaless seed");
+    let target_key = nodedb_types::StorageKey::for_surrogate(TARGET_SURROGATE);
+    core.sparse
+        .put(
+            DB,
+            TID,
+            TARGET,
+            &target_key,
+            &body,
+            core.bitemporal_ordinal(),
+        )
+        .expect("seed target row");
+
+    insert_source_row(
+        &mut core,
+        &serde_json::json!({"account_id": ACCOUNT, "amount": 50}),
+    );
+
+    let stored = core
+        .sparse
+        .get(DB, TID, TARGET, &target_key)
+        .expect("read back")
+        .expect("row must still exist");
+    let decoded = doc_format::decode_document_value(&stored).expect("decode typed schemaless row");
+    assert_eq!(
+        decoded.get("balance"),
+        Some(&Value::Decimal(
+            "60.50".parse().expect("expected decimal balance")
+        )),
+        "schemaless balance must stay a typed Decimal"
+    );
+    assert_eq!(
+        decoded.get("created_at"),
+        Some(&Value::NaiveDateTime(created_at)),
+        "untouched TIMESTAMP column must keep its NaiveDateTime type"
+    );
+    assert_eq!(
+        decoded.get("credit_limit"),
+        Some(&Value::Decimal(credit_limit)),
+        "untouched DECIMAL column must keep its Decimal type"
+    );
+}
