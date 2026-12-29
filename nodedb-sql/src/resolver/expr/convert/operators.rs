@@ -55,6 +55,11 @@ pub(super) fn convert_binary(
     let left_expr = convert_expr_depth(left, depth, scope)?;
     let op = convert_binary_op(op)?;
     let right_expr = convert_expr_depth(right, depth, scope)?;
+    if op == BinaryOp::Concat {
+        return Ok(super::array_concat::lower_concat(
+            left_expr, right_expr, scope,
+        ));
+    }
     // An interval with an integer is `bigint` arithmetic. An interval
     // beside an instant or any other non-integer keeps its literal.
     let (left_expr, right_expr) = if is_arithmetic(op) {

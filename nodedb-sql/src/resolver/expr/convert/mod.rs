@@ -2,6 +2,7 @@
 
 //! Convert sqlparser AST expressions to our SqlExpr IR.
 
+mod array_concat;
 pub mod builtins;
 pub mod entry;
 pub mod identifier;
