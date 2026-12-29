@@ -218,7 +218,7 @@ fn func_arg_expr_eq(a: &ast::FunctionArgExpr, b: &ast::FunctionArgExpr) -> bool 
     }
 }
 
-fn exprs_eq(a: &ast::Expr, b: &ast::Expr) -> bool {
+pub(super) fn exprs_eq(a: &ast::Expr, b: &ast::Expr) -> bool {
     match (unwrap_nested(a), unwrap_nested(b)) {
         (ast::Expr::Function(fa), ast::Expr::Function(fb)) => funcs_eq(fa, fb),
         (ast::Expr::Identifier(ia), ast::Expr::Identifier(ib)) => {

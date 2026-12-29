@@ -25,6 +25,7 @@
 mod aliases;
 mod apply;
 mod computed_alias;
+mod distinct_order;
 mod graph_score;
 mod group_by_all;
 mod group_keys;
@@ -40,6 +41,7 @@ mod vector_join;
 pub(crate) use aliases::select_output_aliases;
 pub(super) use apply::apply_order_by;
 pub(crate) use computed_alias::sort_by_computed_expressions;
+pub(super) use distinct_order::check_distinct_order_by;
 pub(super) use group_by_all::expand_group_by_all;
 pub(super) use group_keys::group_row_exprs;
 pub(super) use positions::{
