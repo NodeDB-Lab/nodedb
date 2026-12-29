@@ -9,21 +9,22 @@
 use crate::bridge::envelope::ErrorCode;
 use crate::control::security::catalog::StateTransitionDef;
 
-/// Check all state transition constraints for an UPDATE operation.
-///
-/// `old_doc` and `new_doc` are the pre- and post-update JSON documents.
-/// `user_roles` are the roles held by the authenticated user.
-///
-/// Returns `Ok(())` if all constraints pass, or the first violation found.
-pub fn check_state_transitions(
+/// Check all state transition constraints for an UPDATE operation on typed rows.
+pub fn check_state_transitions_value(
     collection: &str,
     constraints: &[StateTransitionDef],
-    old_doc: &serde_json::Value,
-    new_doc: &serde_json::Value,
+    old_doc: &nodedb_types::Value,
+    new_doc: &nodedb_types::Value,
     user_roles: &[String],
 ) -> Result<(), ErrorCode> {
-    let old_obj = old_doc.as_object();
-    let new_obj = new_doc.as_object();
+    let old_obj = match old_doc {
+        nodedb_types::Value::Object(map) => Some(map),
+        _ => None,
+    };
+    let new_obj = match new_doc {
+        nodedb_types::Value::Object(map) => Some(map),
+        _ => None,
+    };
 
     for constraint in constraints {
         let old_raw = old_obj.and_then(|o| o.get(&constraint.column));
@@ -34,18 +35,18 @@ pub fn check_state_transitions(
             continue;
         }
 
-        let Some(old_str) = old_raw.and_then(|v| v.as_str()) else {
+        let Some(nodedb_types::Value::String(old_str)) = old_raw else {
             return Err(ErrorCode::StateTransitionViolation {
                 collection: collection.to_string(),
                 detail: format!(
                     "constraint '{}': cannot transition column '{}' from non-string or null state {}",
                     constraint.name,
                     constraint.column,
-                    format_raw_state(old_raw)
+                    format_raw_state_value(old_raw)
                 ),
             });
         };
-        let Some(new_str) = new_raw.and_then(|v| v.as_str()) else {
+        let Some(nodedb_types::Value::String(new_str)) = new_raw else {
             return Err(ErrorCode::StateTransitionViolation {
                 collection: collection.to_string(),
                 detail: format!(
@@ -53,7 +54,7 @@ pub fn check_state_transitions(
                     constraint.name,
                     constraint.column,
                     old_str,
-                    format_raw_state(new_raw)
+                    format_raw_state_value(new_raw)
                 ),
             });
         };
@@ -62,7 +63,7 @@ pub fn check_state_transitions(
         let matching_rule = constraint
             .transitions
             .iter()
-            .find(|r| r.from == old_str && r.to == new_str);
+            .find(|r| r.from == *old_str && r.to == *new_str);
 
         match matching_rule {
             None => {
@@ -96,8 +97,24 @@ pub fn check_state_transitions(
     Ok(())
 }
 
-fn format_raw_state(raw: Option<&serde_json::Value>) -> String {
-    raw.map_or_else(|| "<absent>".to_string(), ToString::to_string)
+/// Check all state transition constraints for an UPDATE operation on JSON rows.
+pub fn check_state_transitions(
+    collection: &str,
+    constraints: &[StateTransitionDef],
+    old_doc: &serde_json::Value,
+    new_doc: &serde_json::Value,
+    user_roles: &[String],
+) -> Result<(), ErrorCode> {
+    let old_val = nodedb_types::Value::from(old_doc.clone());
+    let new_val = nodedb_types::Value::from(new_doc.clone());
+    check_state_transitions_value(collection, constraints, &old_val, &new_val, user_roles)
+}
+
+fn format_raw_state_value(raw: Option<&nodedb_types::Value>) -> String {
+    raw.map_or_else(
+        || "<absent>".to_string(),
+        |v| serde_json::Value::from(v.clone()).to_string(),
+    )
 }
 
 #[cfg(test)]

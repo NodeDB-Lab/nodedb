@@ -34,6 +34,10 @@ pub(in crate::data::executor) struct ProjectedUpdateRow {
     pub(in crate::data::executor) old_doc: serde_json::Value,
     /// Post-update image, with assignments and regenerated columns applied.
     pub(in crate::data::executor) doc: serde_json::Value,
+    /// Pre-mutation typed image, preserving native column tags.
+    pub(in crate::data::executor) old_post: nodedb_types::Value,
+    /// Post-update typed image, preserving native column tags.
+    pub(in crate::data::executor) post: nodedb_types::Value,
     /// The post-update image encoded in the collection's storage mode.
     pub(in crate::data::executor) updated_bytes: Vec<u8>,
     /// The valid interval the new version takes: the row's current one,
@@ -364,6 +368,8 @@ impl CoreLoop {
             current_bytes,
             old_doc,
             doc,
+            old_post: eval_doc,
+            post,
             updated_bytes,
             valid,
         })
@@ -406,8 +412,8 @@ impl CoreLoop {
                 check_update_transitions(
                     collection,
                     UpdateTransitionRules::of(enforcement),
-                    &row.old_doc,
-                    &row.doc,
+                    &row.old_post,
+                    &row.post,
                     &task.request.user_roles,
                     &self.crs_context(),
                 )?;

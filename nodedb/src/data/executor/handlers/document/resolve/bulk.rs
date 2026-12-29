@@ -128,6 +128,8 @@ impl CoreLoop {
                 current_bytes,
                 old_doc,
                 doc,
+                old_post: _,
+                post: _,
                 updated_bytes: _,
                 valid,
             } = row;

@@ -44,13 +44,13 @@ impl<'a> UpdateTransitionRules<'a> {
 pub fn check_update_transitions(
     collection: &str,
     rules: UpdateTransitionRules<'_>,
-    old_doc: &serde_json::Value,
-    new_doc: &serde_json::Value,
+    old_doc: &nodedb_types::Value,
+    new_doc: &nodedb_types::Value,
     user_roles: &[String],
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<(), ErrorCode> {
     if !rules.state_constraints.is_empty() {
-        state_transition::check_state_transitions(
+        state_transition::check_state_transitions_value(
             collection,
             rules.state_constraints,
             old_doc,
@@ -59,7 +59,7 @@ pub fn check_update_transitions(
         )?;
     }
     if !rules.transition_checks.is_empty() {
-        transition_check::check_transition_predicates(
+        transition_check::check_transition_predicates_value(
             collection,
             rules.transition_checks,
             old_doc,
@@ -93,10 +93,10 @@ impl CoreLoop {
             return Ok(());
         }
         let old_doc = self
-            .decode_stored_document(config, old_bytes)
+            .decode_stored_value(config, old_bytes)
             .map_err(ErrorCode::from)?;
         let new_doc = self
-            .decode_stored_document(config, new_bytes)
+            .decode_stored_value(config, new_bytes)
             .map_err(ErrorCode::from)?;
         check_update_transitions(
             collection,

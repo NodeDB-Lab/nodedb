@@ -278,3 +278,85 @@ fn non_boolean_predicate_follows_general_check_rule() {
         );
     }
 }
+
+#[test]
+fn typed_decimal_and_duration_compare_by_value_not_text() {
+    use nodedb_types::{NdbDuration, Value};
+    use rust_decimal::Decimal;
+    use std::collections::HashMap;
+    use std::str::FromStr;
+
+    let crs = nodedb_crs::CrsContext::builtin_only();
+    let row = |k: &str, v: Value| Value::Object(HashMap::from([(k.to_string(), v)]));
+
+    let amt_check = make_check(
+        "mono_amt",
+        SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::Column("amount".into())),
+            op: BinaryOp::GtEq,
+            right: Box::new(SqlExpr::OldColumn("amount".into())),
+        },
+    );
+    // 9.00 -> 10.00 must pass (lexicographically "10.00" < "9.00").
+    assert!(
+        check_transition_predicates_value(
+            "coll",
+            std::slice::from_ref(&amt_check),
+            &row("amount", Value::Decimal(Decimal::from_str("9.00").unwrap())),
+            &row(
+                "amount",
+                Value::Decimal(Decimal::from_str("10.00").unwrap())
+            ),
+            &crs,
+        )
+        .is_ok()
+    );
+    // 100.00 -> 20.00 must reject (lexicographically "20.00" > "100.00").
+    assert!(matches!(
+        check_transition_predicates_value(
+            "coll",
+            &[amt_check],
+            &row(
+                "amount",
+                Value::Decimal(Decimal::from_str("100.00").unwrap())
+            ),
+            &row(
+                "amount",
+                Value::Decimal(Decimal::from_str("20.00").unwrap())
+            ),
+            &crs,
+        ),
+        Err(ErrorCode::TransitionCheckViolation { .. })
+    ));
+
+    let dur_check = make_check(
+        "mono_dur",
+        SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::Column("dur".into())),
+            op: BinaryOp::GtEq,
+            right: Box::new(SqlExpr::OldColumn("dur".into())),
+        },
+    );
+    let two_hours = NdbDuration::from_micros(2 * 3_600_000_000);
+    let one_day = NdbDuration::from_micros(24 * 3_600_000_000);
+    assert!(
+        check_transition_predicates_value(
+            "coll",
+            std::slice::from_ref(&dur_check),
+            &row("dur", Value::Duration(two_hours)),
+            &row("dur", Value::Duration(one_day)),
+            &crs,
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        check_transition_predicates_value(
+            "coll",
+            &[dur_check],
+            &row("dur", Value::Duration(one_day)),
+            &row("dur", Value::Duration(two_hours)),
+            &crs,
+        ),
+        Err(ErrorCode::TransitionCheckViolation { .. })
+    ));
+}

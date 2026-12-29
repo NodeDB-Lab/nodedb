@@ -18,6 +18,7 @@ use crate::data::executor::enforcement::period_lock::{PeriodCheck, PeriodDocEnco
 use crate::data::executor::enforcement::update_transitions::{
     UpdateTransitionRules, check_update_transitions,
 };
+use crate::data::executor::strict_format;
 use crate::types::{DatabaseId, TenantId};
 
 use super::types::map_enforcement_error;
@@ -104,8 +105,9 @@ impl CoreLoop {
         if let Some(old_bytes) = old_value.as_ref()
             && !rules.is_empty()
         {
-            let old_doc = self.decode_stored_document(config, old_bytes)?;
-            let new_doc = doc_format::decode_document(value)?;
+            let old_doc = self.decode_stored_value(config, old_bytes)?;
+            let mut new_doc = doc_format::decode_document_value(value)?;
+            coerce_transition_post_image(config, &mut new_doc)?;
             check_update_transitions(
                 collection,
                 rules,
@@ -118,4 +120,30 @@ impl CoreLoop {
         }
         Ok(())
     }
+}
+
+/// Coerce an incoming transition post-image into the collection's declared
+/// column types so plain-MessagePack redo puts and JSON puts compare with the
+/// same typed `Value` variants as the stored pre-image.
+fn coerce_transition_post_image(
+    config: &crate::engine::document::store::CollectionConfig,
+    doc: &mut nodedb_types::Value,
+) -> crate::Result<()> {
+    let nodedb_types::Value::Object(fields) = doc else {
+        return Ok(());
+    };
+    if let nodedb_physical::physical_plan::StorageMode::Strict { schema } = &config.storage_mode {
+        for column in &schema.columns {
+            if nodedb_types::columnar::schema::is_reserved_bitemporal_column(&column.name) {
+                continue;
+            }
+            if let Some(value) = fields.get_mut(&column.name)
+                && !matches!(value, nodedb_types::Value::Null)
+            {
+                *value = strict_format::coerce_value(value, column)?;
+            }
+        }
+    }
+    strict_format::coerce_declared_row(fields, &config.declared_columns)?;
+    Ok(())
 }
