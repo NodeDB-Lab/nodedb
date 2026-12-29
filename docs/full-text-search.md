@@ -20,7 +20,7 @@ NodeDB's full-text search engine provides Block-Max WAND (BMW) optimized BM25 ra
 - **Korean Hangul decomposition** — Decomposes Hangul syllables into Jamo components for morphological matching.
 - **AND-first with OR fallback** — Tries AND semantics first; if zero results, falls back to OR with a coverage penalty (`matched_terms / total_terms`).
 - **Phrase proximity boost** — Consecutive query tokens at consecutive positions get up to 3x score boost.
-- **Per-collection analyzer binding** — Each collection can configure its analyzer and language (`CREATE SEARCH INDEX ... ANALYZER '<name>'` or `ALTER COLLECTION ... SET text_analyzer = '<name>'`). The bound analyzer is honored in every tokenization path — index time, query time, phrase-term canonicalization, and in-transaction staged writes (read-your-own-writes) — eliminating mismatch bugs.
+- **Per-collection analyzer binding** — Each collection can configure its analyzer and language via `CREATE SEARCH INDEX ... ANALYZER '<name>'`. The bound analyzer is honored in every tokenization path — index time, query time, phrase-term canonicalization, and in-transaction staged writes (read-your-own-writes) — eliminating mismatch bugs.
 - **Field-aware BM25** — Weighted multi-field scoring: `final_score = Σ(weight_i × bm25(field_i))`. Title matches score higher than body matches.
 - **Fuzzy matching** — Levenshtein distance-based matching with adaptive thresholds (1 edit for 4-6 chars, 2 for 7+).
 - **Synonyms** — Define synonym groups for query-time expansion.
@@ -71,17 +71,16 @@ LIMIT 20;
 
 -- Fuzzy search (handles typos)
 SELECT title FROM articles
-WHERE text_match(title, 'databse', { fuzzy: true, distance: 2 });
+WHERE text_match(title, 'databse', mode => 'or', fuzzy => true);
 
 -- Hybrid search: BM25 + vector similarity (RRF fusion)
-SELECT title, rrf_score() AS score
+SELECT title, rrf_score(vector_distance(embedding, ARRAY[0.3, 0.4]), bm25_score(body, 'distributed systems')) AS score
 FROM articles
-WHERE text_match(body, 'distributed systems')
-  AND embedding <-> $query_vec
+ORDER BY score DESC
 LIMIT 10;
 
 -- Highlighting
-SELECT title, search_highlight(body, 'graph traversal') AS snippet
+SELECT title, ts_headline(body, 'graph traversal') AS snippet
 FROM articles
 WHERE text_match(body, 'graph traversal')
 LIMIT 10;
@@ -94,7 +93,7 @@ WHERE text_match(body, 'db performance');
 -- Also matches "database performance" and "datastore performance"
 
 -- Per-collection analyzer (German)
-ALTER COLLECTION german_articles SET text_analyzer = 'german';
+CREATE SEARCH INDEX ON german_articles (body) ANALYZER 'german';
 
 -- CJK search (bigram tokenization automatic for CJK codepoints)
 SELECT title FROM articles
@@ -116,7 +115,7 @@ Full-text indexes use analyzers to process text. An analyzer is a pipeline: Unic
 
 ### Language-Specific Analyzers
 
-Set via `ALTER COLLECTION ... SET text_analyzer = '<name>'`:
+Set via `CREATE SEARCH INDEX ... ANALYZER '<name>'`:
 
 | Languages (Snowball stemming)                                                                                                                    | Codes                                                                                          |
 | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |

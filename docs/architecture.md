@@ -386,15 +386,14 @@ When you insert a row into any engine, the Control Plane assigns a unique `surro
 -- The text leg reads only fields a search index declares.
 CREATE SEARCH INDEX ON documents FIELDS body;
 
-SELECT docs.id, docs.title, rrf_score() AS score
+SELECT docs.id, docs.title,
+       rrf_score(
+         vector_distance(docs.embedding, ARRAY[0.1, 0.3]),
+         bm25_score(docs.body, 'machine learning transformers'),
+         graph_score(docs.id, 'topic:ml', depth => 2)
+       ) AS score
 FROM documents AS docs
-WHERE docs.id IN (
-    SEARCH vectors USING VECTOR(docs.embedding, query_vec, 1000)
-  )
-  AND docs.id IN (
-    GRAPH TRAVERSE FROM 'topic:ml' DEPTH 2
-  )
-  AND text_match(docs.body, 'machine learning transformers')
+ORDER BY score DESC
 LIMIT 10;
 ```
 
