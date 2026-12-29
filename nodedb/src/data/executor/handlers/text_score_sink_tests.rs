@@ -10,7 +10,7 @@ fn ranked(score: Option<f64>, seq: u64, ascending: bool, nulls_first: bool) -> R
         },
         row: DocumentRow {
             id: seq.to_string(),
-            data: serde_json::Value::Null,
+            data: nodedb_types::Value::Null,
         },
     }
 }

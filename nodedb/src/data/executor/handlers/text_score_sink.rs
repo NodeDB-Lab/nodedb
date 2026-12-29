@@ -187,8 +187,8 @@ impl<'a> ScoreScanSink<'a> {
             } => {
                 for row in batch {
                     let score = match &row.data {
-                        serde_json::Value::Object(map) => {
-                            map.get(&order.alias).and_then(serde_json::Value::as_f64)
+                        nodedb_types::Value::Object(map) => {
+                            map.get(&order.alias).and_then(nodedb_types::Value::as_f64)
                         }
                         _ => None,
                     };

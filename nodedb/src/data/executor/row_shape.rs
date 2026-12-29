@@ -122,6 +122,22 @@ pub(in crate::data::executor) fn sparse_row_to_native_doc(
     format: SparseBodyFormatRef<'_>,
     identity_column: &str,
 ) -> crate::Result<(String, Vec<u8>)> {
+    let doc = sparse_row_to_native_value(key, raw, format, identity_column)?;
+    let bytes = zerompk::to_msgpack_vec(&doc).map_err(|error| crate::Error::Serialization {
+        format: "msgpack".into(),
+        detail: format!("source row {key} cannot encode its native image: {error}"),
+    })?;
+    Ok((key.to_string(), bytes))
+}
+
+/// The document [`sparse_row_to_native_doc`] encodes, as a value. Every
+/// column keeps its stored type.
+pub(in crate::data::executor) fn sparse_row_to_native_value(
+    key: &nodedb_types::StorageKey,
+    raw: &[u8],
+    format: SparseBodyFormatRef<'_>,
+    identity_column: &str,
+) -> crate::Result<nodedb_types::Value> {
     let mut doc = match format {
         SparseBodyFormatRef::Strict(schema) => {
             super::strict_format::binary_tuple_to_row_value(raw, schema).ok_or_else(|| {
@@ -150,11 +166,7 @@ pub(in crate::data::executor) fn sparse_row_to_native_doc(
         });
     }
     attach_sparse_row_identity(&mut doc, key, identity_column);
-    let bytes = zerompk::to_msgpack_vec(&doc).map_err(|error| crate::Error::Serialization {
-        format: "msgpack".into(),
-        detail: format!("source row {key} cannot encode its native image: {error}"),
-    })?;
-    Ok((key.to_string(), bytes))
+    Ok(doc)
 }
 
 /// Give a decoded row its stored identity, preserving an explicit declared key.

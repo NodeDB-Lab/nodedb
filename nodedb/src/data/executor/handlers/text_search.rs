@@ -7,7 +7,7 @@ use tracing::debug;
 
 use nodedb_fts::FtsSearchParams;
 use nodedb_fts::posting::QueryMode;
-use nodedb_types::{Surrogate, SurrogateBitmap};
+use nodedb_types::{Surrogate, SurrogateBitmap, Value};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 
@@ -15,10 +15,10 @@ use nodedb_physical::physical_plan::TextScoreSpec;
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
-use crate::data::executor::handlers::document::read::decode::decode_scanned_row;
-use crate::data::executor::handlers::text_rows::{TextRowGate, combine_eligible, text_row_image};
+use crate::data::executor::handlers::text_rows::{TextRowGate, combine_eligible};
 use crate::data::executor::handlers::text_score_columns::ScoreColumns;
 use crate::data::executor::response_codec::DocumentRow;
+use crate::data::executor::row_shape::sparse_row_to_native_value;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{DatabaseId, TenantId, TxnId};
 
@@ -265,15 +265,14 @@ impl CoreLoop {
             // surrogate-derived key alone. Under a filter or RLS gate such a
             // row is never eligible, so it never reaches here.
             let mut value = match bytes_opt {
+                // The row carries its identity under the identity column, as
+                // the document scan returns it.
                 Some(ref bytes) => {
-                    // The image carries the row identity under the identity
-                    // column, the same image the document scan returns.
-                    let image = text_row_image(&storage_key, bytes, row_format, &identity_column)?;
-                    decode_scanned_row(bytes, Some(image.as_slice()), row_format)?
+                    sparse_row_to_native_value(&storage_key, bytes, row_format, &identity_column)?
                 }
-                None => serde_json::Value::Object(serde_json::Map::new()),
+                None => Value::Object(Default::default()),
             };
-            if let serde_json::Value::Object(ref mut map) = value {
+            if let Value::Object(ref mut map) = value {
                 if bytes_opt.is_some()
                     && let Some(ref vfield) = vector_field
                 {
@@ -281,17 +280,13 @@ impl CoreLoop {
                         self.current_primary_vector(txn_id, &coll_key, vfield, surrogate, at)?;
                     map.insert(
                         vfield.clone(),
-                        super::vector_row_column::vector_json_value(&vec_data),
+                        super::vector_row_column::vector_value(&vec_data),
                     );
                 }
-                map.insert(
-                    "score".to_string(),
-                    serde_json::Value::Number(
-                        serde_json::Number::from_f64(f64::from(score))
-                            .unwrap_or_else(|| serde_json::Number::from(0)),
-                    ),
-                );
-                map.insert("fuzzy".to_string(), serde_json::Value::Bool(fuzzy));
+                let score = f64::from(score);
+                let score = if score.is_finite() { score } else { 0.0 };
+                map.insert("score".to_string(), Value::Float(score));
+                map.insert("fuzzy".to_string(), Value::Bool(fuzzy));
             }
             surrogates.push(surrogate);
             rows.push(DocumentRow {
