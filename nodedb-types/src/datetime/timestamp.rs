@@ -133,6 +133,36 @@ impl NdbDateTime {
         )
     }
 
+    /// Format as PostgreSQL `timestamp without time zone` text:
+    /// `"2024-03-15 10:30:00"`, or `"2024-03-15 10:30:00.123456"` with
+    /// trailing fractional zeros trimmed.
+    pub fn to_pg_timestamp(&self) -> String {
+        let c = self.components();
+        let mut out = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            c.year, c.month, c.day, c.hour, c.minute, c.second
+        );
+        if c.microsecond != 0 {
+            let mut frac = c.microsecond;
+            let mut width = 6usize;
+            while frac.is_multiple_of(10) {
+                frac /= 10;
+                width -= 1;
+            }
+            use std::fmt::Write as _;
+            let _ = write!(out, ".{frac:0width$}");
+        }
+        out
+    }
+
+    /// Format as PostgreSQL `timestamp with time zone` text in UTC:
+    /// `"2024-03-15 10:30:00+00"`, or `"2024-03-15 10:30:00.123456+00"`.
+    pub fn to_pg_timestamptz(&self) -> String {
+        let mut out = self.to_pg_timestamp();
+        out.push_str("+00");
+        out
+    }
+
     /// Parse from ISO 8601 text.
     ///
     /// Accepts `"2024-03-15T10:30:00Z"`, `"2024-03-15 10:30:00"`,

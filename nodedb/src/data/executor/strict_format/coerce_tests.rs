@@ -449,6 +449,20 @@ fn bytes_round_trip_uses_unpadded_base64() {
 }
 
 #[test]
+fn timestamp_array_in_text_column_uses_pg_timestamp_syntax() {
+    let dt = nodedb_types::NdbDateTime::parse("2024-01-01T00:00:00Z").unwrap();
+    assert_eq!(
+        coerce_typed(
+            &Value::Array(vec![Value::NaiveDateTime(dt), Value::DateTime(dt)]),
+            &ColumnType::String,
+            "s",
+        )
+        .unwrap(),
+        Value::String(r#"{"2024-01-01 00:00:00","2024-01-01 00:00:00+00"}"#.into())
+    );
+}
+
+#[test]
 fn bytes_hex_prefix_is_parsed_strictly() {
     assert_eq!(
         coerce_typed(&Value::String("\\x6162".into()), &ColumnType::Bytes, "b").unwrap(),

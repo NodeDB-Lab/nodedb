@@ -301,6 +301,7 @@ mod insert_select_cross_engine;
 mod insert_select_policy;
 mod insert_select_relation;
 mod insert_select_sources;
+mod interval_and_timestamp_array_text;
 mod issue_785_compare_types;
 mod issue_787_788_789_vector;
 mod join_provider_spill;

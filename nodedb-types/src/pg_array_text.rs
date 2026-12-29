@@ -44,6 +44,8 @@ pub fn format_pg_array(items: &[Value]) -> String {
             Value::Array(nested) => format_pg_array(nested),
             Value::Bool(b) => if *b { "t" } else { "f" }.to_string(),
             Value::Bytes(bytes) => quoted_element(&crate::bytea_text::format_bytea_hex(bytes)),
+            Value::NaiveDateTime(dt) => quoted_element(&dt.to_pg_timestamp()),
+            Value::DateTime(dt) => quoted_element(&dt.to_pg_timestamptz()),
             Value::Duration(d) => quoted_element(&d.to_pg_interval()),
             Value::Object(_) => quoted_element(&serde_json::Value::from(item.clone()).to_string()),
             Value::String(s) | Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => {
@@ -347,6 +349,17 @@ mod tests {
                 "{{1,2},{3,4}}",
             ),
             (vec![Value::Bool(true), Value::Bool(false)], "{t,f}"),
+            (
+                vec![
+                    Value::NaiveDateTime(
+                        crate::NdbDateTime::parse("2024-01-01T00:00:00Z").unwrap(),
+                    ),
+                    Value::DateTime(
+                        crate::NdbDateTime::parse("2024-01-01T05:30:00.250000Z").unwrap(),
+                    ),
+                ],
+                r#"{"2024-01-01 00:00:00","2024-01-01 05:30:00.25+00"}"#,
+            ),
         ] {
             assert_eq!(format_pg_array(&items), printed);
             assert_eq!(parse_pg_array(printed).expect(printed).len(), items.len());

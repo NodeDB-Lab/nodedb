@@ -39,7 +39,11 @@ pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
         SqlValue::Bool(b) => b.to_string(),
         SqlValue::Timestamp(dt) | SqlValue::Timestamptz(dt) => dt.to_iso8601(),
         SqlValue::Bytes(b) => format!("\\x{}", hex::encode(b)),
-        SqlValue::Array(arr) => format_pg_array(arr),
+        SqlValue::Array(arr) => {
+            let items: Vec<nodedb_types::Value> =
+                arr.iter().map(sql_value_to_nodedb_value).collect();
+            nodedb_types::pg_array_text::format_pg_array(&items)
+        }
         // The JSON text of the object, as a client reads it.
         SqlValue::Object(_) => {
             crate::util::wire_json::value_to_wire_json(&sql_value_to_nodedb_value(v)).to_string()
@@ -61,29 +65,6 @@ pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
 pub(crate) fn sql_value_to_index_text(v: &SqlValue) -> String {
     crate::engine::document::store::index_value_text(&sql_value_to_nodedb_value(v))
         .unwrap_or_else(|| sql_value_to_string(v))
-}
-
-fn format_pg_array(values: &[SqlValue]) -> String {
-    let elements = values
-        .iter()
-        .map(|value| match value {
-            SqlValue::Null => "NULL".to_string(),
-            SqlValue::String(s) if pg_array_string_needs_quotes(s) => {
-                format!("\"{}\"", s.replace('\\', "\\\\").replace('\"', "\\\""))
-            }
-            SqlValue::String(s) => s.clone(),
-            other => sql_value_to_string(other),
-        })
-        .collect::<Vec<_>>();
-    format!("{{{}}}", elements.join(","))
-}
-
-fn pg_array_string_needs_quotes(value: &str) -> bool {
-    value.is_empty()
-        || value.eq_ignore_ascii_case("null")
-        || value
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, ',' | '{' | '}' | '"' | '\\'))
 }
 
 /// Raw bytes for a KV key or a single-`value` column body.
@@ -141,6 +122,14 @@ mod tests {
                 SqlValue::Null,
             ])),
             "{public,\"two words\",\"NULL\",NULL}"
+        );
+        let ts = nodedb_types::NdbDateTime::parse("2024-01-01T00:00:00Z").unwrap();
+        assert_eq!(
+            sql_value_to_string(&SqlValue::Array(vec![
+                SqlValue::Timestamp(ts),
+                SqlValue::Timestamptz(ts),
+            ])),
+            r#"{"2024-01-01 00:00:00","2024-01-01 00:00:00+00"}"#
         );
     }
 
