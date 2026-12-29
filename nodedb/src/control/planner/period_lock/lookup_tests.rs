@@ -41,6 +41,14 @@ fn period_key_text_value_handles_typed_decimal_timestamp_duration_uuid_and_bytes
             "dec".into(),
             Value::Decimal("2026.01".parse().expect("dec")),
         ),
+        (
+            "dec_whole".into(),
+            Value::Decimal("2026.00".parse().expect("dec_whole")),
+        ),
+        (
+            "dec_neg_zero".into(),
+            Value::Decimal("-0.00".parse().expect("dec_neg_zero")),
+        ),
         ("ts".into(), Value::NaiveDateTime(ts)),
         ("tstz".into(), Value::DateTime(ts)),
         ("dur".into(), Value::Duration(dur)),
@@ -64,6 +72,14 @@ fn period_key_text_value_handles_typed_decimal_timestamp_duration_uuid_and_bytes
     assert_eq!(
         super::period_key_text_value(&row, "dec").as_deref(),
         Some("2026.01")
+    );
+    assert_eq!(
+        super::period_key_text_value(&row, "dec_whole").as_deref(),
+        Some("2026")
+    );
+    assert_eq!(
+        super::period_key_text_value(&row, "dec_neg_zero").as_deref(),
+        Some("0")
     );
     assert_eq!(
         super::period_key_text_value(&row, "ts").as_deref(),

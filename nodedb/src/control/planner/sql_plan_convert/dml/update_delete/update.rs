@@ -11,7 +11,7 @@ use nodedb_physical::physical_plan::*;
 use crate::control::planner::sql_plan_convert::convert::ConvertContext;
 use crate::control::planner::sql_plan_convert::filter::serialize_filters;
 use crate::control::planner::sql_plan_convert::value::{
-    assignments_to_update_values, sql_value_to_bytes, sql_value_to_string,
+    assignments_to_update_values, sql_value_to_key_bytes, sql_value_to_string,
 };
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
@@ -127,7 +127,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_update(
         }
         let mut tasks = Vec::new();
         for key in target_keys {
-            let key_bytes = sql_value_to_bytes(key)?;
+            let key_bytes = sql_value_to_key_bytes(key)?;
             // Content-addressed identity: keeps the surrogate the original insert assigned.
             let surrogate = ctx.surrogate_for_pk(collection_key, &key_bytes)?;
             tasks.push(PhysicalTask {

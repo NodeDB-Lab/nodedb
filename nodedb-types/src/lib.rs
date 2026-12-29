@@ -150,7 +150,8 @@ pub use returning::{ReturningColumns, ReturningItem, ReturningSpec};
 pub use rls_write_check::{RlsWriteCheck, WriteGateDecision};
 pub use row_identity::{
     DEFAULT_IDENTITY_COLUMN, HEADLESS_SENTINEL_PREFIX, ROWID_COLUMN, RowIdentity, StorageKey,
-    declared_key, extract_pk_value, value_to_pk_string,
+    canonical_decimal_key_text, canonical_float_key_text, declared_key, extract_pk_value,
+    value_to_pk_string,
 };
 pub use row_limits::{
     MAX_ADDED_COLUMN_IMAGE_BYTES, MAX_COLLECTION_NAME_BYTES, MAX_OLD_EVENT_IMAGE_BYTES,

@@ -34,8 +34,8 @@ pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
     match v {
         SqlValue::String(s) | SqlValue::Uuid(s) => s.clone(),
         SqlValue::Int(i) => i.to_string(),
-        SqlValue::Float(f) => f.to_string(),
-        SqlValue::Decimal(d) => d.to_string(),
+        SqlValue::Float(f) => nodedb_types::canonical_float_key_text(*f),
+        SqlValue::Decimal(d) => nodedb_types::canonical_decimal_key_text(*d),
         SqlValue::Bool(b) => b.to_string(),
         SqlValue::Timestamp(dt) | SqlValue::Timestamptz(dt) => dt.to_iso8601(),
         SqlValue::Bytes(b) => format!("\\x{}", hex::encode(b)),
@@ -65,6 +65,20 @@ pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
 pub(crate) fn sql_value_to_index_text(v: &SqlValue) -> String {
     crate::engine::document::store::index_value_text(&sql_value_to_nodedb_value(v))
         .unwrap_or_else(|| sql_value_to_string(v))
+}
+
+/// Raw bytes for a KV key.
+///
+/// Equal numeric values share one canonical byte key (`1`, `1.0`, `1.00`,
+/// `-0.0`, `-0.00`), matching [`sql_value_to_string`] and
+/// [`nodedb_types::value_to_pk_string`]. Every other value uses
+/// [`sql_value_to_bytes`].
+pub(crate) fn sql_value_to_key_bytes(v: &SqlValue) -> crate::Result<Vec<u8>> {
+    match v {
+        SqlValue::Float(f) => Ok(nodedb_types::canonical_float_key_text(*f).into_bytes()),
+        SqlValue::Decimal(d) => Ok(nodedb_types::canonical_decimal_key_text(*d).into_bytes()),
+        _ => sql_value_to_bytes(v),
+    }
 }
 
 /// Raw bytes for a KV key or a single-`value` column body.
@@ -145,6 +159,43 @@ mod tests {
         for (sql, expected) in cases {
             assert_eq!(sql_value_to_bytes(&sql).unwrap(), expected, "{sql:?}");
         }
+    }
+
+    #[test]
+    fn equal_numeric_keys_share_one_text_and_kv_key_bytes() {
+        let dec = |s: &str| SqlValue::Decimal(s.parse().expect("decimal"));
+        for (values, expected) in [
+            (
+                vec![
+                    SqlValue::Int(1),
+                    SqlValue::Float(1.0),
+                    dec("1"),
+                    dec("1.00"),
+                ],
+                "1",
+            ),
+            (
+                vec![
+                    SqlValue::Int(0),
+                    SqlValue::Float(-0.0),
+                    dec("0.00"),
+                    dec("-0.00"),
+                ],
+                "0",
+            ),
+            (vec![SqlValue::Float(1.5), dec("1.50")], "1.5"),
+        ] {
+            for value in values {
+                assert_eq!(sql_value_to_string(&value), expected, "{value:?}");
+                assert_eq!(
+                    sql_value_to_key_bytes(&value).unwrap(),
+                    expected.as_bytes(),
+                    "{value:?}"
+                );
+            }
+        }
+        // Raw single-value column bodies keep their declared decimal scale.
+        assert_eq!(sql_value_to_bytes(&dec("1.00")).unwrap(), b"1.00");
     }
 
     /// A literal probes the text its stored value files under, so an index

@@ -10,7 +10,9 @@ use nodedb_physical::physical_plan::*;
 
 use crate::control::planner::sql_plan_convert::convert::ConvertContext;
 use crate::control::planner::sql_plan_convert::filter::serialize_filters;
-use crate::control::planner::sql_plan_convert::value::{sql_value_to_bytes, sql_value_to_string};
+use crate::control::planner::sql_plan_convert::value::{
+    sql_value_to_key_bytes, sql_value_to_string,
+};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 use super::shared::{
@@ -65,7 +67,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_delete(
         }
         let keys: Vec<Vec<u8>> = target_keys
             .iter()
-            .map(sql_value_to_bytes)
+            .map(sql_value_to_key_bytes)
             .collect::<crate::Result<_>>()?;
         return Ok(vec![PhysicalTask {
             tenant_id,

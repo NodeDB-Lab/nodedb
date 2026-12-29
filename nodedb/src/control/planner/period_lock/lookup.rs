@@ -54,7 +54,7 @@ pub(super) fn period_key_text_value(
         | nodedb_types::Value::Ulid(text)
         | nodedb_types::Value::Regex(text) => Some(text.clone()),
         nodedb_types::Value::Integer(number) => Some(number.to_string()),
-        nodedb_types::Value::Decimal(d) => Some(d.to_string()),
+        nodedb_types::Value::Decimal(d) => Some(nodedb_types::canonical_decimal_key_text(*d)),
         nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
             Some(dt.to_iso8601())
         }

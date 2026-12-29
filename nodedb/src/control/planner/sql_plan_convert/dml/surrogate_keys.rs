@@ -17,7 +17,7 @@ use nodedb_array::types::coord::value::CoordValue;
 use nodedb_sql::types_array::ArrayInsertRow;
 
 use super::super::convert::ConvertContext;
-use super::super::value::{sql_value_to_bytes, sql_value_to_string};
+use super::super::value::{sql_value_to_key_bytes, sql_value_to_string};
 use super::crdt_gate::document_collection_is_crdt;
 use super::insert::{
     composite_identity_keys, composite_key_columns, declared_primary_key_name, doc_identity_keys,
@@ -153,7 +153,7 @@ fn plan_key_batch<'p>(
             pks: entries
                 .iter()
                 .filter(|(key, _)| !matches!(key, SqlValue::Null))
-                .filter_map(|(key, _)| sql_value_to_bytes(key).ok())
+                .filter_map(|(key, _)| sql_value_to_key_bytes(key).ok())
                 .collect(),
             binds: true,
             fresh: 0,
@@ -329,7 +329,7 @@ fn document_keys(target_keys: &[SqlValue]) -> Vec<Vec<u8>> {
 fn kv_keys(target_keys: &[SqlValue]) -> Vec<Vec<u8>> {
     target_keys
         .iter()
-        .filter_map(|key| sql_value_to_bytes(key).ok())
+        .filter_map(|key| sql_value_to_key_bytes(key).ok())
         .collect()
 }
 

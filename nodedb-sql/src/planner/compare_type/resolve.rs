@@ -706,6 +706,19 @@ mod tests {
         ));
     }
 
+    /// A decimal primary key coerces an untyped numeric literal to `Decimal`
+    /// so canonical numeric key lookup matches `'1.00'` with `1`.
+    #[test]
+    fn a_decimal_primary_key_coerces_untyped_numeric_literals() {
+        let pk = column("k", SqlDataType::Decimal(None), true);
+        assert_eq!(
+            coerce_column_literal(&pk, "=", SqlValue::String("1.00".into()))
+                .expect("numeric string coerces"),
+            SqlValue::Decimal("1.00".parse().expect("decimal"))
+        );
+        assert!(coerce_column_literal(&pk, "=", SqlValue::String("nope".into())).is_err());
+    }
+
     /// An operand with no plan-time type defers the pair to run time.
     #[test]
     fn an_unknown_operand_defers_to_run_time() {

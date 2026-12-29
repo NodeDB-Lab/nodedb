@@ -220,6 +220,31 @@ pub fn extract_pk_value(body: &[u8], field: &str) -> Option<String> {
     value_to_pk_string(&crate::ObjectView::new(body).ok()?.get(field).ok()??)
 }
 
+/// Canonical key text for a decimal value.
+///
+/// Equal numeric values share one text: trailing fractional zeros are
+/// stripped and every zero (`0`, `0.00`, `-0.00`) renders as `"0"`.
+pub fn canonical_decimal_key_text(d: rust_decimal::Decimal) -> String {
+    if d.is_zero() {
+        "0".to_string()
+    } else {
+        d.normalize().to_string()
+    }
+}
+
+/// Canonical key text for a float value.
+///
+/// `-0.0` renders as `"0"`. Whole floats omit `.0` and Rust's `Display`
+/// emits no exponent, matching [`canonical_decimal_key_text`] for equal
+/// finite values.
+pub fn canonical_float_key_text(f: f64) -> String {
+    if f == 0.0 {
+        "0".to_string()
+    } else {
+        f.to_string()
+    }
+}
+
 /// Stringify a scalar value into its primary-key form.
 ///
 /// Matches the `sql_value_to_string` convention of the INSERT identity
@@ -230,9 +255,9 @@ pub fn value_to_pk_string(v: &Value) -> Option<String> {
         // A UUID / ULID is its text, as its plain msgpack form reads.
         Value::String(s) | Value::Uuid(s) | Value::Ulid(s) => Some(s.clone()),
         Value::Integer(n) => Some(n.to_string()),
-        Value::Float(f) => Some(f.to_string()),
+        Value::Float(f) => Some(canonical_float_key_text(*f)),
         Value::Bool(b) => Some(b.to_string()),
-        Value::Decimal(d) => Some(d.to_string()),
+        Value::Decimal(d) => Some(canonical_decimal_key_text(*d)),
         Value::DateTime(dt) | Value::NaiveDateTime(dt) => Some(dt.to_iso8601()),
         Value::Bytes(b) => Some(format!("\\x{}", hex::encode(b))),
         Value::Duration(d) => Some(d.to_string()),
@@ -323,6 +348,52 @@ mod tests {
             value_to_pk_string(&Value::Bool(true)).as_deref(),
             Some("true")
         );
+    }
+
+    #[test]
+    fn equal_numeric_values_share_one_primary_key_text() {
+        let dec = |s: &str| Value::Decimal(s.parse().expect("decimal"));
+        for (values, expected) in [
+            (
+                vec![
+                    Value::Integer(1),
+                    Value::Float(1.0),
+                    dec("1"),
+                    dec("1.0"),
+                    dec("1.00"),
+                ],
+                "1",
+            ),
+            (
+                vec![
+                    Value::Integer(0),
+                    Value::Float(0.0),
+                    Value::Float(-0.0),
+                    dec("0"),
+                    dec("0.00"),
+                    dec("-0.00"),
+                ],
+                "0",
+            ),
+            (vec![Value::Float(1.5), dec("1.5"), dec("1.50")], "1.5"),
+            (vec![Value::Float(-2.5), dec("-2.50")], "-2.5"),
+            (
+                vec![
+                    Value::Float(1e20),
+                    dec("100000000000000000000"),
+                    dec("100000000000000000000.00"),
+                ],
+                "100000000000000000000",
+            ),
+        ] {
+            for value in values {
+                assert_eq!(
+                    value_to_pk_string(&value).as_deref(),
+                    Some(expected),
+                    "{value:?}"
+                );
+            }
+        }
     }
 
     #[test]

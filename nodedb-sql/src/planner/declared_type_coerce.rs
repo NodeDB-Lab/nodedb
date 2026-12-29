@@ -102,7 +102,7 @@ use crate::types::{ColumnInfo, SqlDataType, SqlExpr, SqlValue};
 ///
 /// Errors name the column and the literal.
 pub fn coerce_write_literal(column: &ColumnInfo, value: SqlValue) -> Result<SqlValue> {
-    if column.is_primary_key && !is_instant(&column.data_type) {
+    if column.is_primary_key && !is_coerced_key_type(&column.data_type) {
         return Ok(value);
     }
     let coerced = coerce_for_column(&column.name, column, value, false)?;
@@ -221,18 +221,25 @@ pub(super) fn coerce_assignments_to_declared_types(
 
 /// Whether `column` is the exempted primary-key column, compared the same
 /// case-insensitive way as every other column-name lookup here, unless its
-/// declared type is a typed instant.
+/// declared type coerces on keys ([`is_coerced_key_type`]).
 fn is_exempt(exempt_column: Option<&str>, column: &ColumnInfo) -> bool {
     exempt_column.is_some_and(|exempt| exempt.eq_ignore_ascii_case(&column.name))
-        && !is_instant(&column.data_type)
+        && !is_coerced_key_type(&column.data_type)
 }
 
 /// Whether a declared type stores a typed instant.
-///
-/// Shared with `compare_type` so the write-side exemption and read-side
-/// typing cover the same instant types.
 pub(crate) fn is_instant(declared: &SqlDataType) -> bool {
     matches!(declared, SqlDataType::Timestamp | SqlDataType::Timestamptz)
+}
+
+/// Whether a primary-key column of `declared` type still runs write-side
+/// coercion and read-side literal typing.
+///
+/// Instant keys coerce to typed instants so epoch and text spellings agree.
+/// Decimal keys coerce to `Decimal` (fitted to `(p,s)` when declared) so
+/// numeric text and rounded values match the canonical key text on both sides.
+pub(crate) fn is_coerced_key_type(declared: &SqlDataType) -> bool {
+    is_instant(declared) || matches!(declared, SqlDataType::Decimal(_))
 }
 
 /// Coerce one literal written to `column`, reported under the name `name`.
@@ -279,7 +286,7 @@ fn coerce_value_inner(
         SqlDataType::Timestamp | SqlDataType::Timestamptz => {
             coerce_to_instant(column, value, declared)
         }
-        SqlDataType::Decimal(Some(typmod)) => coerce_to_decimal(column, value, *typmod),
+        SqlDataType::Decimal(typmod) => coerce_to_decimal(column, value, *typmod),
         SqlDataType::Vector(dim) => coerce_to_vector(column, value, *dim, describing),
         SqlDataType::Bytes => coerce_to_bytes(column, value),
         SqlDataType::Json => coerce_to_json(value),
@@ -287,7 +294,7 @@ fn coerce_value_inner(
         SqlDataType::Bool | SqlDataType::Uuid | SqlDataType::Duration => {
             coerce_text_to(declared, value)
         }
-        SqlDataType::Decimal(None) | SqlDataType::Geometry | SqlDataType::Unknown => Ok(value),
+        SqlDataType::Geometry | SqlDataType::Unknown => Ok(value),
     }
 }
 
@@ -365,32 +372,53 @@ fn coerce_to_float(column: &str, value: SqlValue) -> Result<SqlValue> {
     }
 }
 
-/// `DECIMAL(p,s)` column: a numeric literal or numeric text becomes the exact
-/// decimal the column stores, fitted by [`DecimalTypmod::fit`].
+/// `DECIMAL` / `DECIMAL(p,s)` column: a numeric literal or numeric text
+/// becomes an exact decimal, fitted by [`DecimalTypmod::fit`] when `(p,s)` is
+/// declared.
 ///
 /// `fit` is the rule the strict and columnar encoders apply, so every engine
 /// rounds and refuses the same values. A value that does not fit is refused
 /// as [`SqlError::DecimalOutOfRange`]. `NULL` and non-numeric kinds are left
 /// alone, as for the other numeric columns.
-fn coerce_to_decimal(column: &str, value: SqlValue, typmod: DecimalTypmod) -> Result<SqlValue> {
+fn coerce_to_decimal(
+    column: &str,
+    value: SqlValue,
+    typmod: Option<DecimalTypmod>,
+) -> Result<SqlValue> {
     let exact = match value {
         SqlValue::Decimal(d) => d,
         SqlValue::Int(i) => Decimal::from(i),
         SqlValue::Float(f) => Decimal::try_from(f)
             .map_err(|_| not_representable(column, &f.to_string(), "DECIMAL"))?,
-        SqlValue::String(s) => match s.trim().parse::<Decimal>() {
-            Ok(d) => d,
-            Err(_) => return Err(invalid_text("numeric", s)),
-        },
+        SqlValue::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.contains('_') {
+                return Err(invalid_text("numeric", s));
+            }
+            let parsed = if trimmed.contains(['e', 'E']) {
+                Decimal::from_scientific(trimmed)
+            } else {
+                trimmed.parse::<Decimal>()
+            };
+            match parsed {
+                Ok(d) => d,
+                Err(_) => return Err(invalid_text("numeric", s)),
+            }
+        }
         other => return Ok(other),
     };
-    typmod
-        .fit(exact)
-        .map(SqlValue::Decimal)
-        .map_err(|source| SqlError::DecimalOutOfRange {
-            column: column.to_string(),
-            source,
-        })
+    match typmod {
+        Some(typmod) => {
+            typmod
+                .fit(exact)
+                .map(SqlValue::Decimal)
+                .map_err(|source| SqlError::DecimalOutOfRange {
+                    column: column.to_string(),
+                    source,
+                })
+        }
+        None => Ok(SqlValue::Decimal(exact)),
+    }
 }
 
 /// Timestamp column: every accepted literal becomes the one typed instant
@@ -980,6 +1008,47 @@ mod tests {
             )
             .expect("an instant-typed pk is still coerced"),
             SqlValue::Timestamp(early())
+        );
+    }
+
+    /// A decimal primary key is not exempt: numeric text and rounded literals
+    /// coerce to the stored decimal so canonical key text matches both sides.
+    #[test]
+    fn a_decimal_primary_key_column_is_not_exempt() {
+        let columns = [
+            column("k", decimal_5_2()),
+            column("plain", SqlDataType::Decimal(None)),
+        ];
+        assert_eq!(
+            coerced_with_exemption(&columns, "k", SqlValue::Int(1), Some("k"))
+                .expect("int fits DECIMAL(5,2)"),
+            decimal("1.00")
+        );
+        assert_eq!(
+            coerced_with_exemption(&columns, "k", decimal("1.004"), Some("k"))
+                .expect("1.004 rounds to 1.00"),
+            decimal("1.00")
+        );
+        assert_eq!(
+            coerced_with_exemption(&columns, "k", SqlValue::String("1.00".into()), Some("k"))
+                .expect("numeric text coerces"),
+            decimal("1.00")
+        );
+        assert_eq!(
+            coerced_with_exemption(
+                &columns,
+                "plain",
+                SqlValue::String("1.50".into()),
+                Some("plain")
+            )
+            .expect("plain decimal pk coerces text"),
+            decimal("1.50")
+        );
+        let mut pk = column("k", decimal_5_2());
+        pk.is_primary_key = true;
+        assert_eq!(
+            coerce_write_literal(&pk, SqlValue::Int(1)).expect("write literal coerces"),
+            decimal("1.00")
         );
     }
 

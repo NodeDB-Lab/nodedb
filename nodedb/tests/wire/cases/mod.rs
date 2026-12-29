@@ -165,6 +165,7 @@ mod ddl_numeric_width_schemaless;
 mod ddl_permission_owner_checks;
 mod ddl_resolver_fold_kv_ttl;
 mod ddl_router_error_aborts_block;
+mod decimal_primary_key_canonical;
 mod declared_key_scan_rows;
 mod declared_type_text;
 mod declared_width_computed_writes;

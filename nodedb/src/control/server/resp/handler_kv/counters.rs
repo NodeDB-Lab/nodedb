@@ -10,6 +10,7 @@ use nodedb_types::{DatabaseId, QualifiedCollection};
 use super::super::codec::RespValue;
 use super::super::command::RespCommand;
 use super::super::handler::dispatch_kv_write;
+use super::super::key_normalize::normalize_resp_key;
 use super::super::payload::{payload_field_i64, payload_json};
 use super::super::redaction::resp_redaction;
 use super::super::session::RespSession;
@@ -97,6 +98,10 @@ async fn dispatch_incr(
     if let Some(refusal) = refuse_if_counter_is_redacted(state, session) {
         return refusal;
     }
+    let key = match normalize_resp_key(state, session, &key) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
+    };
     let surrogate = match resp_kv_surrogate(state, session, &key).await {
         Ok(s) => s,
         Err(e) => return e,
@@ -150,6 +155,11 @@ pub(in crate::control::server::resp) async fn handle_incrbyfloat(
     if let Some(refusal) = refuse_if_counter_is_redacted(state, session) {
         return refusal;
     }
+
+    let key = match normalize_resp_key(state, session, &key) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
+    };
 
     let surrogate = match resp_kv_surrogate(state, session, &key).await {
         Ok(s) => s,

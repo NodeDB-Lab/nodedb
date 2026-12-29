@@ -16,6 +16,14 @@ fn tagged_period_fields_use_the_same_string_values() {
             "dec".into(),
             nodedb_types::Value::Decimal("2026.03".parse().expect("dec")),
         ),
+        (
+            "dec_whole".into(),
+            nodedb_types::Value::Decimal("2026.00".parse().expect("dec_whole")),
+        ),
+        (
+            "dec_neg_zero".into(),
+            nodedb_types::Value::Decimal("-0.00".parse().expect("dec_neg_zero")),
+        ),
         ("ts".into(), nodedb_types::Value::NaiveDateTime(ts)),
         ("tstz".into(), nodedb_types::Value::DateTime(ts)),
         ("dur".into(), nodedb_types::Value::Duration(dur)),
@@ -27,6 +35,14 @@ fn tagged_period_fields_use_the_same_string_values() {
         Some("2026-03".into())
     );
     assert_eq!(extract_field_string(&bytes, "dec"), Some("2026.03".into()));
+    assert_eq!(
+        extract_field_string(&bytes, "dec_whole"),
+        Some("2026".into())
+    );
+    assert_eq!(
+        extract_field_string(&bytes, "dec_neg_zero"),
+        Some("0".into())
+    );
     assert_eq!(
         extract_field_string(&bytes, "ts"),
         Some("2026-03-01T00:00:00.000000Z".into())

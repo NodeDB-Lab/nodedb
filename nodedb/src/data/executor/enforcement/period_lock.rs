@@ -280,7 +280,9 @@ fn extract_field_string_for(
         | nodedb_types::Value::Ulid(value)
         | nodedb_types::Value::Regex(value) => Some(value.clone()),
         nodedb_types::Value::Integer(value) => Some(value.to_string()),
-        nodedb_types::Value::Decimal(value) => Some(value.to_string()),
+        nodedb_types::Value::Decimal(value) => {
+            Some(nodedb_types::canonical_decimal_key_text(*value))
+        }
         nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
             Some(dt.to_iso8601())
         }

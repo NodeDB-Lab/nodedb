@@ -11,6 +11,7 @@ use nodedb_types::{DatabaseId, QualifiedCollection};
 use super::super::codec::RespValue;
 use super::super::command::RespCommand;
 use super::super::handler::{dispatch_kv, dispatch_kv_write, parse_positive_ttl_ms};
+use super::super::key_normalize::{normalize_resp_key, normalize_resp_keys};
 use super::super::payload::{payload_field_i64, payload_json};
 use super::super::redaction::resp_redaction;
 use super::super::session::RespSession;
@@ -22,8 +23,12 @@ pub(in crate::control::server::resp) async fn handle_get(
     session: &RespSession,
     state: &SharedState,
 ) -> RespValue {
-    let Some(key) = cmd.arg(0) else {
+    let Some(raw_key) = cmd.arg(0) else {
         return RespValue::err("ERR wrong number of arguments for 'get' command");
+    };
+    let key = match normalize_resp_key(state, session, raw_key) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
     };
 
     // Resolved once for this command, before the dispatch whose value it covers.
@@ -34,7 +39,7 @@ pub(in crate::control::server::resp) async fn handle_get(
 
     let plan = PhysicalPlan::Kv(KvOp::Get {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
-        key: key.to_vec(),
+        key,
         rls_filters: Vec::new(),
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
@@ -106,12 +111,16 @@ pub(in crate::control::server::resp) async fn handle_set(
         return RespValue::err("ERR wrong number of arguments for 'set' command");
     }
 
-    let key = cmd.args[0].clone();
     let value = cmd.args[1].clone();
 
     let SetOptions { ttl_ms, nx, xx } = match parse_set_options(cmd) {
         Ok(opts) => opts,
         Err(err) => return err,
+    };
+
+    let key = match normalize_resp_key(state, session, &cmd.args[0]) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
     };
 
     let surrogate = match resp_kv_surrogate(state, session, &key).await {
@@ -199,7 +208,10 @@ pub(in crate::control::server::resp) async fn handle_del(
         return RespValue::err("ERR wrong number of arguments for 'del' command");
     }
 
-    let keys: Vec<Vec<u8>> = cmd.args.clone();
+    let keys = match normalize_resp_keys(state, session, &cmd.args) {
+        Ok(keys) => keys,
+        Err(e) => return RespValue::from_error(&e),
+    };
     let plan = PhysicalPlan::Kv(KvOp::Delete {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
         keys,
@@ -233,11 +245,16 @@ pub(in crate::control::server::resp) async fn handle_exists(
         return RespValue::err("ERR wrong number of arguments for 'exists' command");
     }
 
+    let keys = match normalize_resp_keys(state, session, &cmd.args) {
+        Ok(keys) => keys,
+        Err(e) => return RespValue::from_error(&e),
+    };
+
     let mut count = 0i64;
-    for key in &cmd.args {
+    for key in keys {
         let plan = PhysicalPlan::Kv(KvOp::Get {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
-            key: key.clone(),
+            key,
             rls_filters: Vec::new(),
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
@@ -264,7 +281,10 @@ pub(in crate::control::server::resp) async fn handle_getset(
         return RespValue::err("ERR wrong number of arguments for 'getset' command");
     }
 
-    let key = cmd.args[0].clone();
+    let key = match normalize_resp_key(state, session, &cmd.args[0]) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
+    };
     let new_value = cmd.args[1].clone();
 
     // Resolved once for this command: GETSET returns the row's PREVIOUS stored

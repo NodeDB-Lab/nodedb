@@ -16,7 +16,7 @@ use super::super::expr::convert_sort_keys;
 use super::super::filter::{serialize_filters, serialize_timeseries_filters};
 use super::super::scan_params::ScanParams;
 use super::super::value::{
-    sql_value_to_bytes, sql_value_to_index_text, sql_value_to_nodedb_value, sql_value_to_string,
+    sql_value_to_index_text, sql_value_to_key_bytes, sql_value_to_nodedb_value, sql_value_to_string,
 };
 use super::row_tail::{ScanTail, scan_task};
 use super::scan_leaf::{columnar_leaf, kv_leaf, timeseries_leaf};
@@ -308,7 +308,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_point_get(
     let physical = match engine {
         EngineType::KeyValue => PhysicalPlan::Kv(KvOp::Get {
             collection: qualified_collection.clone(),
-            key: sql_value_to_bytes(key_value)?,
+            key: sql_value_to_key_bytes(key_value)?,
             rls_filters: Vec::new(),
             surrogate_ceiling: None,
             system_time: SystemTimeScope::Current,

@@ -11,6 +11,7 @@ use super::codec::RespValue;
 use super::command::RespCommand;
 // Re-export for sub-handlers that import via `super::handler::dispatch_kv` etc.
 pub(super) use super::gateway_dispatch::{dispatch_kv, dispatch_kv_write};
+use super::key_normalize::normalize_resp_key;
 use super::payload::{payload_field_i64, scan_row_count};
 use super::session::RespSession;
 
@@ -176,10 +177,13 @@ async fn handle_expire(
         ));
     }
 
-    let key = cmd.args[0].clone();
     let ttl_ms = match parse_positive_ttl_ms(cmd, 1, is_pexpire) {
         Ok(ms) => ms,
         Err(err) => return err,
+    };
+    let key = match normalize_resp_key(state, session, &cmd.args[0]) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
     };
 
     let plan = PhysicalPlan::Kv(KvOp::Expire {
@@ -203,16 +207,20 @@ async fn handle_ttl(
     state: &SharedState,
     is_pttl: bool,
 ) -> RespValue {
-    let Some(key) = cmd.arg(0) else {
+    let Some(raw_key) = cmd.arg(0) else {
         let name = if is_pttl { "pttl" } else { "ttl" };
         return RespValue::err(format!(
             "ERR wrong number of arguments for '{name}' command"
         ));
     };
+    let key = match normalize_resp_key(state, session, raw_key) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
+    };
 
     let plan = PhysicalPlan::Kv(KvOp::GetTtl {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
-        key: key.to_vec(),
+        key,
     });
 
     match dispatch_kv(state, session, plan).await {
@@ -239,13 +247,17 @@ async fn handle_persist(
     session: &RespSession,
     state: &SharedState,
 ) -> RespValue {
-    let Some(key) = cmd.arg(0) else {
+    let Some(raw_key) = cmd.arg(0) else {
         return RespValue::err("ERR wrong number of arguments for 'persist' command");
+    };
+    let key = match normalize_resp_key(state, session, raw_key) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
     };
 
     let plan = PhysicalPlan::Kv(KvOp::Persist {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
-        key: key.to_vec(),
+        key,
         // Filled by the RLS injection pass `dispatch_kv_write` runs.
         rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
     });

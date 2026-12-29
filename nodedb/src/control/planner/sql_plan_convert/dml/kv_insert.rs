@@ -14,8 +14,8 @@ use nodedb_physical::physical_plan::*;
 
 use super::super::convert::ConvertContext;
 use super::super::value::{
-    InstantForm, assignments_to_update_values, sql_value_to_bytes, sql_value_to_string,
-    write_msgpack_map_header, write_msgpack_str, write_msgpack_value_with,
+    InstantForm, assignments_to_update_values, sql_value_to_bytes, sql_value_to_key_bytes,
+    sql_value_to_string, write_msgpack_map_header, write_msgpack_str, write_msgpack_value_with,
 };
 use super::insert::assign_for_pk;
 use super::key_assignment::check_assignments_keep_key;
@@ -303,7 +303,7 @@ fn kv_entry_key(
             detail: "primary key cannot be NULL or omitted".to_string(),
         });
     }
-    sql_value_to_bytes(key_val)
+    sql_value_to_key_bytes(key_val)
 }
 
 /// The stored body of one row: the raw bytes of a lone `value` column, else
