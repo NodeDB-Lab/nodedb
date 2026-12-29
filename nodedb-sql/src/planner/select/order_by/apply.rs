@@ -9,7 +9,7 @@
 use sqlparser::ast;
 
 use super::aliases::{order_by_output_names, resolve_order_by_target};
-use super::computed_alias::sort_by_computed_expressions;
+use super::computed_alias::{sort_by_computed_expressions, substitute_scalar_order_keys};
 use super::group_keys::group_row_exprs;
 use super::triggers::{SortSearch, try_extract_sort_search};
 use crate::error::Result;
@@ -350,6 +350,15 @@ pub(in crate::planner::select) fn apply_order_by(
         // the engine happened to produce. Sort its rows in a post-processing
         // tail instead.
         other => {
+            let sort_keys = match other {
+                SqlPlan::Join { projection, .. }
+                | SqlPlan::Subquery { projection, .. }
+                | SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })
+                | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. }) => {
+                    substitute_scalar_order_keys(sort_keys, projection)?
+                }
+                _ => sort_keys,
+            };
             let clears_merged = reads_joined_rows(other)
                 && sort_keys
                     .iter()

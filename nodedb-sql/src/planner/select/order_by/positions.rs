@@ -257,7 +257,7 @@ fn column_at(
             | ast::SelectItem::ExprWithAliases { .. } => {
                 counted += 1;
                 if counted == target {
-                    return item_key(clause, item).ok_or_else(out_of_range);
+                    return item_key(clause, item, items).ok_or_else(out_of_range);
                 }
             }
         }
@@ -268,11 +268,37 @@ fn column_at(
 /// The key a positional reference to `item` reads, when the item has one.
 ///
 /// An item that is itself a number keys by its value. Parentheses keep it
-/// apart from a position, so no later clause reads it as one.
-fn item_key(clause: Clause, item: &ast::SelectItem) -> Option<ast::Expr> {
+/// apart from a position, so no later clause reads it as one. When two items
+/// share an explicit alias, an ORDER BY / DISTINCT ON position falls back to
+/// the item's expression so distinct columns do not collapse to the first
+/// matching alias.
+fn item_key(
+    clause: Clause,
+    item: &ast::SelectItem,
+    items: &[ast::SelectItem],
+) -> Option<ast::Expr> {
     match (item, clause) {
-        (ast::SelectItem::ExprWithAlias { alias, .. }, Clause::OrderBy | Clause::DistinctOn) => {
-            Some(ast::Expr::Identifier(alias.clone()))
+        (ast::SelectItem::ExprWithAlias { expr, alias }, Clause::OrderBy | Clause::DistinctOn) => {
+            let target = crate::parser::normalize::normalize_ident(alias);
+            let duplicated = items
+                .iter()
+                .filter(|other| {
+                    matches!(
+                        other,
+                        ast::SelectItem::ExprWithAlias { alias: a, .. }
+                            if crate::parser::normalize::normalize_ident(a) == target
+                    )
+                })
+                .count()
+                > 1;
+            if duplicated {
+                Some(match constant_key(expr) {
+                    Some(_) => ast::Expr::Nested(Box::new(expr.clone())),
+                    None => expr.clone(),
+                })
+            } else {
+                Some(ast::Expr::Identifier(alias.clone()))
+            }
         }
         (ast::SelectItem::ExprWithAlias { expr, .. }, Clause::GroupBy)
         | (ast::SelectItem::UnnamedExpr(expr), _) => Some(match constant_key(expr) {

@@ -417,6 +417,14 @@ fn scalar_item_value(
         return None;
     };
     let name = normalize_ident(ident);
+    if let Some(index) = crate::planner::subquery::parse_scalar_order_item_key(&name) {
+        return match projection.get(index) {
+            Some(Projection::Computed { expr, .. } | Projection::CpComputed { expr, .. }) => {
+                Some(expr.clone())
+            }
+            _ => None,
+        };
+    }
     let names_scalar_item = scalars
         .items
         .iter()

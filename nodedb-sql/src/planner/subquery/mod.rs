@@ -23,5 +23,6 @@ pub mod select_list;
 pub use extract::{SubqueryExtraction, SubqueryJoin, extract_subqueries};
 pub(crate) use select_list::{
     SelectListQuery, SelectListScalars, extract_select_list_scalars, holds_select_list_scalar,
-    name_scalar_sort_keys, unnamed_scalar_output_names,
+    name_scalar_sort_keys, parse_scalar_order_item_key, scalar_order_item_key,
+    unnamed_scalar_output_names,
 };

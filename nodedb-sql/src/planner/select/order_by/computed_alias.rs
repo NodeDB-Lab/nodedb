@@ -36,6 +36,49 @@ pub(crate) fn sort_by_computed_expressions(
         .collect()
 }
 
+/// Replace only positional scalar-item working keys in `keys` with their
+/// corresponding expressions in `projection`. Leaves ordinary aliases alone.
+pub(super) fn substitute_scalar_order_keys(
+    keys: Vec<SortKey>,
+    projection: &[Projection],
+) -> Result<Vec<SortKey>> {
+    keys.into_iter()
+        .map(|key| {
+            let expr = match key.expr {
+                SqlExpr::Column { table: None, name } => {
+                    if let Some(index) =
+                        crate::planner::subquery::parse_scalar_order_item_key(&name)
+                    {
+                        resolve_indexed_item(index, name, projection)?
+                    } else {
+                        SqlExpr::Column { table: None, name }
+                    }
+                }
+                other => other,
+            };
+            Ok(SortKey { expr, ..key })
+        })
+        .collect()
+}
+
+fn resolve_indexed_item(index: usize, name: String, projection: &[Projection]) -> Result<SqlExpr> {
+    match projection.get(index) {
+        Some(Projection::Computed { expr, .. }) => Ok(expr.clone()),
+        Some(Projection::CpComputed { expr, .. }) if contains_sequence_accessor(expr) => {
+            Err(SqlError::Unsupported {
+                detail: format!(
+                    "ORDER BY names column {}, which calls a sequence function. The \
+                     sequence value exists only after the rows are sorted. Order by a \
+                     column instead",
+                    index + 1
+                ),
+            })
+        }
+        Some(Projection::CpComputed { expr, .. }) => Ok(expr.clone()),
+        _ => Ok(SqlExpr::Column { table: None, name }),
+    }
+}
+
 /// Recursively replace bare `SqlExpr::Column { table: None, name }` nodes
 /// matching a computed alias in `projection` with the alias's expression.
 fn substitute_aliases(
@@ -45,6 +88,9 @@ fn substitute_aliases(
 ) -> Result<SqlExpr> {
     match expr {
         SqlExpr::Column { table: None, name } => {
+            if let Some(index) = crate::planner::subquery::parse_scalar_order_item_key(&name) {
+                return resolve_indexed_item(index, name, projection);
+            }
             if window_functions.iter().any(|spec| spec.alias == name) {
                 return Ok(SqlExpr::Column { table: None, name });
             }

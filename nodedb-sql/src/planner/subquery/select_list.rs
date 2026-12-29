@@ -150,6 +150,23 @@ pub(crate) fn holds_select_list_scalar(items: &[ast::SelectItem]) -> bool {
         .any(|(expr, _)| holds_scalar(expr))
 }
 
+/// Working key referencing SELECT-list item `index` by position when two
+/// items share an output name (for example two unaliased `EXISTS` columns).
+pub(crate) fn scalar_order_item_key(index: usize) -> String {
+    format!(
+        "{}scalar_item_{index}",
+        nodedb_query::working_field::WORKING_FIELD_MARK
+    )
+}
+
+/// Parse a working key produced by [`scalar_order_item_key`].
+pub(crate) fn parse_scalar_order_item_key(name: &str) -> Option<usize> {
+    name.strip_prefix(nodedb_query::working_field::WORKING_FIELD_MARK)?
+        .strip_prefix("scalar_item_")?
+        .parse()
+        .ok()
+}
+
 /// `order_by` with each key that is an item holding a scalar subquery, as a
 /// position resolves to or as written out, replaced by the item's alias.
 /// The key then reads the value the item projects. `None` when no key is
@@ -158,6 +175,9 @@ pub(crate) fn holds_select_list_scalar(items: &[ast::SelectItem]) -> bool {
 /// The returned items spell that alias out. A single-table SELECT drops its
 /// table qualifiers later, which changes the text an unaliased item is
 /// named by, and the key and the item keep one name only when it is written.
+/// When two SELECT items share an output name, each sort key carries the
+/// item's positional working key instead so distinct items never collapse to
+/// the first matching alias.
 pub(crate) fn name_scalar_sort_keys(
     order_by: &ast::OrderBy,
     items: &[ast::SelectItem],
@@ -168,6 +188,13 @@ pub(crate) fn name_scalar_sort_keys(
     };
     let mut named = items.to_vec();
     let mut changed = false;
+    let item_names: Vec<Option<String>> = items
+        .iter()
+        .map(|item| {
+            let (expr, alias) = item_expr(item)?;
+            Some(normalize_ident(&scalar_item_alias(expr, alias)))
+        })
+        .collect();
     for key in keys.iter_mut() {
         if !holds_scalar(&key.expr) {
             continue;
@@ -177,8 +204,19 @@ pub(crate) fn name_scalar_sort_keys(
             (*expr == key.expr).then(|| (index, scalar_item_alias(expr, alias)))
         });
         if let Some((index, alias)) = found {
+            let target_name = normalize_ident(&alias);
+            let duplicated = item_names
+                .iter()
+                .filter(|n| n.as_deref() == Some(target_name.as_str()))
+                .count()
+                > 1;
+            let key_ident = if duplicated {
+                ast::Ident::with_quote('"', scalar_order_item_key(index))
+            } else {
+                alias.clone()
+            };
             named[index] = ast::SelectItem::ExprWithAlias {
-                expr: std::mem::replace(&mut key.expr, Expr::Identifier(alias.clone())),
+                expr: std::mem::replace(&mut key.expr, Expr::Identifier(key_ident)),
                 alias,
             };
             changed = true;
@@ -794,6 +832,40 @@ mod tests {
                 ),
                 "{engine:?}: expected Join projecting matching CASE alias, got {input:?}"
             );
+
+            // Two unaliased EXISTS items share the display name "exists" but
+            // ORDER BY 1, 2 must sort by two distinct scalar expressions.
+            for sql_dual in [
+                "SELECT EXISTS (SELECT 1 FROM u z WHERE z.a = x.a), \
+                        EXISTS (SELECT 1 FROM u z WHERE z.a = x.id) \
+                 FROM t x ORDER BY 1, 2",
+                "SELECT EXISTS (SELECT 1 FROM u z WHERE z.a = x.a) AS flag, \
+                        EXISTS (SELECT 1 FROM u z WHERE z.a = x.id) AS flag \
+                 FROM t x ORDER BY 1, 2",
+                "SELECT EXISTS (SELECT 1 FROM u z WHERE z.a = x.a), \
+                        EXISTS (SELECT 1 FROM u z WHERE z.a = x.id) \
+                 FROM t x GROUP BY x.id, x.a ORDER BY 1, 2",
+                "SELECT EXISTS (SELECT 1 FROM u z WHERE z.a = x.a), \
+                        EXISTS (SELECT 1 FROM u z WHERE z.a = x.id) \
+                 FROM t x JOIN u y ON x.id = y.id ORDER BY 1, 2",
+            ] {
+                let planned =
+                    plan(sql_dual, &cat).unwrap_or_else(|e| panic!("{engine:?} `{sql_dual}`: {e}"));
+                let SqlPlan::Subquery { sort_keys, .. } = planned else {
+                    panic!("expected Subquery tail for `{sql_dual}`, got {planned:?}");
+                };
+                assert_eq!(sort_keys.len(), 2, "{sql_dual}");
+                let k0 = format!("{:?}", sort_keys[0].expr);
+                let k1 = format!("{:?}", sort_keys[1].expr);
+                assert_ne!(
+                    k0, k1,
+                    "{engine:?} `{sql_dual}`: second sort key collapsed onto first: {k0}"
+                );
+                assert!(
+                    k0.contains("scalar_0_") && k1.contains("scalar_1_"),
+                    "{engine:?} `{sql_dual}`: expected scalar_0 and scalar_1, got k0={k0}, k1={k1}"
+                );
+            }
         }
     }
 }

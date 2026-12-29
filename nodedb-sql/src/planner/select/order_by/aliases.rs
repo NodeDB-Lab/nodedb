@@ -36,6 +36,7 @@ pub(crate) fn select_output_aliases(items: &[ast::SelectItem]) -> Vec<String> {
 pub(super) fn order_by_output_names(items: &[ast::SelectItem]) -> Vec<String> {
     let mut names = select_output_aliases(items);
     names.extend(crate::planner::subquery::unnamed_scalar_output_names(items));
+    names.extend((0..items.len()).map(crate::planner::subquery::scalar_order_item_key));
     names
 }
 

@@ -394,6 +394,7 @@ mod object_literal_trailing_clause;
 mod oidc_catalog_provider_boot;
 mod orchestrated_returning_atomic;
 mod orchestrated_returning_paged;
+mod order_by_dual_exists;
 mod otlp_metrics_export;
 mod outer_join_shared_column_name;
 mod owner_to_tenant_scope;
