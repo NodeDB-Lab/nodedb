@@ -14,7 +14,7 @@ use sqlparser::ast;
 
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::select::rekey_join_output;
+use crate::planner::select::body_under_column_list;
 use crate::resolver::columns::TableScope;
 use crate::types::*;
 
@@ -40,9 +40,15 @@ pub(super) fn plan_derived_side(
     else {
         return Ok(None);
     };
-    derived_body_side(alias.as_ref(), scope, catalog, || {
-        crate::planner::select::plan_query(subquery, catalog, functions, temporal)
-    })
+    derived_body_side(
+        alias.as_ref(),
+        subquery,
+        scope,
+        catalog,
+        functions,
+        temporal,
+        || crate::planner::select::plan_query(subquery, catalog, functions, temporal),
+    )
     .map(Some)
 }
 
@@ -72,10 +78,18 @@ pub(super) fn plan_right_lateral_side(
     };
     // The body plans on its own, so a reference to a relation before it
     // fails to resolve there.
-    derived_body_side(alias.as_ref(), scope, catalog, || {
-        crate::planner::select::plan_query(subquery, catalog, functions, temporal)
-            .map_err(|error| refuse_lateral_reference(error, left_names, scope))
-    })
+    derived_body_side(
+        alias.as_ref(),
+        subquery,
+        scope,
+        catalog,
+        functions,
+        temporal,
+        || {
+            crate::planner::select::plan_query(subquery, catalog, functions, temporal)
+                .map_err(|error| refuse_lateral_reference(error, left_names, scope))
+        },
+    )
     .map(Some)
 }
 
@@ -123,11 +137,14 @@ fn lateral_reference(table: &str) -> SqlError {
 }
 
 /// The join side the derived table named `alias` plans to. `body` plans the
-/// table's subquery.
+/// table's `subquery`.
 fn derived_body_side(
     alias: Option<&ast::TableAlias>,
+    subquery: &ast::Query,
     scope: &TableScope,
     catalog: &dyn SqlCatalog,
+    functions: &FunctionRegistry,
+    temporal: crate::TemporalScope,
     body: impl FnOnce() -> Result<SqlPlan>,
 ) -> Result<SqlPlan> {
     let alias = alias.ok_or_else(|| SqlError::Unsupported {
@@ -144,8 +161,27 @@ fn derived_body_side(
         .table_by_ref(&name)
         .ok_or_else(|| SqlError::UnknownTable { name: name.clone() })?;
     let body = body()?;
+    let declared: Vec<String> = alias
+        .columns
+        .iter()
+        .map(|column| crate::reserved::check_ast_identifier(&column.name))
+        .collect::<Result<_>>()?;
+    let output = if declared.is_empty() {
+        Vec::new()
+    } else {
+        crate::resolver::derived::infer_subquery_relation_and_star(
+            catalog,
+            &name,
+            subquery,
+            Some(&body),
+            functions,
+            temporal,
+        )?
+        .1
+    };
+    let body = body_under_column_list(body, &name, &output, &declared)?;
     Ok(SqlPlan::Cte(CtePlan {
-        definitions: vec![(name.clone(), rekey_join_output(body))],
+        definitions: vec![(name.clone(), body)],
         outer: Box::new(SqlPlan::Scan {
             collection: name.clone(),
             alias: Some(name),

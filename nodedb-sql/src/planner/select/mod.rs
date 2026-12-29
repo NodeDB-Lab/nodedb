@@ -39,7 +39,7 @@ mod where_type;
 mod window_placement;
 
 pub(crate) use cte_catalog::CteCatalog;
-pub(crate) use derived_output::rekey_join_output;
+pub(crate) use derived_output::{body_under_column_list, rekey_join_output};
 pub(crate) use entry::plan_nested_arm;
 pub use entry::{plan_query, plan_statement_query};
 pub(crate) use grouped_scalars::{GroupedScalars, plan_grouped_scalars};
