@@ -30,6 +30,15 @@ pub(crate) fn select_output_aliases(items: &[ast::SelectItem]) -> Vec<String> {
         .collect()
 }
 
+/// Output names visible to `ORDER BY`: explicit `AS` aliases plus the
+/// synthetic names attached to unaliased SELECT items holding scalar
+/// subqueries.
+pub(super) fn order_by_output_names(items: &[ast::SelectItem]) -> Vec<String> {
+    let mut names = select_output_aliases(items);
+    names.extend(crate::planner::subquery::unnamed_scalar_output_names(items));
+    names
+}
+
 /// Resolve a possibly-aliased ORDER BY expression against the SELECT list.
 ///
 /// Returns the expression to inspect for search-trigger detection plus the
