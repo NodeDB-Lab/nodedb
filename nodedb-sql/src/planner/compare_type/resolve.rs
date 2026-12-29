@@ -28,7 +28,9 @@ use crate::error::{Result, SqlError};
 use crate::resolver::ColumnScope;
 use crate::types::{BinaryOp, ColumnInfo, SqlDataType, SqlExpr, SqlValue};
 
-use super::operand_type::{CompareClass, OperandType, PgType, column_type, operand_type};
+use super::operand_type::{
+    CompareClass, OperandType, PgType, column_type, operand_type, widen_pg_type,
+};
 use crate::planner::fold_value::ndb_to_sql_value;
 
 /// Type every comparison in `expr`, in place.
@@ -86,10 +88,10 @@ pub fn type_comparisons(expr: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<(
                     resolve_pair("=", operand, when, scope)?;
                 }
             }
-            match else_expr.as_deref_mut() {
-                Some(else_expr) => type_comparisons(else_expr, scope),
-                None => Ok(()),
+            if let Some(else_expr) = else_expr.as_deref_mut() {
+                type_comparisons(else_expr, scope)?;
             }
+            type_case_results(when_then, else_expr.as_deref_mut(), scope)
         }
         SqlExpr::UnaryOp { expr: inner, .. }
         | SqlExpr::Cast { expr: inner, .. }
@@ -232,6 +234,73 @@ pub(super) fn type_nullif_pair(
         false,
         super::function_call::function_arg_type,
     )
+}
+
+/// Harmonize untyped string literals in `GREATEST`, `LEAST`, and `COALESCE`
+/// against the common widened type of their typed arguments.
+pub(super) fn type_common_exprs(exprs: &mut [SqlExpr], scope: &ColumnScope<'_>) -> Result<()> {
+    let Some(target) = common_branch_target(exprs.iter(), scope) else {
+        return Ok(());
+    };
+    for expr in exprs {
+        if matches!(expr, SqlExpr::Literal(SqlValue::String(_))) {
+            coerce_untyped(expr, target, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Harmonize untyped string literals across `CASE` `THEN` and `ELSE` branches
+/// against the common widened type of the typed result branches.
+fn type_case_results(
+    when_then: &mut [(SqlExpr, SqlExpr)],
+    else_expr: Option<&mut SqlExpr>,
+    scope: &ColumnScope<'_>,
+) -> Result<()> {
+    let target = {
+        let iter = when_then
+            .iter()
+            .map(|(_, then)| then)
+            .chain(else_expr.as_deref());
+        common_branch_target(iter, scope)
+    };
+    let Some(target) = target else {
+        return Ok(());
+    };
+    for (_, then) in when_then.iter_mut() {
+        if matches!(then, SqlExpr::Literal(SqlValue::String(_))) {
+            coerce_untyped(then, target, false)?;
+        }
+    }
+    if let Some(else_expr) = else_expr
+        && matches!(else_expr, SqlExpr::Literal(SqlValue::String(_)))
+    {
+        coerce_untyped(else_expr, target, false)?;
+    }
+    Ok(())
+}
+
+/// The common widened [`PgType`] shared by every typed expression in `exprs`.
+/// Returns `None` when no expression has a known type or when typed
+/// expressions belong to incompatible families.
+fn common_branch_target<'a>(
+    exprs: impl Iterator<Item = &'a SqlExpr>,
+    scope: &ColumnScope<'_>,
+) -> Option<PgType> {
+    let mut shared: Option<PgType> = None;
+    for expr in exprs {
+        if matches!(expr, SqlExpr::Literal(SqlValue::Null)) {
+            continue;
+        }
+        let OperandType::Typed(pg) = super::function_call::function_arg_type(expr, scope) else {
+            continue;
+        };
+        shared = match shared {
+            None => Some(pg),
+            Some(acc) => Some(widen_pg_type(acc, pg)?),
+        };
+    }
+    shared
 }
 
 fn resolve_pair_with_pk(
@@ -806,5 +875,103 @@ mod tests {
             typed(non_array),
             Err(SqlError::DatatypeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn greatest_least_coalesce_nullif_and_case_coerce_text_literal_to_timestamp() {
+        let jan1 = NdbDateTime::from_micros(1_704_067_200_000_000);
+        let is_jan1 =
+            |e: &SqlExpr| matches!(e, SqlExpr::Literal(v) if *v == SqlValue::Timestamp(jan1));
+        for name in ["greatest", "least", "coalesce", "nullif"] {
+            let expr = SqlExpr::Function {
+                name: name.into(),
+                args: vec![*col("at"), *lit(SqlValue::String("2024-01-01".into()))],
+                distinct: false,
+            };
+            let resolved = typed(expr).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let SqlExpr::Function { args, .. } = resolved else {
+                panic!("expected Function");
+            };
+            assert!(
+                is_jan1(&args[1]),
+                "{name}(at, '2024-01-01') must coerce literal to Timestamp, got {:?}",
+                args[1]
+            );
+
+            let reversed = SqlExpr::Function {
+                name: name.into(),
+                args: vec![*lit(SqlValue::String("2024-01-01".into())), *col("at")],
+                distinct: false,
+            };
+            let resolved_rev = typed(reversed).unwrap_or_else(|e| panic!("{name} rev: {e:?}"));
+            let SqlExpr::Function { args, .. } = resolved_rev else {
+                panic!("expected Function");
+            };
+            assert!(
+                is_jan1(&args[0]),
+                "{name}('2024-01-01', at) must coerce literal to Timestamp, got {:?}",
+                args[0]
+            );
+
+            let bad = SqlExpr::Function {
+                name: name.into(),
+                args: vec![*col("at"), *lit(SqlValue::String("not-a-timestamp".into()))],
+                distinct: false,
+            };
+            assert!(
+                matches!(typed(bad), Err(SqlError::InvalidDatetimeFormat { .. })),
+                "{name}(at, 'not-a-timestamp') must fail with InvalidDatetimeFormat"
+            );
+        }
+
+        // CASE with TIMESTAMP THEN and text literal ELSE (and reversed).
+        let case_else = SqlExpr::Case {
+            operand: None,
+            when_then: vec![(*col("flag"), *col("at"))],
+            else_expr: Some(lit(SqlValue::String("2024-01-01".into()))),
+        };
+        let SqlExpr::Case { else_expr, .. } = typed(case_else).expect("case coerces else") else {
+            panic!("expected Case");
+        };
+        assert!(
+            else_expr.as_deref().is_some_and(is_jan1),
+            "CASE else must coerce to Timestamp, got {else_expr:?}"
+        );
+
+        let case_then = SqlExpr::Case {
+            operand: None,
+            when_then: vec![(*col("flag"), *lit(SqlValue::String("2024-01-01".into())))],
+            else_expr: Some(col("at")),
+        };
+        let SqlExpr::Case { when_then, .. } = typed(case_then).expect("case coerces then") else {
+            panic!("expected Case");
+        };
+        assert!(
+            is_jan1(&when_then[0].1),
+            "CASE then must coerce to Timestamp, got {:?}",
+            when_then[0].1
+        );
+
+        // Nested greatest(coalesce(at, '2024-01-01'), '2024-01-01') propagates TIMESTAMP.
+        let nested = SqlExpr::Function {
+            name: "greatest".into(),
+            args: vec![
+                SqlExpr::Function {
+                    name: "coalesce".into(),
+                    args: vec![*col("at"), *lit(SqlValue::String("2024-01-01".into()))],
+                    distinct: false,
+                },
+                *lit(SqlValue::String("2024-01-01".into())),
+            ],
+            distinct: false,
+        };
+        let SqlExpr::Function { args, .. } = typed(nested).expect("nested coerces") else {
+            panic!("expected Function");
+        };
+        assert!(
+            is_jan1(&args[1]),
+            "nested greatest must coerce to Timestamp, got {:?}",
+            args[1]
+        );
     }
 }
