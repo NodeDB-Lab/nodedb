@@ -621,6 +621,7 @@ mod sql_join_derived_table;
 mod sql_join_match_rule;
 mod sql_join_row_level_security;
 mod sql_join_unqualified_columns;
+mod sql_join_using_bare_column;
 mod sql_json_path_ops;
 mod sql_keyword_column_names_453;
 mod sql_lateral;

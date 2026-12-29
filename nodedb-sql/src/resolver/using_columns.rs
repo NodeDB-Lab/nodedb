@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Coalesced column tracking for `JOIN ... USING (...)`.
+//!
+//! Standard SQL coalesces the two input columns named by `USING (k)` into a
+//! single unqualified output column `k`. Recording participating relations on
+//! [`TableScope`] lets bare references (`SELECT k`, `WHERE k = ...`,
+//! `GROUP BY k`, `ORDER BY k`) resolve without ambiguity while still rejecting
+//! ambiguity when an unrelated table outside the `USING` chain also defines `k`.
+
+use sqlparser::ast;
+
+use crate::error::Result;
+use crate::parser::normalize::normalize_object_name_checked;
+use crate::resolver::column_naming::ColumnNaming;
+use crate::resolver::columns::{ResolvedTable, TableScope};
+
+/// Metadata for a column coalesced by one or more `JOIN ... USING` clauses.
+#[derive(Debug, Clone)]
+pub(crate) struct UsingBinding {
+    /// Relation reference keys whose `col` was coalesced by `USING`.
+    participants: Vec<String>,
+    /// Canonical relation key used for single-side reads (`INNER`, `LEFT`, `RIGHT`).
+    canonical: String,
+    /// When a `FULL OUTER JOIN ... USING` participates, every side whose
+    /// `qualifier.col` must be passed to `COALESCE(...)`.
+    coalesce_sides: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+enum UsingMode {
+    Left,
+    Right,
+    FullOuter,
+}
+
+fn join_using_clause(op: &ast::JoinOperator) -> Option<(&[ast::ObjectName], UsingMode)> {
+    match op {
+        ast::JoinOperator::Join(ast::JoinConstraint::Using(cols))
+        | ast::JoinOperator::Inner(ast::JoinConstraint::Using(cols))
+        | ast::JoinOperator::Left(ast::JoinConstraint::Using(cols))
+        | ast::JoinOperator::LeftOuter(ast::JoinConstraint::Using(cols)) => {
+            Some((cols, UsingMode::Left))
+        }
+        ast::JoinOperator::Right(ast::JoinConstraint::Using(cols))
+        | ast::JoinOperator::RightOuter(ast::JoinConstraint::Using(cols)) => {
+            Some((cols, UsingMode::Right))
+        }
+        ast::JoinOperator::FullOuter(ast::JoinConstraint::Using(cols)) => {
+            Some((cols, UsingMode::FullOuter))
+        }
+        _ => None,
+    }
+}
+
+impl TableScope {
+    /// Record any `JOIN ... USING (...)` column bindings introduced by `op`
+    /// between `left_keys` and `right_keys`.
+    pub(super) fn record_using_from_join(
+        &mut self,
+        left_keys: &[String],
+        right_keys: &[String],
+        op: &ast::JoinOperator,
+    ) -> Result<()> {
+        let Some((cols, mode)) = join_using_clause(op) else {
+            return Ok(());
+        };
+        for col_obj in cols {
+            let col = normalize_object_name_checked(col_obj)?;
+            let left_owner = self.find_using_side_owner(left_keys, &col);
+            let right_owner = self.find_using_side_owner(right_keys, &col);
+            let (Some(left_key), Some(right_key)) = (left_owner, right_owner) else {
+                continue;
+            };
+            let entry = self
+                .using_columns
+                .entry(col)
+                .or_insert_with(|| UsingBinding {
+                    participants: vec![left_key.clone()],
+                    canonical: left_key.clone(),
+                    coalesce_sides: None,
+                });
+            if !entry.participants.contains(&left_key) {
+                entry.participants.push(left_key.clone());
+            }
+            if !entry.participants.contains(&right_key) {
+                entry.participants.push(right_key.clone());
+            }
+            match mode {
+                UsingMode::Left => {}
+                UsingMode::Right => {
+                    entry.canonical = right_key;
+                    entry.coalesce_sides = None;
+                }
+                UsingMode::FullOuter => {
+                    let sides = entry
+                        .coalesce_sides
+                        .get_or_insert_with(|| vec![entry.canonical.clone()]);
+                    if !sides.contains(&right_key) {
+                        sides.push(right_key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find_using_side_owner(&self, keys: &[String], col: &str) -> Option<String> {
+        if let Some(existing) = self.using_columns.get(col)
+            && keys.iter().any(|k| k == &existing.canonical)
+        {
+            return Some(existing.canonical.clone());
+        }
+        let mut declared = keys.iter().filter(|k| {
+            self.tables
+                .get(*k)
+                .is_some_and(|t| t.info.columns.iter().any(|c| c.name == col))
+        });
+        if let Some(first) = declared.next() {
+            if declared.next().is_none() {
+                return Some(first.clone());
+            }
+            return None;
+        }
+        let mut accepting = keys.iter().filter(|k| {
+            self.tables
+                .get(*k)
+                .is_some_and(|t| self.table_accepts_column(t, col))
+        });
+        let first = accepting.next()?;
+        accepting.next().is_none().then(|| first.clone())
+    }
+
+    /// Resolve a bare `col` that matched multiple relations when all of them
+    /// participate in a `JOIN ... USING` binding for `col`.
+    pub(super) fn resolve_using_bare(
+        &self,
+        col: &str,
+        candidates: &[&ResolvedTable],
+    ) -> Option<&ResolvedTable> {
+        let binding = self.using_columns.get(col)?;
+        if candidates.iter().any(|t| {
+            !binding.participants.iter().any(|p| p == t.ref_name())
+                || Self::is_ambiguous_in_table(t, col)
+        }) {
+            return None;
+        }
+        self.tables.get(&binding.canonical)
+    }
+
+    /// For a bare reference to a `FULL OUTER JOIN ... USING` column over a
+    /// join's merged rows, return the row qualifiers to pass to `COALESCE`.
+    pub(crate) fn using_coalesce_qualifiers(&self, col: &str) -> Option<Vec<String>> {
+        if self.column_naming() != ColumnNaming::JoinRow
+            || self.has_output_name(col)
+            || self.resolve_bare(col).is_err()
+        {
+            return None;
+        }
+        let binding = self.using_columns.get(col)?;
+        let sides = binding.coalesce_sides.as_ref()?;
+        let qualifiers: Vec<String> = sides
+            .iter()
+            .filter_map(|key| {
+                self.tables
+                    .get(key)
+                    .and_then(|t| t.row_qualifier().map(str::to_owned))
+            })
+            .collect();
+        (qualifiers.len() >= 2).then_some(qualifiers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::DatabaseId;
+
+    use crate::error::SqlError;
+    use crate::types::{
+        CollectionInfo, ColumnInfo, EngineType, SqlCatalog, SqlCatalogError, SqlDataType, SqlExpr,
+        SqlPlan,
+    };
+
+    struct JoinCatalog;
+
+    fn col(name: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            data_type: SqlDataType::Int64,
+            nullable: true,
+            is_primary_key: name == "id",
+            default: None,
+            raw_type: None,
+            int_width: None,
+            float_width: None,
+        }
+    }
+
+    fn tbl(name: &str, cols: &[&str]) -> CollectionInfo {
+        CollectionInfo {
+            name: name.into(),
+            engine: EngineType::DocumentStrict,
+            columns: cols.iter().map(|c| col(c)).collect(),
+            primary_key: Some("id".into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: false,
+            text_indexes: None,
+            vector_indexes: None,
+        }
+    }
+
+    impl SqlCatalog for JoinCatalog {
+        fn get_collection(
+            &self,
+            _database_id: DatabaseId,
+            name: &str,
+        ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+            match name {
+                "a" => Ok(Some(tbl("a", &["id", "v"]))),
+                "b" => Ok(Some(tbl("b", &["id", "w"]))),
+                "c" => Ok(Some(tbl("c", &["id", "z"]))),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[test]
+    fn join_using_allows_bare_column_in_select_where_group_and_order_by() {
+        for sql in [
+            "SELECT id, v, w FROM a JOIN b USING (id) ORDER BY id",
+            "SELECT id, v, w FROM a LEFT JOIN b USING (id) WHERE id > 0 ORDER BY id",
+            "SELECT id, v, w FROM a RIGHT JOIN b USING (id) ORDER BY id",
+            "SELECT id, v, w FROM a FULL OUTER JOIN b USING (id) ORDER BY id",
+            "SELECT id, count(*) FROM a JOIN b USING (id) GROUP BY id ORDER BY id",
+            "SELECT id, v, w, z FROM a JOIN b USING (id) JOIN c USING (id) ORDER BY id",
+        ] {
+            crate::plan_sql(sql, &JoinCatalog)
+                .unwrap_or_else(|err| panic!("USING query failed `{sql}`: {err:?}"));
+        }
+    }
+
+    #[test]
+    fn full_outer_join_using_coalesces_bare_key_in_order_by() {
+        let plans = crate::plan_sql(
+            "SELECT id, v, w FROM a FULL OUTER JOIN b USING (id) ORDER BY id",
+            &JoinCatalog,
+        )
+        .expect("full outer using plans");
+        let SqlPlan::Subquery { sort_keys, .. } = &plans[0] else {
+            panic!("expected Subquery tail, got {:?}", plans[0]);
+        };
+        assert!(
+            matches!(
+                &sort_keys[0].expr,
+                SqlExpr::Function { name, args, .. } if name == "coalesce" && args.len() == 2
+            ),
+            "expected COALESCE(a.id, b.id) sort key, got {:?}",
+            sort_keys[0].expr
+        );
+    }
+
+    #[test]
+    fn unrelated_third_table_with_same_column_stays_ambiguous() {
+        let err = crate::plan_sql(
+            "SELECT id FROM a JOIN b USING (id) JOIN c ON c.z = b.w ORDER BY id",
+            &JoinCatalog,
+        )
+        .expect_err("unrelated c.id must still be ambiguous");
+        assert!(
+            matches!(err, SqlError::AmbiguousColumn { ref column } if column == "id"),
+            "expected AmbiguousColumn(id), got {err:?}"
+        );
+    }
+}

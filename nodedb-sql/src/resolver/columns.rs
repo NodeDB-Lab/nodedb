@@ -86,6 +86,8 @@ pub struct TableScope {
     /// How a column reference to one of this scope's relations names its
     /// field. A scope nested inside this one never inherits it.
     column_naming: ColumnNaming,
+    /// Columns coalesced by `JOIN ... USING (...)` in this FROM clause.
+    pub(super) using_columns: HashMap<String, crate::resolver::using_columns::UsingBinding>,
 }
 
 impl TableScope {
@@ -117,6 +119,14 @@ impl TableScope {
         Ok(())
     }
 
+    pub(super) fn table_accepts_column(&self, table: &ResolvedTable, column: &str) -> bool {
+        self.column_exists(table, column)
+    }
+
+    pub(super) fn has_output_name(&self, column: &str) -> bool {
+        self.output_names.iter().any(|n| n == column)
+    }
+
     fn column_exists(&self, table: &ResolvedTable, column: &str) -> bool {
         if table.info.open_schema {
             return true;
@@ -141,7 +151,7 @@ impl TableScope {
         table.info.columns.iter().any(|c| c.name == column)
     }
 
-    fn is_ambiguous_in_table(table: &ResolvedTable, column: &str) -> bool {
+    pub(super) fn is_ambiguous_in_table(table: &ResolvedTable, column: &str) -> bool {
         table
             .info
             .columns
@@ -333,6 +343,9 @@ impl TableScope {
             &[table] => return Ok(BareColumn::Relation(table)),
             [] => {}
             _ => {
+                if let Some(table) = self.resolve_using_bare(col, &declared) {
+                    return Ok(BareColumn::Relation(table));
+                }
                 return Err(SqlError::AmbiguousColumn {
                     column: col.to_string(),
                 });
@@ -356,9 +369,14 @@ impl TableScope {
                     column: col.to_string(),
                 }),
             },
-            _ => Err(SqlError::AmbiguousColumn {
-                column: col.to_string(),
-            }),
+            _ => {
+                if let Some(table) = self.resolve_using_bare(col, &accepting) {
+                    return Ok(BareColumn::Relation(table));
+                }
+                Err(SqlError::AmbiguousColumn {
+                    column: col.to_string(),
+                })
+            }
         }
     }
 
@@ -509,17 +527,40 @@ impl TableScope {
     ) -> Result<Self> {
         let mut scope = Self::new();
         let from_names = crate::resolver::derived::from_relation_names(from);
-        let factors = from.iter().flat_map(|twj| {
-            std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
-        });
-        for factor in factors {
-            scope
-                .resolve_table_factor(catalog, functions, temporal, factor)
-                .map_err(|e| {
-                    crate::resolver::derived::refuse_correlated_derived(e, factor, &from_names)
-                })?;
+        for twj in from {
+            scope.resolve_table_with_joins(catalog, functions, temporal, twj, &from_names)?;
         }
         Ok(scope)
+    }
+
+    fn resolve_table_with_joins(
+        &mut self,
+        catalog: &dyn SqlCatalog,
+        functions: &FunctionRegistry,
+        temporal: TemporalScope,
+        twj: &sqlparser::ast::TableWithJoins,
+        from_names: &[String],
+    ) -> Result<()> {
+        let chain_start = self.order.len();
+        self.resolve_table_factor(catalog, functions, temporal, &twj.relation)
+            .map_err(|e| {
+                crate::resolver::derived::refuse_correlated_derived(e, &twj.relation, from_names)
+            })?;
+        for join in &twj.joins {
+            let before_right = self.order.len();
+            self.resolve_table_factor(catalog, functions, temporal, &join.relation)
+                .map_err(|e| {
+                    crate::resolver::derived::refuse_correlated_derived(
+                        e,
+                        &join.relation,
+                        from_names,
+                    )
+                })?;
+            let left_keys = self.order[chain_start..before_right].to_vec();
+            let right_keys = self.order[before_right..].to_vec();
+            self.record_using_from_join(&left_keys, &right_keys, &join.join_operator)?;
+        }
+        Ok(())
     }
 
     fn resolve_table_factor(
@@ -542,10 +583,7 @@ impl TableScope {
             table_with_joins, ..
         } = factor
         {
-            self.resolve_table_factor(catalog, functions, temporal, &table_with_joins.relation)?;
-            for join in &table_with_joins.joins {
-                self.resolve_table_factor(catalog, functions, temporal, &join.relation)?;
-            }
+            self.resolve_table_with_joins(catalog, functions, temporal, table_with_joins, &[])?;
             return Ok(());
         }
         // Derived subquery, LATERAL or not: register the alias as the relation

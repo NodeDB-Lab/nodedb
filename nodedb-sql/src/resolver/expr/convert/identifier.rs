@@ -49,6 +49,19 @@ pub(super) fn convert_identifier(ident: &Ident, scope: &ColumnScope<'_>) -> Resu
             distinct: false,
         });
     }
+    if let Some(qualifiers) = scope.using_coalesce_qualifiers(&name) {
+        return Ok(SqlExpr::Function {
+            name: "coalesce".into(),
+            args: qualifiers
+                .into_iter()
+                .map(|table| SqlExpr::Column {
+                    table: Some(table),
+                    name: name.clone(),
+                })
+                .collect(),
+            distinct: false,
+        });
+    }
     let table = scope.column_qualifier(None, &name)?;
     Ok(SqlExpr::Column { table, name })
 }

@@ -121,4 +121,12 @@ impl ColumnScope<'_> {
             Self::Relations(scope) => scope.has_declared_or_output_column(column),
         }
     }
+
+    /// Qualifiers to coalesce for a bare reference to a `FULL OUTER JOIN ... USING` column.
+    pub fn using_coalesce_qualifiers(&self, column: &str) -> Option<Vec<String>> {
+        match self {
+            Self::Unchecked => None,
+            Self::Relations(scope) => scope.using_coalesce_qualifiers(column),
+        }
+    }
 }
