@@ -97,19 +97,24 @@ pub(super) fn target_scope(table_name: &str, info: &CollectionInfo) -> Result<Ta
     Ok(scope)
 }
 
-/// Normalize an INSERT column list and reject a name the target does not have.
+/// Normalize an INSERT column list and reject unknown or duplicate names.
 pub(super) fn insert_columns(
     columns: &[ast::ObjectName],
     scope: &TableScope,
 ) -> Result<Vec<String>> {
-    columns
-        .iter()
-        .map(|c| {
-            let col = normalize_insert_column(c)?;
-            scope.check_write_name(&col)?;
-            Ok(col)
-        })
-        .collect()
+    let mut seen = std::collections::HashSet::with_capacity(columns.len());
+    let mut out = Vec::with_capacity(columns.len());
+    for c in columns {
+        let col = normalize_insert_column(c)?;
+        scope.check_write_name(&col)?;
+        if !seen.insert(col.clone()) {
+            return Err(SqlError::DuplicateColumn {
+                detail: format!("column \"{col}\" specified more than once"),
+            });
+        }
+        out.push(col);
+    }
+    Ok(out)
 }
 
 /// Classification of an `ON CONFLICT` clause attached to an INSERT.
@@ -159,6 +164,7 @@ pub(super) fn classify_on_conflict(
                 });
             }
             check_conflict_target(oc.conflict_target.as_ref(), columns, primary_key)?;
+            let mut seen = std::collections::HashSet::with_capacity(do_update.assignments.len());
             let mut pairs = Vec::with_capacity(do_update.assignments.len());
             let mut volatile = false;
             for a in &do_update.assignments {
@@ -171,6 +177,11 @@ pub(super) fn classify_on_conflict(
                     }
                 };
                 scope.check_write_name(&name)?;
+                if !seen.insert(name.clone()) {
+                    return Err(SqlError::Parse {
+                        detail: format!("multiple assignments to same column \"{name}\""),
+                    });
+                }
                 let (expr, col_volatile) = if is_default_keyword(&a.value) {
                     resolve_assignment_default(&name, columns, catalog)?
                 } else {
@@ -423,5 +434,74 @@ mod tests {
             ),
             Err(SqlError::FeatureNotSupported { .. })
         ));
+    }
+
+    #[test]
+    fn duplicate_columns_in_insert_update_on_conflict_and_merge_are_rejected() {
+        use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlDataType};
+        use crate::valid_time::test_catalog::{Catalog, plan};
+
+        let make_col = |name: &str, pk: bool| ColumnInfo {
+            name: name.to_string(),
+            data_type: SqlDataType::Int64,
+            nullable: !pk,
+            is_primary_key: pk,
+            default: None,
+            raw_type: None,
+            int_width: None,
+            float_width: None,
+        };
+        let tbl = |name: &str| CollectionInfo {
+            name: name.into(),
+            engine: EngineType::DocumentStrict,
+            columns: vec![make_col("id", true), make_col("a", false)],
+            primary_key: Some("id".into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: false,
+            text_indexes: None,
+            vector_indexes: None,
+        };
+        let cat = Catalog(vec![tbl("t"), tbl("s")]);
+
+        for (sql, is_dup_col, expected) in [
+            (
+                "INSERT INTO t (id, a, a) VALUES (1, 2, 3)",
+                true,
+                "specified more than once",
+            ),
+            (
+                "UPDATE t SET a = 1, a = 2 WHERE id = 1",
+                false,
+                "multiple assignments to same column",
+            ),
+            (
+                "INSERT INTO t (id, a) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = 1, a = 2",
+                false,
+                "multiple assignments to same column",
+            ),
+            (
+                "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1, a = 2",
+                false,
+                "multiple assignments to same column",
+            ),
+            (
+                "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, a, a) VALUES (s.id, s.a, s.a)",
+                true,
+                "specified more than once",
+            ),
+        ] {
+            let err = plan(sql, &cat).expect_err(sql);
+            let ok = if is_dup_col {
+                matches!(err, SqlError::DuplicateColumn { ref detail } if detail.contains(expected))
+            } else {
+                matches!(err, SqlError::Parse { ref detail } if detail.contains(expected))
+            };
+            assert!(ok, "{sql}: got {err:?}");
+        }
     }
 }

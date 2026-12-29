@@ -112,6 +112,13 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::AggregateInClause { clause } => {
             crate::Error::AggregateInClause { clause }
         }
+        nodedb_sql::SqlError::DuplicateColumn { detail } => {
+            crate::control::server::shared::ddl::DdlError::new(
+                nodedb_types::error::sqlstate::DUPLICATE_COLUMN,
+                detail,
+            )
+            .into()
+        }
         nodedb_sql::SqlError::WindowingError { detail } => {
             crate::control::server::shared::ddl::DdlError::new(
                 nodedb_types::error::sqlstate::WINDOWING_ERROR,

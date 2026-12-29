@@ -574,6 +574,7 @@ mod sql_division_by_zero;
 mod sql_division_by_zero_composite;
 mod sql_dml_affected_counts;
 mod sql_drop_collection;
+mod sql_duplicate_columns_rejected;
 mod sql_from_less_select;
 mod sql_fts_negation;
 mod sql_fts_strict;
