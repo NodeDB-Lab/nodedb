@@ -15,6 +15,7 @@
 //! Control-Plane RPC I/O only — no storage I/O, no io_uring, no Data-Plane
 //! access from this module.
 
+pub mod coerce;
 pub mod cross_shard;
 pub mod extract;
 pub mod index;

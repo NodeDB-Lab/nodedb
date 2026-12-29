@@ -23,6 +23,7 @@ use nodedb_physical::physical_plan::{
 };
 use nodedb_physical::physical_task::PhysicalTask;
 
+use super::coerce::SourceCoercer;
 use crate::control::state::SharedState;
 use crate::query::sum_target_is_co_resident;
 use crate::types::{DatabaseId, TenantId};
@@ -60,7 +61,7 @@ pub fn append_cross_shard_balance_tasks(
         };
         let Some(SettleableInsert {
             collection,
-            docs,
+            mut docs,
             resolved,
         }) = settleable_insert(op)?
         else {
@@ -77,6 +78,11 @@ pub fn append_cross_shard_balance_tasks(
         else {
             continue;
         };
+
+        let coercer = SourceCoercer::for_collection(state, tenant_id, database_id, collection)?;
+        for doc in &mut docs {
+            coercer.coerce_row(doc)?;
+        }
 
         let mut for_task = Vec::new();
         for binding in bindings.iter() {

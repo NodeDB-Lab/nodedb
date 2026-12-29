@@ -26,6 +26,7 @@ use nodedb_physical::physical_plan::{DocumentOp, MaterializedSumBinding, UpdateV
 use nodedb_types::Surrogate;
 use nodedb_types::id::TxnId;
 
+use super::coerce::SourceCoercer;
 use super::recon::{read_cut, recon_point_row_value};
 use super::resolve::lookup_join_value;
 use super::resolve_target::ResolvedTargets;
@@ -235,6 +236,7 @@ pub(super) async fn extend_with_stored_row(
     state: &SharedState,
     bindings: &Arc<Vec<MaterializedSumBinding>>,
     scope: &StoredRowScope<'_>,
+    coercer: &SourceCoercer,
     resolved: &mut ResolvedTargets,
     tenant_id: TenantId,
     database_id: DatabaseId,
@@ -257,6 +259,7 @@ pub(super) async fn extend_with_stored_row(
         images: images_of(
             scope,
             row.as_ref(),
+            coercer,
             &crate::control::crs_context::crs_context_for(state),
         )?,
         observed_at,
@@ -306,25 +309,37 @@ pub(super) async fn extend_with_stored_row(
     Ok(outcome)
 }
 
-/// The pre-/post-image pairs `scope` produces against `stored`.
+/// The pre-/post-image pairs `scope` produces against `stored`, with each
+/// post-image coerced under the source collection's declared schema so settled
+/// deltas match the values the Data Plane stores.
 ///
 /// One pair at most: a point write touches one row. An empty result is a write
 /// that rewrites nothing at all — an update or delete whose key matched no row.
 fn images_of(
     scope: &StoredRowScope<'_>,
     stored: Option<&nodedb_types::Value>,
+    coercer: &SourceCoercer,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Vec<(Option<nodedb_types::Value>, Option<nodedb_types::Value>)>> {
     let assigned = |old: &nodedb_types::Value| {
-        crate::query::apply_update_assignments_value(old, scope.updates, crs)
+        let mut post = crate::query::apply_update_assignments_value(old, scope.updates, crs)?;
+        coercer.coerce_row(&mut post)?;
+        Ok::<_, crate::Error>(post)
+    };
+    let coerced_body = |body: &[u8]| -> crate::Result<Option<nodedb_types::Value>> {
+        let Some(mut post) = decode_body(body) else {
+            return Ok(None);
+        };
+        coercer.coerce_row(&mut post)?;
+        Ok(Some(post))
     };
     Ok(match (&scope.post_image, stored) {
         (PostImage::Removed, Some(old)) => vec![(Some(old.clone()), None)],
         (PostImage::Assigned, Some(old)) => vec![(Some(old.clone()), Some(assigned(old)?))],
         (PostImage::Body(body), Some(old)) => {
-            vec![(Some(old.clone()), decode_body(body))]
+            vec![(Some(old.clone()), coerced_body(body)?)]
         }
-        (PostImage::Body(body), None) => vec![(None, decode_body(body))],
+        (PostImage::Body(body), None) => vec![(None, coerced_body(body)?)],
         (PostImage::BodyOrAssigned(body), Some(old)) => {
             // The CONFLICT branch. The submitted body is half of the answer —
             // it is what `EXCLUDED.col` resolves to, and it is what an upsert
@@ -335,17 +350,16 @@ fn images_of(
             // not carry.
             let submitted = decode_body(body)
                 .unwrap_or_else(|| nodedb_types::Value::Object(Default::default()));
-            vec![(
-                Some(old.clone()),
-                Some(crate::query::apply_conflict_assignments_value(
-                    old,
-                    &submitted,
-                    scope.updates,
-                    crs,
-                )?),
-            )]
+            let mut post = crate::query::apply_conflict_assignments_value(
+                old,
+                &submitted,
+                scope.updates,
+                crs,
+            )?;
+            coercer.coerce_row(&mut post)?;
+            vec![(Some(old.clone()), Some(post))]
         }
-        (PostImage::BodyOrAssigned(body), None) => vec![(None, decode_body(body))],
+        (PostImage::BodyOrAssigned(body), None) => vec![(None, coerced_body(body)?)],
         // Nothing stored and nothing submitted: the write rewrites no row.
         (PostImage::Removed | PostImage::Assigned, None) => Vec::new(),
     })

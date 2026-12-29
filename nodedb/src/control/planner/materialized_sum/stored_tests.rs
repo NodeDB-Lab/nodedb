@@ -202,6 +202,7 @@ fn an_upsert_conflict_branch_folds_the_submitted_body() {
     let images = images_of(
         &scope,
         Some(&stored),
+        &SourceCoercer::None,
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -222,6 +223,7 @@ fn an_upsert_without_conflict_assignments_merges_the_body() {
     let images = images_of(
         &scope,
         Some(&stored),
+        &SourceCoercer::None,
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -255,6 +257,7 @@ fn an_upsert_conflict_branch_can_move_the_join_key() {
     let images = images_of(
         &scope,
         Some(&stored),
+        &SourceCoercer::None,
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -279,7 +282,13 @@ fn an_upsert_onto_no_row_folds_the_body_as_an_insert() {
         vec![("amount".to_string(), excluded("amount"))],
     );
     let scope = stored_row_scope(&op, None).expect("an upsert names its stored row");
-    let images = images_of(&scope, None, &nodedb_crs::CrsContext::builtin_only()).expect("images");
+    let images = images_of(
+        &scope,
+        None,
+        &SourceCoercer::None,
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("images");
 
     assert_eq!(images.len(), 1);
     assert!(images[0].0.is_none(), "an insert has no pre-image");
@@ -310,6 +319,7 @@ fn a_put_onto_an_existing_row_folds_the_body_wholesale() {
     let images = images_of(
         &scope,
         Some(&stored),
+        &SourceCoercer::None,
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -363,11 +373,85 @@ fn decimal_assignment_expression_preserves_precision_on_stored_row() {
     let images = images_of(
         &scope,
         Some(&stored),
+        &SourceCoercer::None,
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
     assert_eq!(
         images[0].1.as_ref().and_then(|r| r.get("amount")),
         Some(&nodedb_types::Value::Decimal(expected))
+    );
+}
+
+#[test]
+fn point_update_and_upsert_coerce_post_image_to_declared_decimal_scale() {
+    use nodedb_physical::physical_plan::DeclaredColumn;
+    use rust_decimal::Decimal;
+    use std::collections::HashMap;
+    use std::str::FromStr;
+
+    let coercer = SourceCoercer::Declared(vec![
+        DeclaredColumn::from_declared("amount", "DECIMAL(12,2)").expect("declared decimal"),
+    ]);
+    let old_amount = Decimal::from_str("11.05").expect("decimal");
+    let factor = Decimal::from_str("1.10").expect("decimal");
+    let rounded = Decimal::from_str("12.16").expect("12.16");
+
+    let mut fields = HashMap::new();
+    fields.insert(
+        "account_id".to_string(),
+        nodedb_types::Value::String("acc-1".to_string()),
+    );
+    fields.insert(
+        "amount".to_string(),
+        nodedb_types::Value::Decimal(old_amount),
+    );
+    let stored = nodedb_types::Value::Object(fields);
+
+    let mul_expr = UpdateValue::Expr(nodedb_query::expr::SqlExpr::BinaryOp {
+        left: Box::new(nodedb_query::expr::SqlExpr::Column("amount".to_string())),
+        op: nodedb_query::expr::BinaryOp::Mul,
+        right: Box::new(nodedb_query::expr::SqlExpr::Literal(
+            nodedb_types::Value::Decimal(factor),
+        )),
+    });
+    let update_op = DocumentOp::PointUpdate {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        surrogate: Some(ROW),
+        pk_bytes: b"e1".to_vec(),
+        updates: vec![("amount".to_string(), mul_expr.clone())],
+        returning: None,
+        rls_filters: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        resolved_sum_targets: Vec::new(),
+        declared_primary_key: None,
+        valid_time: Default::default(),
+    };
+    let scope = stored_row_scope(&update_op, None).expect("scope");
+    let images = images_of(
+        &scope,
+        Some(&stored),
+        &coercer,
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("point update images");
+    assert_eq!(
+        images[0].1.as_ref().and_then(|r| r.get("amount")),
+        Some(&nodedb_types::Value::Decimal(rounded))
+    );
+
+    let upsert_op = upsert_with(body("acc-1", 11), vec![("amount".to_string(), mul_expr)]);
+    let upsert_scope = stored_row_scope(&upsert_op, None).expect("upsert scope");
+    let upsert_images = images_of(
+        &upsert_scope,
+        Some(&stored),
+        &coercer,
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("upsert conflict images");
+    assert_eq!(
+        upsert_images[0].1.as_ref().and_then(|r| r.get("amount")),
+        Some(&nodedb_types::Value::Decimal(rounded))
     );
 }

@@ -11,6 +11,7 @@ use nodedb_physical::physical_plan::{
 use nodedb_physical::physical_task::PhysicalTask;
 use nodedb_types::Surrogate;
 
+use super::coerce::SourceCoercer;
 use super::extract::join_value_from_body;
 use super::resolve_target::ResolvedTargets;
 use super::settle::{
@@ -130,6 +131,8 @@ pub async fn resolve_materialized_sum_targets(
             if stored.is_empty() {
                 (resolved.into_vec(), Vec::new())
             } else {
+                let coercer =
+                    SourceCoercer::for_collection(state, tenant_id, database_id, collection)?;
                 let mut images = Vec::with_capacity(stored.len());
                 for scope in &stored {
                     images.push(
@@ -137,6 +140,7 @@ pub async fn resolve_materialized_sum_targets(
                             state,
                             &bindings,
                             scope,
+                            &coercer,
                             &mut resolved,
                             tenant_id,
                             database_id,

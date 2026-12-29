@@ -19,6 +19,7 @@ use nodedb_physical::physical_plan::{
 };
 use nodedb_types::id::TxnId;
 
+use super::coerce::SourceCoercer;
 use super::recon::{read_cut, recon_scan_row_values};
 use super::resolve::{lookup_join_value, source_drives_bindings};
 use super::resolve_target::ResolvedTargets;
@@ -95,21 +96,15 @@ pub(super) async fn resolve_predicate_sum_targets(
         scope.filters.clone(),
     )
     .await?;
-    let mut resolved = resolve_scanned_rows(
-        state,
-        &bindings,
-        &scope.updates,
-        &rows,
-        tenant_id,
-        database_id,
-        trace_id,
-    )
-    .await?;
-
     // Folded from the SAME scan the resolution came from: a second scan will
-    // see a different snapshot, and two snapshots is two totals.
+    // see a different snapshot, and two snapshots is two totals. Each
+    // post-image passes the source collection's declared-type coercion first
+    // so both target resolution and settled deltas match the stored rows.
     let crs = crate::control::crs_context::crs_context_for(state);
-    let images = predicate_images(&scope, &rows, &crs)?;
+    let coercer = SourceCoercer::for_collection(state, tenant_id, database_id, &scope.collection)?;
+    let images = predicate_images(&scope, &rows, &coercer, &crs)?;
+    let mut resolved =
+        resolve_scanned_images(state, &bindings, &images, tenant_id, database_id, trace_id).await?;
     let input = SettleInput {
         source_collection: &scope.collection,
         images: &images,
@@ -131,53 +126,53 @@ pub(super) async fn resolve_predicate_sum_targets(
     Ok(Some(settlement))
 }
 
-/// The pre-/post-image pair each matched row produces.
+/// The pre-/post-image pair each matched row produces, with each post-image
+/// coerced to the source collection's declared column types.
 fn predicate_images(
     scope: &PredicateScope,
     rows: &[nodedb_types::Value],
+    coercer: &SourceCoercer,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Vec<(Option<nodedb_types::Value>, Option<nodedb_types::Value>)>> {
     let mut images = Vec::with_capacity(rows.len());
     for row in rows {
         images.push(match scope.effect {
             PredicateEffect::Remove => (Some(row.clone()), None),
-            PredicateEffect::Assign => (
-                Some(row.clone()),
-                Some(crate::query::apply_update_assignments_value(
-                    row,
-                    &scope.updates,
-                    crs,
-                )?),
-            ),
+            PredicateEffect::Assign => {
+                let mut post =
+                    crate::query::apply_update_assignments_value(row, &scope.updates, crs)?;
+                coercer.coerce_row(&mut post)?;
+                (Some(row.clone()), Some(post))
+            }
         });
     }
     Ok(images)
 }
 
-/// Resolve every join value the scanned rows need into its target row's
-/// surrogate.
+/// Resolve every join value the scanned pre-/post-images need into its target
+/// row's surrogate.
 ///
 /// One entry per DISTINCT `(target collection, join value)` PAIR, mirroring the
 /// body-driven resolution: a predicate matching many rows against one target
 /// resolves that target once, and two bindings that share a join column but
 /// name different targets each get their own entry.
-async fn resolve_scanned_rows(
+async fn resolve_scanned_images(
     state: &SharedState,
     bindings: &Arc<Vec<MaterializedSumBinding>>,
-    updates: &[(String, UpdateValue)],
-    rows: &[nodedb_types::Value],
+    images: &[(Option<nodedb_types::Value>, Option<nodedb_types::Value>)],
     tenant_id: TenantId,
     database_id: DatabaseId,
     trace_id: TraceId,
 ) -> crate::Result<Vec<ResolvedSumTarget>> {
+    let mut rows = Vec::with_capacity(images.len() * 2);
+    for (old, new) in images {
+        rows.extend(old.iter().cloned());
+        rows.extend(new.iter().cloned());
+    }
     let mut resolved = ResolvedTargets::new();
+    let crs = crate::control::crs_context::crs_context_for(state);
     for binding in bindings.iter() {
-        let join_values = crate::query::binding_join_keys_value(
-            binding,
-            updates,
-            rows,
-            &crate::control::crs_context::crs_context_for(state),
-        )?;
+        let join_values = crate::query::binding_join_keys_value(binding, &[], &rows, &crs)?;
         for join_value in join_values {
             resolved
                 .resolve(&binding.target_collection, join_value, async |v| {

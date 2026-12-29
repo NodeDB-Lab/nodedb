@@ -109,3 +109,125 @@ async fn decimal_update_keeps_materialized_sum_balance_schemaless() {
     let server = TestServer::start().await;
     check_decimal_updates(&server, "document_schemaless", "ms_dec_sl").await;
 }
+
+async fn check_decimal_rounding_matches_sum(server: &TestServer, engine: &str, prefix: &str) {
+    let target = format!("{prefix}_la");
+    let source = format!("{prefix}_lt");
+    let staging = format!("{prefix}_st");
+    run(
+        server,
+        &[
+            &format!(
+                "CREATE COLLECTION {target} (id TEXT PRIMARY KEY, owner TEXT) \
+                 WITH (engine='{engine}')"
+            ),
+            &format!("INSERT INTO {target} (id, owner) VALUES ('a1', 'x')"),
+            &format!(
+                "CREATE COLLECTION {source} (id TEXT PRIMARY KEY, acct TEXT, \
+                 amount DECIMAL(12,2)) WITH (engine='{engine}')"
+            ),
+            &format!(
+                "ALTER COLLECTION {target} ADD COLUMN balance DECIMAL(12,2) \
+                 MATERIALIZED_SUM SOURCE {source} ON {source}.acct = {target}.id \
+                 VALUE {source}.amount"
+            ),
+            &format!(
+                "INSERT INTO {source} (id, acct, amount) VALUES \
+                 ('p1', 'a1', 11.05), ('p2', 'a1', 11.05), ('p3', 'a1', 11.05)"
+            ),
+            // Predicate update: 11.05 * 1.10 = 12.1550 rounds to 12.16 per row (sum 36.48).
+            &format!("UPDATE {source} SET amount = amount * 1.10"),
+        ],
+    )
+    .await;
+
+    let rows = server
+        .query_rows(&format!(
+            "SELECT balance, (SELECT sum(amount) FROM {source}) AS real FROM {target}"
+        ))
+        .await
+        .expect("balance after predicate update");
+    assert_eq!(rows, vec![vec!["36.48", "36.48"]]);
+
+    // Insert rounding: 0.005 rounds to 0.01 (sum 36.49).
+    run(
+        server,
+        &[&format!(
+            "INSERT INTO {source} (id, acct, amount) VALUES ('p4', 'a1', 0.005)"
+        )],
+    )
+    .await;
+    let after_insert = server
+        .query_rows(&format!(
+            "SELECT balance, (SELECT sum(amount) FROM {source}) AS real FROM {target}"
+        ))
+        .await
+        .expect("balance after rounding insert");
+    assert_eq!(after_insert, vec![vec!["36.49", "36.49"]]);
+
+    // Point update rounding: 12.16 * 1.10 = 13.3760 rounds to 13.38 (+1.22 -> 37.71).
+    run(
+        server,
+        &[&format!(
+            "UPDATE {source} SET amount = amount * 1.10 WHERE id = 'p1'"
+        )],
+    )
+    .await;
+    let after_point = server
+        .query_rows(&format!(
+            "SELECT balance, (SELECT sum(amount) FROM {source}) AS real FROM {target}"
+        ))
+        .await
+        .expect("balance after point update");
+    assert_eq!(after_point, vec![vec!["37.71", "37.71"]]);
+
+    // ON CONFLICT DO UPDATE rounding: 12.16 * 1.10 = 13.3760 -> 13.38 (+1.22 -> 38.93).
+    run(
+        server,
+        &[&format!(
+            "INSERT INTO {source} (id, acct, amount) VALUES ('p2', 'a1', 0.00) \
+             ON CONFLICT (id) DO UPDATE SET amount = amount * 1.10"
+        )],
+    )
+    .await;
+    let after_upsert = server
+        .query_rows(&format!(
+            "SELECT balance, (SELECT sum(amount) FROM {source}) AS real FROM {target}"
+        ))
+        .await
+        .expect("balance after upsert rounding");
+    assert_eq!(after_upsert, vec![vec!["38.93", "38.93"]]);
+
+    // MERGE rounding: 12.16 * 1.10 = 13.3760 -> 13.38 (+1.22 -> 40.15).
+    run(
+        server,
+        &[
+            &format!("CREATE COLLECTION {staging} (id TEXT PRIMARY KEY) WITH (engine='{engine}')"),
+            &format!("INSERT INTO {staging} (id) VALUES ('p3')"),
+            &format!(
+                "MERGE INTO {source} AS dst USING {staging} AS src ON dst.id = src.id \
+                 WHEN MATCHED THEN UPDATE SET amount = dst.amount * 1.10"
+            ),
+        ],
+    )
+    .await;
+    let after_merge = server
+        .query_rows(&format!(
+            "SELECT balance, (SELECT sum(amount) FROM {source}) AS real FROM {target}"
+        ))
+        .await
+        .expect("balance after merge rounding");
+    assert_eq!(after_merge, vec![vec!["40.15", "40.15"]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decimal_rounding_matches_sum_strict() {
+    let server = TestServer::start().await;
+    check_decimal_rounding_matches_sum(&server, "document_strict", "ms_rnd_st").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decimal_rounding_matches_sum_schemaless() {
+    let server = TestServer::start().await;
+    check_decimal_rounding_matches_sum(&server, "document_schemaless", "ms_rnd_sl").await;
+}

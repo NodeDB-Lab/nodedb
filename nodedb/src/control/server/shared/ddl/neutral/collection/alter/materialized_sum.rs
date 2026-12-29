@@ -167,24 +167,25 @@ pub(super) fn bound_collections(
     Ok([target, source])
 }
 
-/// Append the declared total column to a strict target's schema, in place.
+/// Record the declared total column on the target collection, in place.
 ///
-/// A schemaless target carries no column list to append to, and its writes
-/// accept any field, so it needs no declaration. A strict target does: its
-/// encoder rejects fields the schema does not carry, and the maintenance write
-/// is an ordinary document write through that encoder.
-///
-/// Mirrors `ALTER ... ADD COLUMN`'s multi-version add — `added_at_version`
-/// stamp plus `schema.version` bump — so rows written before this statement
-/// keep reading back at their own version, and records the *declared* type
-/// alongside the resolved one so the column reports the same width on the wire
-/// as an identical column declared at CREATE time.
+/// A strict target appends the column to its `StrictSchema` and bumps the
+/// schema version so rows written before this statement keep reading back at
+/// their own version. A schemaless target records a declared `DECIMAL` type
+/// in `coll.fields` so its balance column keeps the declared precision and
+/// scale on disk.
 fn declare_target_column(
     coll: &mut StoredCollection,
     column: &str,
     declared_type: &str,
 ) -> Result<(), DdlError> {
     if !coll.collection_type.is_strict() {
+        if matches!(
+            nodedb_types::columnar::ColumnType::from_declared_type(declared_type),
+            Some(nodedb_types::columnar::ColumnType::Decimal(_))
+        ) {
+            super::strict_schema::add_field(coll, column, declared_type);
+        }
         return Ok(());
     }
 
@@ -301,4 +302,32 @@ async fn authorize_and_validate_sum_source(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod declare_target_tests {
+    use super::*;
+    use crate::control::server::shared::ddl::neutral::collection::declared_columns;
+    use nodedb_types::columnar::{ColumnType, DecimalTypmod};
+
+    #[test]
+    fn schemaless_target_records_declared_decimal_scale() {
+        let mut coll = StoredCollection::new(1, "la", "owner");
+        declare_target_column(&mut coll, "balance", "DECIMAL(12,2)")
+            .expect("declare schemaless balance");
+        assert!(
+            coll.fields
+                .iter()
+                .any(|(name, ty)| name == "balance" && ty == "DECIMAL(12,2)")
+        );
+        let declared = declared_columns(&coll);
+        let balance = declared
+            .iter()
+            .find(|c| c.name == "balance")
+            .expect("balance in declared_columns");
+        assert_eq!(
+            balance.column_type,
+            ColumnType::Decimal(Some(DecimalTypmod::new(12, 2).expect("typmod")))
+        );
+    }
 }
