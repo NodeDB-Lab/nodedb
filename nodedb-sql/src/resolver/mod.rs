@@ -5,6 +5,7 @@ pub mod column_naming;
 pub mod columns;
 pub mod derived;
 pub mod expr;
+mod from_scope;
 pub mod scope;
 pub mod star;
 pub mod text_column;
