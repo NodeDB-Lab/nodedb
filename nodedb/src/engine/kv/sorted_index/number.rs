@@ -52,6 +52,34 @@ pub fn encode_f64(value: f64) -> [u8; NUMBER_LEN] {
     pack(value, 0)
 }
 
+/// Encode a `Decimal` in the shared numeric order with integers and floats.
+///
+/// A whole decimal with magnitude at most `2^64` takes the exact integer
+/// encoding (`encode_integer`), so `9.00`, `9`, and `9.0`, as well as
+/// `u64::MAX`, produce byte-identical keys without rounding. A fractional
+/// decimal with magnitude between `2^53` and `2^64` floors to its integer
+/// value so `f64` rounding never sorts a value past the next integer. Any
+/// other fractional decimal or value past `2^64` uses its `f64` encoding.
+pub fn encode_decimal(value: rust_decimal::Decimal) -> [u8; NUMBER_LEN] {
+    use rust_decimal::prelude::ToPrimitive;
+    const F64_EXACT_INT_LIMIT: u128 = 1u128 << 53;
+    const WHOLE_INT_LIMIT: u128 = 1u128 << 64;
+
+    if value.fract().is_zero()
+        && let Some(whole) = value.to_i128()
+        && whole.unsigned_abs() <= WHOLE_INT_LIMIT
+    {
+        return encode_integer(whole);
+    }
+    if let Some(floored) = value.floor().to_i128() {
+        let abs = floored.unsigned_abs();
+        if abs >= F64_EXACT_INT_LIMIT && abs <= WHOLE_INT_LIMIT {
+            return encode_integer(floored);
+        }
+    }
+    encode_f64(value.to_f64().unwrap_or(f64::NAN))
+}
+
 /// Encode a JSON number by its exact value.
 pub fn encode_json_number(value: &serde_json::Number) -> [u8; NUMBER_LEN] {
     match (value.as_i64(), value.as_u64()) {

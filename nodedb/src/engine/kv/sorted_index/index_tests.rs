@@ -385,3 +385,71 @@ fn integer_and_float_scores_rank_by_numeric_value() {
     in_range.sort();
     assert_eq!(in_range, vec![(2, "ten_half"), (3, "eleven")]);
 }
+
+/// Stored `Value::Decimal` rows in both plain msgpack (decimal ext) and native
+/// tagged encoding sort numerically and match integer/decimal `RANGE` bounds, on
+/// both backfill (`register`) and live writes (`on_put_value`).
+#[test]
+fn decimal_scores_rank_numerically_and_match_numeric_range_bounds() {
+    use super::super::manager::SortedIndexManager;
+    use nodedb_types::Value;
+    use rust_decimal::Decimal;
+    use std::collections::HashMap;
+
+    let encode_row = |score: &str, native: bool| -> Vec<u8> {
+        let row = Value::Object(HashMap::from([(
+            "score".to_string(),
+            Value::Decimal(score.parse::<Decimal>().expect("decimal")),
+        )]));
+        if native {
+            zerompk::to_msgpack_vec(&row).expect("native encode")
+        } else {
+            nodedb_types::value_to_msgpack(&row).expect("plain encode")
+        }
+    };
+
+    let rows = vec![
+        (b"k9".to_vec(), encode_row("9.00", false)),
+        (b"k10".to_vec(), encode_row("10.00", true)),
+        (b"k100".to_vec(), encode_row("100.00", false)),
+    ];
+
+    let mut asc = def(WindowConfig::none(), SortDirection::Asc);
+    asc.encoder = SortKeyEncoder::new(vec![SortColumn {
+        name: "score".into(),
+        direction: SortDirection::Asc,
+    }]);
+
+    let idx = build(asc.clone(), rows.clone());
+    assert_eq!(
+        pks(&idx.top_k(5, NOW_MS)),
+        vec![(1, "k9"), (2, "k10"), (3, "k100")]
+    );
+    let in_range = idx.range(Some(&encode_int(8)), Some(&encode_int(20)), NOW_MS);
+    assert_eq!(pks(&in_range), vec![(1, "k9"), (2, "k10")]);
+
+    let table = super::super::super::engine_helpers::table_key(0, 1, "scores");
+    let mut live = SortedIndexManager::new();
+    live.register(0, 1, asc, std::iter::empty());
+    for (pk, bytes) in &rows {
+        let doc = super::super::super::engine_helpers::decode_document_value(bytes);
+        live.on_put_value(table, pk, doc.as_ref());
+    }
+    assert_eq!(
+        pks(&live.top_k(0, 1, "lb", 5, NOW_MS).expect("top_k")),
+        vec![(1, "k9"), (2, "k10"), (3, "k100")]
+    );
+    assert_eq!(
+        pks(&live
+            .range(
+                0,
+                1,
+                "lb",
+                Some(&encode_int(8)),
+                Some(&encode_int(20)),
+                NOW_MS
+            )
+            .expect("range")),
+        vec![(1, "k9"), (2, "k10")]
+    );
+}

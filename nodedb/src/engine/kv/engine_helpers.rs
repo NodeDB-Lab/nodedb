@@ -58,8 +58,18 @@ pub(super) fn parse_expiry_key(composite: &[u8]) -> Option<(u64, u64, String, Ve
 // Field extraction from MessagePack values (for secondary index maintenance)
 // ---------------------------------------------------------------------------
 
-/// Decode a MessagePack-encoded KV value: a plain map, a native object, or a
-/// bare value. `None` when it does not decode.
+/// Decode a MessagePack-encoded KV value as a typed `nodedb_types::Value`:
+/// a plain map (keeping decimal, instant, UUID, and duration exts), a native
+/// object, or a bare scalar. `None` when it does not decode.
+pub(super) fn decode_document_value(data: &[u8]) -> Option<nodedb_types::Value> {
+    match nodedb_types::object_msgpack::decode_object(data) {
+        Ok(row) => Some(row),
+        Err(_) => nodedb_types::value_from_msgpack(data).ok(),
+    }
+}
+
+/// Decode a MessagePack-encoded KV value to JSON (test helper).
+#[cfg(test)]
 pub(super) fn decode_document(data: &[u8]) -> Option<serde_json::Value> {
     let plain = nodedb_types::json_from_msgpack(data).ok();
     if plain.as_ref().is_some_and(serde_json::Value::is_object) {

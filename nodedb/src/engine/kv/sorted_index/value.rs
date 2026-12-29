@@ -44,7 +44,43 @@ pub enum SortValue<'a> {
     Json(Cow<'a, str>),
 }
 
+/// Encode a typed `nodedb_types::Value` field.
+///
+/// Integers, floats, and decimals share `TAG_NUMBER` ordered by numeric value
+/// so `DECIMAL` scores sort numerically and match integer/float `RANGE`
+/// bounds. Instants render as ISO 8601 text (preserving chronological order
+/// and windowed timestamp decoding). Durations encode as signed microseconds
+/// under `TAG_NUMBER`. Containers serialize to JSON under `TAG_JSON`.
+pub fn encode_value(value: &nodedb_types::Value) -> Vec<u8> {
+    match value {
+        nodedb_types::Value::Null => vec![TAG_NULL],
+        nodedb_types::Value::Bool(b) => vec![TAG_BOOL, u8::from(*b)],
+        nodedb_types::Value::Integer(i) => encode_int(*i),
+        nodedb_types::Value::Float(f) => encode_float(*f),
+        nodedb_types::Value::Decimal(d) => encode_decimal(*d),
+        nodedb_types::Value::String(s)
+        | nodedb_types::Value::Uuid(s)
+        | nodedb_types::Value::Ulid(s)
+        | nodedb_types::Value::Regex(s) => encode_text(s),
+        nodedb_types::Value::Bytes(b) => encode_text(&hex::encode(b)),
+        nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
+            encode_text(&dt.to_iso8601())
+        }
+        nodedb_types::Value::Duration(d) => encode_int(d.micros),
+        other => match serde_json::Value::from(other.clone()) {
+            serde_json::Value::Null => vec![TAG_NULL],
+            serde_json::Value::Bool(b) => vec![TAG_BOOL, u8::from(*b)],
+            serde_json::Value::Number(n) => encode_number(number::encode_json_number(&n)),
+            serde_json::Value::String(s) => encode_text(&s),
+            container @ (serde_json::Value::Array(_) | serde_json::Value::Object(_)) => {
+                terminated(TAG_JSON, container.to_string().as_bytes())
+            }
+        },
+    }
+}
+
 /// Encode a document field value.
+#[cfg(test)]
 pub fn encode_json(value: &serde_json::Value) -> Vec<u8> {
     match value {
         serde_json::Value::Null => vec![TAG_NULL],
@@ -55,6 +91,11 @@ pub fn encode_json(value: &serde_json::Value) -> Vec<u8> {
             terminated(TAG_JSON, other.to_string().as_bytes())
         }
     }
+}
+
+/// Encode a decimal.
+pub fn encode_decimal(value: rust_decimal::Decimal) -> Vec<u8> {
+    encode_number(number::encode_decimal(value))
 }
 
 /// Encode an integer.

@@ -127,3 +127,55 @@ fn decode_refuses_truncated_or_trailing_bytes() {
     assert_eq!(decode(b""), None);
     assert_eq!(decode(&[0x7F]), None);
 }
+
+#[test]
+fn encode_value_orders_decimals_numerically_with_integers_and_floats() {
+    use nodedb_types::{NdbDateTime, NdbDuration, Value};
+    use rust_decimal::Decimal;
+
+    let dec = |s: &str| Value::Decimal(s.parse::<Decimal>().expect("decimal"));
+    assert_eq!(encode_value(&dec("9.00")), encode_int(9));
+    assert_eq!(encode_value(&dec("10.50")), encode_float(10.5));
+    assert_eq!(
+        encode_value(&Value::Decimal(Decimal::from(u64::MAX))),
+        encode_json(&json!(u64::MAX))
+    );
+
+    let ordered = [
+        dec("-100.00"),
+        dec("-9.50"),
+        dec("0.00"),
+        dec("9.00"),
+        dec("9.99"),
+        dec("10.00"),
+        dec("10.50"),
+        dec("100.00"),
+        dec("123456789012345678.95"),
+        Value::Integer(123_456_789_012_345_679),
+    ];
+    let encoded: Vec<Vec<u8>> = ordered.iter().map(encode_value).collect();
+    for pair in encoded.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "{:?} must sort below {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    let d1 = encode_value(&Value::Duration(NdbDuration::from_micros(
+        2 * 3_600_000_000,
+    )));
+    let d2 = encode_value(&Value::Duration(NdbDuration::from_micros(
+        24 * 3_600_000_000,
+    )));
+    assert!(d1 < d2);
+
+    let t1 = encode_value(&Value::NaiveDateTime(
+        NdbDateTime::parse("2024-01-01T00:00:00").expect("t1"),
+    ));
+    let t2 = encode_value(&Value::NaiveDateTime(
+        NdbDateTime::parse("2024-01-02T00:00:00").expect("t2"),
+    ));
+    assert!(t1 < t2);
+}

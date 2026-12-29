@@ -1,5 +1,7 @@
 use super::*;
-use crate::engine::kv::sorted_index::value::{encode_float, encode_int, encode_text};
+use crate::engine::kv::sorted_index::value::{
+    encode_decimal, encode_float, encode_int, encode_json, encode_text,
+};
 
 #[test]
 fn integers_past_i64_stay_exact() {
@@ -16,6 +18,14 @@ fn score_args_encode_like_stored_values() {
     assert_eq!(parse_score_arg("'11'"), Some(encode_int(11)));
     assert_eq!(parse_score_arg("10.5"), Some(encode_float(10.5)));
     assert_eq!(parse_score_arg("11.0"), Some(encode_int(11)));
+    assert_eq!(
+        parse_score_arg("9.00"),
+        Some(encode_decimal("9.00".parse().expect("decimal")))
+    );
+    assert_eq!(
+        parse_score_arg("10.50"),
+        Some(encode_decimal("10.50".parse().expect("decimal")))
+    );
     assert_eq!(parse_score_arg("'gold'"), Some(encode_text("gold")));
     assert_eq!(parse_score_arg("NULL"), None);
     assert_eq!(parse_score_arg("*"), None);

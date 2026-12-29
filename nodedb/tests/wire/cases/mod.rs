@@ -327,6 +327,7 @@ mod kv_put_owner_takeover;
 mod kv_redaction_reads;
 mod kv_scan_budget_limit;
 mod kv_scan_order_limit;
+mod kv_sorted_index_decimal;
 mod kv_spatial_txn_reads;
 mod kv_sql_select;
 mod kv_tenant_memory_quota;

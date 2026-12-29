@@ -170,8 +170,36 @@ impl SortedIndexManager {
     /// Called on every KV PUT. Re-keys `primary_key` in every sorted index on
     /// this collection.
     ///
-    /// `document` is the stored value decoded from MessagePack, `None` when it
-    /// does not decode. A value whose sort column is missing or NULL leaves the index.
+    /// `document` is the stored value decoded as a typed `nodedb_types::Value`,
+    /// `None` when it does not decode. A value whose sort column is missing or
+    /// NULL leaves the index.
+    pub fn on_put_value(
+        &mut self,
+        table_key: u64,
+        primary_key: &[u8],
+        document: Option<&nodedb_types::Value>,
+    ) {
+        let Some(idx_keys) = self.collection_indexes.get(&table_key) else {
+            return;
+        };
+
+        for idx_key in idx_keys {
+            let Some(idx) = self.indexes.get_mut(idx_key) else {
+                continue;
+            };
+            match document.and_then(|doc| idx.def.encoder.key_for_value(doc)) {
+                Some(sort_key) => {
+                    idx.tree.insert(sort_key, primary_key.to_vec());
+                }
+                None => {
+                    idx.tree.remove(primary_key);
+                }
+            }
+        }
+    }
+
+    /// Test helper: re-keys `primary_key` from a JSON document.
+    #[cfg(test)]
     pub fn on_put(
         &mut self,
         table_key: u64,

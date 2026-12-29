@@ -210,8 +210,8 @@ pub(super) fn extract_sort_key_from_value(
     def: &SortedIndexDef,
     value_bytes: &[u8],
 ) -> Option<Vec<u8>> {
-    let doc = crate::engine::kv::engine_helpers::decode_document(value_bytes)?;
-    def.encoder.key_for_document(&doc)
+    let doc = crate::engine::kv::engine_helpers::decode_document_value(value_bytes)?;
+    def.encoder.key_for_value(&doc)
 }
 
 #[cfg(test)]
