@@ -88,6 +88,7 @@ pub enum AuthMode {
 
 /// Authentication and authorization configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuthConfig {
     /// Authentication mode.
     pub mode: AuthMode,
@@ -228,5 +229,53 @@ impl Default for AuthConfig {
             session: SessionHandleConfig::default(),
             ddl_authorization: super::DdlAuthorizationMode::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_auth_table_uses_defaults_for_omitted_fields() {
+        let cfg: crate::config::ServerConfig = toml::from_str(
+            r#"
+[auth]
+ddl_authorization = "open"
+"#,
+        )
+        .expect("partial [auth] table must deserialize");
+        let defaults = AuthConfig::default();
+        assert_eq!(
+            cfg.auth.ddl_authorization,
+            crate::config::auth::DdlAuthorizationMode::Open
+        );
+        assert_eq!(cfg.auth.mode, defaults.mode);
+        assert_eq!(cfg.auth.superuser_name, defaults.superuser_name);
+        assert_eq!(cfg.auth.min_password_length, defaults.min_password_length);
+        assert_eq!(cfg.auth.max_failed_logins, defaults.max_failed_logins);
+        assert_eq!(
+            cfg.auth.lockout_duration_secs,
+            defaults.lockout_duration_secs
+        );
+        assert_eq!(cfg.auth.idle_timeout_secs, defaults.idle_timeout_secs);
+        assert_eq!(
+            cfg.auth.max_connections_per_user,
+            defaults.max_connections_per_user
+        );
+        assert_eq!(cfg.auth.password_expiry_days, defaults.password_expiry_days);
+        assert_eq!(cfg.auth.audit_retention_days, defaults.audit_retention_days);
+
+        let lockout_cfg: crate::config::ServerConfig = toml::from_str(
+            r#"
+[auth]
+max_failed_logins = 5
+lockout_duration_secs = 900
+"#,
+        )
+        .expect("lockout snippet must deserialize");
+        assert_eq!(lockout_cfg.auth.max_failed_logins, 5);
+        assert_eq!(lockout_cfg.auth.lockout_duration_secs, 900);
+        assert_eq!(lockout_cfg.auth.mode, defaults.mode);
     }
 }
