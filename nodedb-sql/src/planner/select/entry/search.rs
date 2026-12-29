@@ -73,9 +73,13 @@ pub(super) fn plan_select_query(
     let named = positioned
         .as_deref()
         .and_then(|order_by| name_scalar_sort_keys(order_by, &select.projection));
-    let query_order_by = match &named {
-        Some(order_by) => Some(order_by),
-        None => positioned.as_deref(),
+    let named_select;
+    let (select, query_order_by) = match &named {
+        Some((order_by, items)) => {
+            named_select = crate::planner::select::with_projection(select, items.clone());
+            (&named_select, Some(order_by))
+        }
+        None => (select, positioned.as_deref()),
     };
     // ORDER BY / LIMIT belong to the query, not to its SELECT body,
     // but the scan planner needs them to pick an access path that can
