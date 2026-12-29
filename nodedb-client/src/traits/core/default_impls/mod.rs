@@ -13,8 +13,8 @@ pub(super) use batch::{
     array_put_cells_default, batch_graph_insert_edges_default, batch_vector_insert_default,
 };
 pub(super) use collections::{
-    drop_collection_purge_default, list_dropped_collections_default, on_collection_purged_default,
-    undrop_collection_default,
+    begin_default, drop_collection_purge_default, list_dropped_collections_default,
+    on_collection_purged_default, undrop_collection_default,
 };
 pub(super) use dispatch::{
     document_get_as_of_default, document_get_with_version_default, document_put_if_version_default,

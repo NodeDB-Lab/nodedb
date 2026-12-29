@@ -9,9 +9,13 @@
 //! successful `commit` or `rollback`, the underlying socket is discarded
 //! (never returned to the pool).
 
+use async_trait::async_trait;
+
 use nodedb_types::error::{ErrorCode, NodeDbError, NodeDbResult};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
+
+use crate::traits::core::NodeDbTransaction;
 
 use super::client::NativeClient;
 use super::client::core::is_connection_error;
@@ -107,12 +111,8 @@ impl<'a> NativeTx<'a> {
                 // transaction (e.g. NDB-1001 write conflict) and framing is
                 // intact; discarding healthy sockets under contention triggers
                 // reconnect/SCRAM login storms (NDB-1023, #764).
-                let reusable = !conn.is_tainted()
-                    && (matches!(
-                        e.details(),
-                        nodedb_types::error::ErrorDetails::WriteConflict { .. }
-                            | nodedb_types::error::ErrorDetails::TransactionRollback { .. }
-                    ) || e.is_client_error());
+                let reusable =
+                    !conn.is_tainted() && (e.is_retryable_conflict() || e.is_client_error());
                 if !reusable && let Some(c) = self.conn.take() {
                     c.discard();
                 }
@@ -155,6 +155,22 @@ impl Drop for NativeTx<'_> {
         {
             conn.discard();
         }
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+impl NodeDbTransaction for NativeTx<'_> {
+    async fn execute_sql(&mut self, query: &str, params: &[Value]) -> NodeDbResult<QueryResult> {
+        NativeTx::execute_sql(self, query, params).await
+    }
+
+    async fn commit(self: Box<Self>) -> NodeDbResult<()> {
+        NativeTx::commit(*self).await
+    }
+
+    async fn rollback(self: Box<Self>) -> NodeDbResult<()> {
+        NativeTx::rollback(*self).await
     }
 }
 

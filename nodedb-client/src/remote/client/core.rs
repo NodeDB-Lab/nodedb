@@ -12,6 +12,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
 use super::super::tls::RustlsMakeTlsConnect;
+use super::sql_lifecycle::pg_error_to_nodedb;
 use crate::remote_parse::pg_value_to_value;
 use crate::tls::TlsConfig;
 
@@ -63,7 +64,7 @@ pub(super) fn is_row_query(sql: &str) -> bool {
 }
 
 /// Each row's cells, decoded by their column types.
-fn typed_rows(rows: &[tokio_postgres::Row]) -> NodeDbResult<Vec<Vec<Value>>> {
+pub(super) fn typed_rows(rows: &[tokio_postgres::Row]) -> NodeDbResult<Vec<Vec<Value>>> {
     rows.iter()
         .map(|row| {
             row.columns()
@@ -141,9 +142,10 @@ impl NodeDbRemote {
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> NodeDbResult<(Vec<String>, Vec<Vec<Value>>)> {
         let client = self.client.lock().await;
-        let rows = client.query(sql, params).await.map_err(|e| {
-            NodeDbError::storage(format!("pgwire query failed: {}", pg_error_detail(&e)))
-        })?;
+        let rows = client
+            .query(sql, params)
+            .await
+            .map_err(|e| pg_error_to_nodedb("query", &e))?;
 
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -155,76 +157,6 @@ impl NodeDbRemote {
             .map(|c| c.name().to_string())
             .collect();
 
-        Ok((columns, typed_rows(&rows)?))
-    }
-
-    /// Prepare `sql` with the declared parameter `types`, run it with
-    /// `params`, and return its rows typed by column.
-    pub(super) async fn query_typed_params(
-        &self,
-        sql: &str,
-        types: &[tokio_postgres::types::Type],
-        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
-    ) -> NodeDbResult<(Vec<String>, Vec<Vec<Value>>)> {
-        let client = self.client.lock().await;
-        let statement = client.prepare_typed(sql, types).await.map_err(|e| {
-            NodeDbError::storage(format!("pgwire prepare failed: {}", pg_error_detail(&e)))
-        })?;
-        let rows = client.query(&statement, params).await.map_err(|e| {
-            NodeDbError::storage(format!("pgwire query failed: {}", pg_error_detail(&e)))
-        })?;
-        if rows.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let columns: Vec<String> = rows[0]
-            .columns()
-            .iter()
-            .map(|c| c.name().to_string())
-            .collect();
-        Ok((columns, typed_rows(&rows)?))
-    }
-
-    /// Run a parameterless statement, with each cell typed by its column
-    /// type when the statement's result shape is known at Parse.
-    ///
-    /// The simple-query protocol carries no column types to the client:
-    /// `tokio_postgres` keeps only the column names of its RowDescription, so
-    /// every cell would arrive as text. A statement whose result columns the
-    /// server describes at Parse (a planned `SELECT`, a `RETURNING` write)
-    /// runs through the extended protocol instead, and each cell decodes by
-    /// its RowDescription type: a `numeric` column is a `Decimal`, a `uuid`
-    /// a `Uuid`, a `timestamp` an instant.
-    ///
-    /// Only a row query ([`is_row_query`]) is prepared. Every other
-    /// statement (DDL, a DSL statement, SET, transaction control) runs
-    /// through the simple-query protocol, as does a row query the server
-    /// describes no columns for. Parse executes nothing, so no statement
-    /// runs twice. A row query Parse refuses fails with the server's error:
-    /// it plans at Parse exactly as the simple query would plan it, so the
-    /// error is the one the simple query reports.
-    pub(super) async fn query_typed_or_simple(
-        &self,
-        sql: &str,
-    ) -> NodeDbResult<(Vec<String>, Vec<Vec<Value>>)> {
-        if !is_row_query(sql) {
-            return self.simple_query_raw(sql).await;
-        }
-        let client = self.client.lock().await;
-        let statement = client.prepare(sql).await.map_err(|e| {
-            NodeDbError::storage(format!("pgwire prepare failed: {}", pg_error_detail(&e)))
-        })?;
-        if statement.columns().is_empty() {
-            drop(client);
-            return self.simple_query_raw(sql).await;
-        }
-        let rows = client.query(&statement, &[]).await.map_err(|e| {
-            NodeDbError::storage(format!("pgwire query failed: {}", pg_error_detail(&e)))
-        })?;
-        let columns = statement
-            .columns()
-            .iter()
-            .map(|c| c.name().to_string())
-            .collect();
         Ok((columns, typed_rows(&rows)?))
     }
 
@@ -235,9 +167,10 @@ impl NodeDbRemote {
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> NodeDbResult<u64> {
         let client = self.client.lock().await;
-        client.execute(sql, params).await.map_err(|e| {
-            NodeDbError::storage(format!("pgwire execute failed: {}", pg_error_detail(&e)))
-        })
+        client
+            .execute(sql, params)
+            .await
+            .map_err(|e| pg_error_to_nodedb("execute", &e))
     }
 
     /// Execute a parameterless statement via the simple-query protocol
@@ -258,12 +191,10 @@ impl NodeDbRemote {
         use tokio_postgres::SimpleQueryMessage;
 
         let client = self.client.lock().await;
-        let messages = client.simple_query(sql).await.map_err(|e| {
-            NodeDbError::storage(format!(
-                "pgwire simple_query failed: {}",
-                pg_error_detail(&e)
-            ))
-        })?;
+        let messages = client
+            .simple_query(sql)
+            .await
+            .map_err(|e| pg_error_to_nodedb("simple_query", &e))?;
 
         let mut columns: Vec<String> = Vec::new();
         let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -299,12 +230,10 @@ impl NodeDbRemote {
         use tokio_postgres::SimpleQueryMessage;
 
         let client = self.client.lock().await;
-        let messages = client.simple_query(sql).await.map_err(|e| {
-            NodeDbError::storage(format!(
-                "pgwire simple_query failed: {}",
-                pg_error_detail(&e)
-            ))
-        })?;
+        let messages = client
+            .simple_query(sql)
+            .await
+            .map_err(|e| pg_error_to_nodedb("simple_query", &e))?;
         messages
             .into_iter()
             .find_map(|message| match message {

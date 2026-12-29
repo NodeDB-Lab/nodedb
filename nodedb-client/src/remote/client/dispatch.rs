@@ -18,9 +18,12 @@ use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::value::Value;
 
 use crate::traits::NodeDb;
+use crate::traits::core::NodeDbTransaction;
 use crate::traits::document::CollectionPurgedHandler;
 
 use super::core::NodeDbRemote;
+use super::sql_lifecycle::pg_error_to_nodedb;
+use crate::remote::tx::RemoteTx;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -150,6 +153,15 @@ impl NodeDb for NodeDbRemote {
 
     async fn execute_sql(&self, query: &str, params: &[Value]) -> NodeDbResult<QueryResult> {
         self.execute_sql_impl(query, params).await
+    }
+
+    async fn begin<'a>(&'a self) -> NodeDbResult<Box<dyn NodeDbTransaction + 'a>> {
+        let guard = self.client.clone().lock_owned().await;
+        guard
+            .simple_query("BEGIN")
+            .await
+            .map_err(|e| pg_error_to_nodedb("begin", &e))?;
+        Ok(Box::new(RemoteTx::new(guard)))
     }
 
     // Collection lifecycle (soft-delete / undrop / hard-delete).

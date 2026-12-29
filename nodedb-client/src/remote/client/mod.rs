@@ -11,7 +11,7 @@ mod graph_batch;
 mod identity;
 mod pg_param;
 mod props_bind;
-mod sql_lifecycle;
+pub(super) mod sql_lifecycle;
 mod sql_params;
 mod text_search;
 mod vector;
