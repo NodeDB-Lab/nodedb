@@ -17,9 +17,7 @@ use crate::data::executor::doc_format;
 use crate::data::executor::enforcement::period_lock::PeriodDocEncoding;
 use crate::data::executor::handlers::identity_guard::IdentitySnapshot;
 use crate::data::executor::handlers::transaction::redo_apply::{assigns, rewrite_keeps_field};
-use crate::data::executor::handlers::typed_post_image::{
-    assign_typed, finish_post_image, retain_fields,
-};
+use crate::data::executor::handlers::typed_post_image::{assign_typed, retain_fields};
 use crate::engine::document::store::StorageKey;
 use crate::types::{DatabaseId, TenantId};
 
@@ -265,49 +263,27 @@ impl CoreLoop {
         // in the current storage mode.
         let install = self.install_doc_config(&config_key)?;
 
-        // Apply typeguards to the post-image, judging the assigned and
-        // injected fields. Then recompute generated columns if any
-        // dependency changed. A column the engine cannot recompute fails the
-        // statement.
+        // Apply reserved-field guard, typeguards, and generated columns
+        // directly on the typed post-image so DECIMAL/TIMESTAMP/DURATION
+        // columns keep their stored types.
         if let Some(config) = install {
             let assigned = super::super::write_body::assigned_names(updates);
-            crate::data::executor::strict_format::refuse_reserved_strict_field(
-                &config.storage_mode,
-                &config.name,
+            crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
+                config,
+                &mut post,
                 crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
-                std::iter::empty(),
-            )?;
-            if !config.crdt_enabled && !config.type_guards.is_empty() {
-                crate::data::executor::enforcement::typeguard::enforce_type_guards(
-                    &config.type_guards,
-                    &mut doc,
-                    crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
-                    crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
-            }
-            if !config.enforcement.generated_columns.is_empty()
-                && super::super::generated::needs_recomputation(
-                    updates,
-                    &config.enforcement.generated_columns,
-                )
-            {
-                super::super::generated::evaluate_generated_columns(
-                    &mut doc,
-                    &config.enforcement.generated_columns,
-                    crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
-            }
+                crs,
+            )
+            .map_err(crate::Error::DataPlane)?;
         }
 
         // A declared numeric column holds the value its type stores, whether
         // the assignment was a literal or computed.
         let declared = install.map_or(&[][..], |config| config.declared_columns.as_slice());
-        crate::data::executor::strict_format::coerce_declared_doc(&mut doc, declared)?;
-        // Every field the JSON passes changed takes its new value. Every
-        // other field keeps its typed value.
-        finish_post_image(&mut post, &baseline, &doc, declared)?;
+        if let nodedb_types::Value::Object(fields) = &mut post {
+            crate::data::executor::strict_format::coerce_declared_row(fields, declared)?;
+        }
+        doc = serde_json::Value::from(post.clone());
         // A strict row encodes under the install config's schema. A pin
         // older than the stored row's layout refuses the statement. The row
         // decoded under the current schema, so a column it added after the
@@ -436,16 +412,16 @@ impl CoreLoop {
                     )?;
                 }
             }
-            crate::data::executor::handlers::rls_write_gate::admit_row(
+            crate::data::executor::handlers::rls_write_gate::admit_document_value(
                 rls_write_check,
-                &row.old_doc,
+                &row.old_post,
                 tid,
                 collection,
                 &self.crs_context(),
             )?;
-            crate::data::executor::handlers::rls_write_gate::admit_row(
+            crate::data::executor::handlers::rls_write_gate::admit_document_value(
                 rls_write_check,
-                &row.doc,
+                &row.post,
                 tid,
                 collection,
                 &self.crs_context(),

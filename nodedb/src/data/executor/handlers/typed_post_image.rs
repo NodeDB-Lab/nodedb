@@ -9,9 +9,11 @@
 //! After the JSON passes, a field whose JSON they changed takes the new
 //! value, and every other field keeps its typed value.
 
+#[cfg(test)]
 use nodedb_physical::physical_plan::DeclaredColumn;
 use nodedb_types::Value;
 
+#[cfg(test)]
 use crate::data::executor::strict_format::coerce_declared_row;
 
 /// Set `field` to `value` in the typed row, its JSON copy and the baseline,
@@ -40,6 +42,7 @@ pub(in crate::data::executor) fn assign_typed(
 /// field whose JSON the passes changed, or added, takes the JSON's value; a
 /// field the JSON dropped is dropped. A field the passes left alone keeps
 /// its typed value.
+#[cfg(test)]
 fn reconcile_post_image(post: &mut Value, baseline: &serde_json::Value, json: &serde_json::Value) {
     let (Value::Object(typed), Some(json)) = (post, json.as_object()) else {
         return;
@@ -56,6 +59,7 @@ fn reconcile_post_image(post: &mut Value, baseline: &serde_json::Value, json: &s
 
 /// [`reconcile_post_image`], then the declared-column rule on the typed row:
 /// a declared field the JSON passes left as text reads back as its type.
+#[cfg(test)]
 pub(in crate::data::executor) fn finish_post_image(
     post: &mut Value,
     baseline: &serde_json::Value,

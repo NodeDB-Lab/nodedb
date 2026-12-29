@@ -23,7 +23,7 @@ use crate::types::{DatabaseId, TenantId};
 use nodedb_physical::physical_plan::{UpdateValue, ValidTimeBounds};
 use nodedb_types::{StorageKey, Value};
 
-use super::typed_post_image::{assign_typed, finish_post_image, retain_fields};
+use super::typed_post_image::{assign_typed, retain_fields};
 use super::update_from_join::ResolvedUpdateRow;
 
 /// Shared per-row context for [`CoreLoop::classify_update_from_join_row`],
@@ -239,47 +239,20 @@ impl CoreLoop {
 
         if let Some(config) = install {
             let assigned = super::write_body::assigned_names(updates);
-            crate::data::executor::strict_format::refuse_reserved_strict_field(
-                &config.storage_mode,
-                &config.name,
+            crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
+                config,
+                &mut post,
                 crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
-                std::iter::empty(),
-            )?;
-            if !config.crdt_enabled && !config.type_guards.is_empty() {
-                crate::data::executor::enforcement::typeguard::enforce_type_guards(
-                    &config.type_guards,
-                    &mut target_doc,
-                    crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
-                    crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
-            }
-            if !config.enforcement.generated_columns.is_empty()
-                && super::generated::needs_recomputation(
-                    updates,
-                    &config.enforcement.generated_columns,
-                )
-            {
-                super::generated::evaluate_generated_columns(
-                    &mut target_doc,
-                    &config.enforcement.generated_columns,
-                    crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
-            }
+                crs,
+            )
+            .map_err(crate::Error::DataPlane)?;
         }
 
-        super::super::strict_format::coerce_declared_doc(
-            &mut target_doc,
-            install.map_or(&[][..], |config| config.declared_columns.as_slice()),
-        )?;
-
-        finish_post_image(
-            &mut post,
-            &baseline,
-            &target_doc,
-            install.map_or(&[][..], |config| config.declared_columns.as_slice()),
-        )?;
+        let declared = install.map_or(&[][..], |config| config.declared_columns.as_slice());
+        if let Value::Object(fields) = &mut post {
+            super::super::strict_format::coerce_declared_row(fields, declared)?;
+        }
+        target_doc = serde_json::Value::from(post.clone());
 
         let rewrite = match strict_schema {
             Some(_) => self.write_rewrite_schema(config_key, &current_bytes)?,

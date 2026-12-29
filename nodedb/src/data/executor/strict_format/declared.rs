@@ -174,6 +174,7 @@ pub(crate) fn coerce_declared_body(
 }
 
 /// Re-type every declared field of a decoded document, in place.
+#[cfg(test)]
 pub(crate) fn coerce_declared_doc(
     doc: &mut serde_json::Value,
     declared: &[DeclaredColumn],

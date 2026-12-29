@@ -233,9 +233,14 @@ impl CoreLoop {
                 ) {
                     return self.response_error(task, e);
                 }
-                if let Err(e) = rls_write_gate::admit_row(
+                if let Err(e) = rls_write_gate::admit_stored_row(
                     rls_write_check,
-                    &row.doc,
+                    rls_write_gate::GatedRow {
+                        body: &row.body,
+                        identity: &row_identity,
+                        strict_schema: strict_schema.as_ref(),
+                        identity_column: &identity_column,
+                    },
                     tid,
                     target_collection,
                     &crs,

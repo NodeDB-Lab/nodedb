@@ -19,7 +19,7 @@ use crate::data::executor::enforcement::typeguard::GuardScope;
 use crate::data::executor::handlers::identity_guard::IdentitySnapshot;
 use crate::data::executor::handlers::merge_helpers::check_declared_pk_not_null;
 use crate::data::executor::handlers::transaction::redo_apply::{assigns, rewrite_keeps_field};
-use crate::data::executor::handlers::typed_post_image::{assign_typed, finish_post_image};
+use crate::data::executor::handlers::typed_post_image::assign_typed;
 use crate::data::executor::handlers::write_body;
 use crate::data::executor::{doc_format, strict_format};
 use crate::types::TenantId;
@@ -319,25 +319,13 @@ impl CoreLoop {
         }
         identity.check_unchanged(collection, &doc)?;
 
+        // Apply reserved-field guard, typeguards, and generated columns
+        // directly on the typed post-image so staged reads observe exact types.
         if let Some(config) = self.install_doc_config(&config_key)? {
             let assigned = write_body::assigned_names(updates);
-            strict_format::refuse_reserved_strict_field(
-                &config.storage_mode,
-                collection,
-                GuardScope::Assigned(&assigned),
-                std::iter::empty(),
-            )?;
-        }
-
-        // Apply typeguards to the patched row, judging the assigned and
-        // injected fields, then recompute generated columns.
-        if let Some(config) = self.install_doc_config(&config_key)?
-            && write_body::rewrites_body(config)
-        {
-            let assigned = write_body::assigned_names(updates);
-            write_body::materialize_write_body(
+            crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
                 config,
-                &mut doc,
+                &mut post,
                 GuardScope::Assigned(&assigned),
                 &crs,
             )
@@ -347,10 +335,9 @@ impl CoreLoop {
         // A declared numeric column holds the value its type stores, whether
         // the assignment was a literal or computed.
         let declared = self.declared_columns(&config_key)?;
-        strict_format::coerce_declared_doc(&mut doc, declared)?;
-        // Every field the JSON passes changed takes its new value. Every
-        // other field keeps its typed value.
-        finish_post_image(&mut post, &baseline, &doc, declared)?;
+        if let nodedb_types::Value::Object(fields) = &mut post {
+            strict_format::coerce_declared_row(fields, declared)?;
+        }
 
         if strict_schema.is_none() {
             return doc_format::encode_typed_resolved_body(&post);

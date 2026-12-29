@@ -126,18 +126,18 @@ impl CoreLoop {
             let ProjectedUpdateRow {
                 key: storage_key,
                 current_bytes,
-                old_doc,
-                doc,
-                old_post: _,
-                post: _,
+                old_doc: _,
+                doc: _,
+                old_post,
+                post,
                 updated_bytes: _,
                 valid,
             } = row;
             // Gate both pre-image and post-image, matching `gate_bulk_update_rows`.
             let crs = self.crs_context();
-            rls_write_gate::admit_row(rls_write_check, &old_doc, tid, collection, &crs)
+            rls_write_gate::admit_document_value(rls_write_check, &old_post, tid, collection, &crs)
                 .map_err(ErrorCode::from)?;
-            rls_write_gate::admit_row(rls_write_check, &doc, tid, collection, &crs)
+            rls_write_gate::admit_document_value(rls_write_check, &post, tid, collection, &crs)
                 .map_err(ErrorCode::from)?;
             let surrogate = storage_key.surrogate();
             let precondition_valid_time =
@@ -146,17 +146,16 @@ impl CoreLoop {
             // `ResolvedWrite` binds `document_id` into the surrogate catalog
             // on new-row puts, and existing-row mutations must not register
             // the hex storage key as a second primary key (#792).
-            let value_bytes = doc_format::encode_to_msgpack(&doc);
-            let doc_value = nodedb_types::Value::from(doc);
             let doc_identity =
-                RowIdentity::of_row_value(&doc_value, Some(&ctx.identity_column), storage_key);
+                RowIdentity::of_row_value(&post, Some(&ctx.identity_column), storage_key);
+            let value = doc_format::encode_typed_resolved_body(&post).map_err(ErrorCode::from)?;
             mutations.push(put_mutation(
                 task.request.database_id,
                 ResolvedPut {
                     collection,
                     document_id: doc_identity.as_str(),
                     surrogate,
-                    value: value_bytes,
+                    value,
                     precondition: Some(current_bytes),
                     precondition_valid_time,
                     resolved_sum_targets,
@@ -164,7 +163,7 @@ impl CoreLoop {
                 },
             )?);
             if returning.is_some() {
-                returned_docs.push(doc_value);
+                returned_docs.push(post);
             }
         }
 

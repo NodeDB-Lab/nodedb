@@ -42,6 +42,7 @@ use super::rls_eval;
 ///
 /// Fails closed: an undecodable filter payload or an evaluation error denies,
 /// so an adversarial predicate cannot be turned into an admitted write.
+#[cfg(test)]
 pub(in crate::data::executor) fn admit_row(
     rls_write_check: &RlsWriteCheck,
     image: &serde_json::Value,
