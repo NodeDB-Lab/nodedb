@@ -106,6 +106,7 @@ pub(super) fn convert_merge_action(
                     detail: "UPDATE SET * in MERGE is not supported".into(),
                 });
             };
+            let mut seen = std::collections::HashSet::with_capacity(set.len());
             let mut assignments = set
                 .iter()
                 .map(|a| {
@@ -119,6 +120,11 @@ pub(super) fn convert_merge_action(
                         }),
                     }?;
                     target_scope.check_write_name(&col)?;
+                    if !seen.insert(col.clone()) {
+                        return Err(SqlError::Parse {
+                            detail: format!("multiple assignments to same column \"{col}\""),
+                        });
+                    }
                     crate::valid_time::refuse_valid_column(&target.name, "MERGE", &col)?;
                     let val = if is_default_keyword(&a.value) {
                         resolve_assignment_default(&col, &target.columns, catalog)?.0
@@ -150,12 +156,18 @@ pub(super) fn convert_merge_action(
         MergeAction::Delete { .. } => Ok(MergePlanAction::Delete),
         MergeAction::DoNothing { .. } => Ok(MergePlanAction::DoNothing),
         MergeAction::Insert(insert_expr) => {
+            let mut seen = std::collections::HashSet::with_capacity(insert_expr.columns.len());
             let columns: Vec<String> = insert_expr
                 .columns
                 .iter()
                 .map(|c| {
                     let col = normalize_object_name_checked(c)?;
                     target_scope.check_write_name(&col)?;
+                    if !seen.insert(col.clone()) {
+                        return Err(SqlError::DuplicateColumn {
+                            detail: format!("column \"{col}\" specified more than once"),
+                        });
+                    }
                     crate::valid_time::refuse_valid_column(&target.name, "MERGE", &col)?;
                     Ok(col)
                 })

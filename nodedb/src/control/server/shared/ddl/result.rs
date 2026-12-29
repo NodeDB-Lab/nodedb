@@ -263,6 +263,7 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         }
         sqlstate::UNDEFINED_FUNCTION => ErrorCode::UNDEFINED_FUNCTION,
         sqlstate::UNDEFINED_COLUMN => ErrorCode::UNDEFINED_COLUMN,
+        sqlstate::DUPLICATE_COLUMN => ErrorCode::BAD_REQUEST,
         sqlstate::AMBIGUOUS_COLUMN => ErrorCode::AMBIGUOUS_COLUMN,
         // A column read outside GROUP BY and outside every aggregate: a
         // non-retriable client error.

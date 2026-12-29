@@ -39,6 +39,7 @@ pub fn build_collection_type(
     default_to_strict: bool,
 ) -> Result<(nodedb_types::CollectionType, Vec<(String, String)>), SqlError> {
     validate_collection_options(engine, options, default_to_strict)?;
+    reject_duplicate_columns(columns)?;
 
     let opt_val = |key: &str| -> Option<String> {
         options
@@ -214,6 +215,21 @@ fn validate_collection_options(
     Ok(())
 }
 
+/// Reject duplicate column names in a `CREATE COLLECTION` / `CREATE TABLE`
+/// column list regardless of engine. Unquoted names are already folded by the
+/// parser, so exact comparison distinguishes `"A"` from `a`.
+fn reject_duplicate_columns(columns: &[(String, String)]) -> Result<(), SqlError> {
+    let mut seen = std::collections::HashSet::with_capacity(columns.len());
+    for (name, _) in columns {
+        if !seen.insert(name.as_str()) {
+            return Err(SqlError::DuplicateColumn {
+                detail: format!("column \"{name}\" specified more than once"),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +314,29 @@ mod tests {
             build_collection_type(Some("columnar"), &input_cols, &[], false, false).unwrap();
         assert!(matches!(ct, nodedb_types::CollectionType::Columnar(_)));
         assert_eq!(schema_cols, input_cols);
+    }
+
+    #[test]
+    fn duplicate_columns_are_rejected_for_every_engine() {
+        let dup = cols(&[("id", "INT PRIMARY KEY"), ("a", "INT"), ("a", "INT")]);
+        let dup_ci = cols(&[("id", "INT PRIMARY KEY"), ("a", "INT"), ("A", "TEXT")]);
+        for engine in [
+            Some("document_schemaless"),
+            Some("document_strict"),
+            Some("columnar"),
+            Some("kv"),
+            None,
+        ] {
+            let err = build_collection_type(engine, &dup, &[], false, false)
+                .expect_err("duplicate column must fail");
+            assert!(
+                matches!(err, SqlError::DuplicateColumn { ref detail } if detail.contains("specified more than once")),
+                "engine={engine:?}: {err:?}"
+            );
+            build_collection_type(engine, &dup_ci, &[], false, false).unwrap_or_else(|e| {
+                panic!("case-distinct quoted columns must be accepted for engine={engine:?}: {e:?}")
+            });
+        }
     }
 
     #[test]

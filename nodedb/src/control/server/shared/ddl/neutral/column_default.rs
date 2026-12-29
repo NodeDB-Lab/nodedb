@@ -186,6 +186,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         }
         SqlError::UnknownColumn { .. } => sqlstate::UNDEFINED_COLUMN,
         SqlError::VectorIndexNotFound { .. } => sqlstate::UNDEFINED_OBJECT,
+        SqlError::DuplicateColumn { .. } => sqlstate::DUPLICATE_COLUMN,
         SqlError::AmbiguousColumn { .. } => sqlstate::AMBIGUOUS_COLUMN,
         SqlError::UngroupedColumn { .. } | SqlError::AggregateInClause { .. } => {
             sqlstate::GROUPING_ERROR
