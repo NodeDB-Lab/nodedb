@@ -335,6 +335,16 @@ fn a_constant_select_evaluates_every_operator() {
             text("yes"),
         ),
         ("upper('a' || 1)", text("A1")),
+        ("substring('abcd' FOR 2)", text("ab")),
+        ("substring('abcd' FROM 0 FOR 3)", text("ab")),
+        (
+            "ARRAY[1] || ARRAY[2]",
+            SqlValue::Array(vec![SqlValue::Int(1), SqlValue::Int(2)]),
+        ),
+        (
+            "ARRAY[1] || 2",
+            SqlValue::Array(vec![SqlValue::Int(1), SqlValue::Int(2)]),
+        ),
     ] {
         let SqlPlan::ConstantResult { values, .. } = plan_select_sql(&format!("SELECT {expr}"))
         else {
@@ -342,4 +352,13 @@ fn a_constant_select_evaluates_every_operator() {
         };
         assert_eq!(values, [expected], "{expr}");
     }
+}
+
+/// A cast to a type the evaluator does not hold is refused. NULL would read as
+/// an answer.
+#[test]
+fn a_constant_cast_to_an_unknown_type_is_refused() {
+    let error = try_plan_select_sql("SELECT CAST('2024-01-01' AS date)")
+        .expect_err("no DATE value exists to answer with");
+    assert!(matches!(error, SqlError::Unsupported { .. }), "{error:?}");
 }

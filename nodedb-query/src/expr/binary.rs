@@ -210,6 +210,24 @@ fn datetime_arith(left: &Value, op: BinaryOp, right: &Value) -> Option<Result<Va
     }
 }
 
+fn is_array(value: &Value) -> bool {
+    matches!(value, Value::Array(_))
+}
+
+/// `left || right` where one side is an array. A NULL adds nothing, as
+/// PostgreSQL reads an untyped NULL there as an array.
+fn array_concat(left: &Value, right: &Value) -> Value {
+    let mut joined = Vec::new();
+    for side in [left, right] {
+        match side {
+            Value::Array(items) => joined.extend_from_slice(items),
+            Value::Null => {}
+            element => joined.push(element.clone()),
+        }
+    }
+    Value::Array(joined)
+}
+
 /// `left op right` as the row-scope evaluator computes it. The plan-time
 /// constant folder calls it too, so both give one answer.
 pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value, EvalError> {
@@ -242,6 +260,8 @@ pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value
                 _ => Ok(Value::Null),
             }
         }
+        // `||` with an array joins two arrays, or adds one element.
+        BinaryOp::Concat if is_array(left) || is_array(right) => Ok(array_concat(left, right)),
         // `||` on a NULL operand is NULL, as PostgreSQL's text concat.
         BinaryOp::Concat => {
             if left.is_null() || right.is_null() {

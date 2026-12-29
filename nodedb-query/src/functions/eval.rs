@@ -276,6 +276,57 @@ mod tests {
         );
     }
 
+    /// The window counts the positions before the first character.
+    #[test]
+    fn substr_starts_before_the_text() {
+        let cut = |start: i64, len: Option<i64>| {
+            let mut args = vec![Value::String("abcd".into()), Value::Integer(start)];
+            args.extend(len.map(Value::Integer));
+            eval_fn("substr", args)
+        };
+        for (start, len, expected) in [
+            (0, Some(3), "ab"),
+            (-1, Some(3), "a"),
+            (-5, Some(3), ""),
+            (0, None, "abcd"),
+            (-2, None, "abcd"),
+            (2, None, "bcd"),
+            (5, Some(2), ""),
+            (2, Some(0), ""),
+            (2, Some(i64::MAX), "bcd"),
+            (i64::MIN, Some(5), ""),
+        ] {
+            assert_eq!(
+                cut(start, len),
+                Value::String(expected.into()),
+                "{start} {len:?}"
+            );
+        }
+    }
+
+    /// A NULL array adds nothing. Two NULL arrays are NULL.
+    #[test]
+    fn a_null_array_is_empty_beside_an_element_or_an_array() {
+        let ints = |v: &[i64]| Value::Array(v.iter().copied().map(Value::Integer).collect());
+        for (name, args, expected) in [
+            (
+                "array_append",
+                vec![Value::Null, Value::Integer(3)],
+                ints(&[3]),
+            ),
+            (
+                "array_prepend",
+                vec![Value::Integer(3), Value::Null],
+                ints(&[3]),
+            ),
+            ("array_cat", vec![Value::Null, ints(&[1, 2])], ints(&[1, 2])),
+            ("array_cat", vec![ints(&[1, 2]), Value::Null], ints(&[1, 2])),
+            ("array_cat", vec![Value::Null, Value::Null], Value::Null),
+        ] {
+            assert_eq!(eval_fn(name, args.clone()), expected, "{name} {args:?}");
+        }
+    }
+
     #[test]
     fn substr_and_replace_with_a_null_argument_are_null() {
         let t = |s: &str| Value::String(s.into());

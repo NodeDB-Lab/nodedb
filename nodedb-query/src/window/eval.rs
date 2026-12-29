@@ -49,7 +49,7 @@ pub fn evaluate_window_functions(
                 "dense_rank" => {
                     apply_dense_rank(rows, partition_indices, &spec.alias, &spec.order_by, crs)?
                 }
-                "ntile" => apply_ntile(rows, partition_indices, spec),
+                "ntile" => apply_ntile(rows, partition_indices, spec)?,
                 "percent_rank" => {
                     apply_percent_rank(rows, partition_indices, &spec.alias, &spec.order_by, crs)?
                 }
