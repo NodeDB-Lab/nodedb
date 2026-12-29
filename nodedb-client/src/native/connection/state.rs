@@ -31,6 +31,9 @@ impl NativeConnection {
         let stream = TcpStream::connect(addr)
             .await
             .map_err(|e| NodeDbError::sync_connection_failed(format!("connect to {addr}: {e}")))?;
+        stream.set_nodelay(true).map_err(|e| {
+            NodeDbError::sync_connection_failed(format!("set TCP_NODELAY on {addr}: {e}"))
+        })?;
         let mut conn = Self {
             stream: ConnStream::Plain(stream),
             seq: AtomicU64::new(1),
@@ -54,6 +57,9 @@ impl NativeConnection {
         let tcp = TcpStream::connect(addr)
             .await
             .map_err(|e| NodeDbError::sync_connection_failed(format!("connect to {addr}: {e}")))?;
+        tcp.set_nodelay(true).map_err(|e| {
+            NodeDbError::sync_connection_failed(format!("set TCP_NODELAY on {addr}: {e}"))
+        })?;
 
         let connector = tokio_rustls::TlsConnector::from(tls_config);
         let server_name = server_name.unwrap_or_else(|| extract_sni_host(addr));
