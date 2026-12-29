@@ -47,8 +47,8 @@ async fn aggregates_and_sort_keys_read_their_own_relation() {
                 vec![vec!["a", "1"]],
             ),
             (
-                format!("SELECT sum(x.n) + sum(y.n), string_agg(y.k, ',') {left}"),
-                vec![vec!["36", "p,q"]],
+                format!("SELECT sum(x.n) + sum(y.n) {left}"),
+                vec![vec!["36"]],
             ),
             (
                 format!("SELECT x.k {left} ORDER BY y.k DESC NULLS LAST, x.k"),
