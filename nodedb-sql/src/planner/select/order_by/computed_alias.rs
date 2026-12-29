@@ -11,7 +11,9 @@
 
 use crate::error::{Result, SqlError};
 use crate::types::plan::contains_sequence_accessor;
-use crate::types::{Projection, SortKey, SqlExpr, WindowSpec};
+use crate::types::{
+    LateralLoopPlan, LateralTopKPlan, Projection, SortKey, SqlExpr, SqlPlan, WindowSpec,
+};
 
 /// `keys` with each bare column reference that names a computed alias of
 /// `projection` replaced by that entry's expression — both at the top level
@@ -36,9 +38,39 @@ pub(crate) fn sort_by_computed_expressions(
         .collect()
 }
 
+/// Substitute aliases in `keys` for a join or lateral plan whose own body
+/// emits raw merged rows without evaluating its SELECT-list entries: a join
+/// with a star, a join whose projection will be cleared for a computed sort
+/// key, or a lateral join. Any other join keeps its evaluated aliases and only
+/// resolves positional scalar-item working keys.
+pub(super) fn substitute_join_order_keys(
+    plan: &SqlPlan,
+    keys: Vec<SortKey>,
+    clears_merged: bool,
+) -> Result<Vec<SortKey>> {
+    let has_star = |projection: &[Projection]| {
+        projection
+            .iter()
+            .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+    };
+    match plan {
+        SqlPlan::Join { projection, .. } if has_star(projection) || clears_merged => {
+            sort_by_computed_expressions(keys, projection, &[])
+        }
+        SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })
+        | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. }) => {
+            sort_by_computed_expressions(keys, projection, &[])
+        }
+        SqlPlan::Join { projection, .. } | SqlPlan::Subquery { projection, .. } => {
+            substitute_scalar_order_keys(keys, projection)
+        }
+        _ => Ok(keys),
+    }
+}
+
 /// Replace only positional scalar-item working keys in `keys` with their
 /// corresponding expressions in `projection`. Leaves ordinary aliases alone.
-pub(super) fn substitute_scalar_order_keys(
+fn substitute_scalar_order_keys(
     keys: Vec<SortKey>,
     projection: &[Projection],
 ) -> Result<Vec<SortKey>> {
@@ -392,5 +424,44 @@ mod tests {
             &keys[0].expr,
             SqlExpr::Column { table: Some(t), name } if t == "t" && name == "x"
         ));
+    }
+
+    #[test]
+    fn join_with_star_substitutes_renamed_order_by_alias() {
+        let projection = vec![
+            Projection::QualifiedStar("x".into()),
+            Projection::Computed {
+                expr: SqlExpr::Column {
+                    table: Some("y".into()),
+                    name: "n".into(),
+                },
+                alias: "yn".into(),
+            },
+        ];
+        let dummy = Box::new(SqlPlan::ConstantResult {
+            columns: Vec::new(),
+            values: Vec::new(),
+            cast_types: Vec::new(),
+            volatile: false,
+        });
+        let join = SqlPlan::Join {
+            left: dummy.clone(),
+            right: dummy,
+            on: vec![("x.id".into(), "y.id".into())],
+            join_type: crate::types::JoinType::Inner,
+            condition: None,
+            limit: None,
+            projection,
+            filters: Vec::new(),
+        };
+        let keys = substitute_join_order_keys(&join, vec![key("yn")], false).expect("keys");
+        assert!(
+            matches!(
+                &keys[0].expr,
+                SqlExpr::Column { table: Some(t), name } if t == "y" && name == "n"
+            ),
+            "expected y.n, got {:?}",
+            keys[0].expr
+        );
     }
 }
