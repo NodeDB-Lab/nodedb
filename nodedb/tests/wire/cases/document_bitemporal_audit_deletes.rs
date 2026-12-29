@@ -104,3 +104,43 @@ async fn schemaless_audit_log_shows_delete_versions() {
 async fn strict_audit_log_shows_delete_versions() {
     audit_shows_the_delete_version("document_strict", "bt_audit_del_st").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_versions_where_filters_on_injected_temporal_columns() {
+    let srv = TestServer::start().await;
+    for (engine, coll) in [
+        ("document_strict", "bt_audit_where_st"),
+        ("document_schemaless", "bt_audit_where_sl"),
+    ] {
+        srv.exec(&format!(
+            "CREATE COLLECTION {coll} (id TEXT PRIMARY KEY, v INT) \
+             WITH (engine='{engine}', bitemporal=true)"
+        ))
+        .await
+        .expect("create bitemporal collection");
+        srv.exec(&format!("INSERT INTO {coll} (id, v) VALUES ('a', 1)"))
+            .await
+            .expect("insert");
+        srv.exec(&format!("DELETE FROM {coll} WHERE id = 'a'"))
+            .await
+            .expect("delete");
+
+        let deletes = srv
+            .query_text(&format!(
+                "SELECT count(*) FROM {coll} WHERE _ts_valid_from = _ts_valid_until \
+                 AS OF SYSTEM TIME NULL"
+            ))
+            .await
+            .expect("count deletes");
+        assert_eq!(deletes, vec!["1"], "{engine}: delete version count");
+
+        let live = srv
+            .query_text(&format!(
+                "SELECT count(*) FROM {coll} WHERE _ts_valid_from < _ts_valid_until \
+                 AS OF SYSTEM TIME NULL"
+            ))
+            .await
+            .expect("count live");
+        assert_eq!(live, vec!["1"], "{engine}: live version count");
+    }
+}
