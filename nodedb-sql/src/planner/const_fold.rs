@@ -548,7 +548,7 @@ fn fold_binary(l: SqlValue, op: BinaryOp, r: SqlValue) -> FoldResult {
             ))
         }
         // Any other pair: text beside a number, a mixed `||`, a NULL.
-        (l, op, r) => return super::predicate_fold::fold_by_evaluator(l, op, r),
+        (l, op, r) => return super::predicate_fold::fold_mixed_pair(l, op, r),
     }))
 }
 

@@ -14,6 +14,7 @@ use nodedb_types::Value;
 
 use super::const_fold::{FoldResult, eval_failure};
 use super::fold_value::{ndb_to_sql_value, sql_to_ndb_value};
+use crate::error::SqlError;
 use crate::types::{BinaryOp, SqlExpr, SqlValue, UnaryOp};
 
 /// Whether `op` is a comparison, AND or OR.
@@ -71,6 +72,45 @@ pub(crate) fn fold_by_evaluator(left: SqlValue, op: BinaryOp, right: SqlValue) -
     evaluate(sql_to_ndb_value(left), op, sql_to_ndb_value(right))
 }
 
+/// [`fold_by_evaluator`] for an operand pair with no arithmetic of its own.
+///
+/// The evaluator gives NULL for arithmetic over a value that is no number.
+/// Two non-NULL constants with that result hold no answer: text that spells
+/// no number is refused, and any other pair does not fold.
+pub(crate) fn fold_mixed_pair(left: SqlValue, op: BinaryOp, right: SqlValue) -> FoldResult {
+    let arithmetic = matches!(
+        op,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+    );
+    if !arithmetic || matches!(left, SqlValue::Null) || matches!(right, SqlValue::Null) {
+        return fold_by_evaluator(left, op, right);
+    }
+    let unread = match (&left, &right) {
+        (SqlValue::String(text), number) | (number, SqlValue::String(text)) => {
+            numeric_type_name(number).map(|type_name| SqlError::InvalidTextRepresentation {
+                type_name,
+                text: text.clone(),
+            })
+        }
+        _ => None,
+    };
+    match (fold_by_evaluator(left, op, right)?, unread) {
+        (Some(SqlValue::Null), Some(refusal)) => Err(refusal),
+        (Some(SqlValue::Null), None) => Ok(None),
+        (folded, _) => Ok(folded),
+    }
+}
+
+/// The type a text operand is read as beside `number`.
+fn numeric_type_name(number: &SqlValue) -> Option<&'static str> {
+    match number {
+        SqlValue::Int(_) => Some("integer"),
+        SqlValue::Float(_) => Some("double precision"),
+        SqlValue::Decimal(_) => Some("numeric"),
+        _ => None,
+    }
+}
+
 /// `NOT value`. The row-scope evaluator runs NOT as `value = false`, so the
 /// fold does too.
 pub(crate) fn fold_not(value: SqlValue) -> FoldResult {
@@ -106,6 +146,35 @@ mod tests {
 
     fn text(s: &str) -> SqlValue {
         SqlValue::String(s.into())
+    }
+
+    #[test]
+    fn arithmetic_over_text_that_spells_no_number_is_refused() {
+        for (left, op, right) in [
+            (text("abc"), BinaryOp::Add, int(1)),
+            (int(5), BinaryOp::Sub, text("x")),
+            (text(""), BinaryOp::Mul, int(2)),
+        ] {
+            assert!(matches!(
+                fold_mixed_pair(left, op, right),
+                Err(SqlError::InvalidTextRepresentation {
+                    type_name: "integer",
+                    ..
+                })
+            ));
+        }
+        assert_ne!(
+            fold_mixed_pair(text("5"), BinaryOp::Add, int(1)).unwrap(),
+            Some(SqlValue::Null)
+        );
+        assert_eq!(
+            fold_mixed_pair(SqlValue::Null, BinaryOp::Add, int(1)).unwrap(),
+            Some(SqlValue::Null)
+        );
+        assert_eq!(
+            fold_mixed_pair(SqlValue::Bool(true), BinaryOp::Add, text("x")).unwrap(),
+            None
+        );
     }
 
     fn folded(result: FoldResult) -> SqlValue {
