@@ -165,6 +165,38 @@ fn expressions_take_the_type_their_operators_give() {
         right: lit(SqlValue::String("b".into())),
     };
     assert_eq!(name(operand_type(&concat, &scope)), "text");
+    let mut bytea_concat = SqlExpr::BinaryOp {
+        left: lit(SqlValue::Bytes(vec![0xde, 0xad])),
+        op: BinaryOp::Concat,
+        right: lit(SqlValue::String(r"\x01".into())),
+    };
+    assert_eq!(name(operand_type(&bytea_concat, &scope)), "bytea");
+    crate::planner::compare_type::type_comparisons(&mut bytea_concat, &scope)
+        .expect("bytea || untyped hex literal coerces");
+    assert!(
+        matches!(
+            bytea_concat,
+            SqlExpr::BinaryOp {
+                op: BinaryOp::Concat,
+                ref left,
+                ref right,
+            } if matches!(left.as_ref(), SqlExpr::Literal(SqlValue::Bytes(l)) if l == &[0xde, 0xad])
+                && matches!(right.as_ref(), SqlExpr::Literal(SqlValue::Bytes(r)) if r == &[0x01])
+        ),
+        "expected bytea literal coercion, got {bytea_concat:?}"
+    );
+    let mut bad_bytea_concat = SqlExpr::BinaryOp {
+        left: lit(SqlValue::Bytes(vec![0xde, 0xad])),
+        op: BinaryOp::Concat,
+        right: lit(SqlValue::String(r"\xzz".into())),
+    };
+    assert!(matches!(
+        crate::planner::compare_type::type_comparisons(&mut bad_bytea_concat, &scope),
+        Err(crate::SqlError::InvalidTextRepresentation {
+            type_name: "bytea",
+            ..
+        })
+    ));
     let column = SqlExpr::Column {
         table: None,
         name: "x".into(),

@@ -330,10 +330,16 @@ pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value
         }
         // `||` with an array joins two arrays, or adds one element.
         BinaryOp::Concat if is_array(left) || is_array(right) => Ok(array_concat(left, right)),
-        // `||` on a NULL operand is NULL, as PostgreSQL's text concat.
+        // `||` on a NULL operand is NULL, as PostgreSQL's text/bytea concat.
         BinaryOp::Concat => {
             if left.is_null() || right.is_null() {
                 return Ok(Value::Null);
+            }
+            if let (Value::Bytes(l), Value::Bytes(r)) = (left, right) {
+                let mut out = Vec::with_capacity(l.len() + r.len());
+                out.extend_from_slice(l);
+                out.extend_from_slice(r);
+                return Ok(Value::Bytes(out));
             }
             let ls = value_to_display_string(left);
             let rs = value_to_display_string(right);
@@ -669,6 +675,22 @@ mod tests {
         }
         assert_eq!(
             binop(Value::String("a".into()), BinaryOp::Concat, Value::Null),
+            Value::Null
+        );
+        assert_eq!(
+            binop(
+                Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+                BinaryOp::Concat,
+                Value::Bytes(vec![0x01])
+            ),
+            Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef, 0x01])
+        );
+        assert_eq!(
+            binop(
+                Value::Bytes(vec![0xde, 0xad]),
+                BinaryOp::Concat,
+                Value::Null
+            ),
             Value::Null
         );
     }

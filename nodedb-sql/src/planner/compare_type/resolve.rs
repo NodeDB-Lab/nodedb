@@ -42,6 +42,9 @@ pub fn type_comparisons(expr: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<(
         SqlExpr::BinaryOp { left, op, right } => {
             type_comparisons(left, scope)?;
             type_comparisons(right, scope)?;
+            if *op == BinaryOp::Concat {
+                return type_concat(left, right, scope);
+            }
             match comparison_symbol(*op) {
                 Some(symbol) => resolve_pair(symbol, left, right, scope),
                 None => Ok(()),
@@ -185,6 +188,21 @@ fn resolve_quantified_elements(
         }
     }
     Ok(())
+}
+
+/// Coerce an untyped string literal concatenated with a `BYTEA` operand
+/// (`bin || E'\\x01'` or `E'\\x01' || bin`) through `bytea` input parsing so
+/// runtime evaluation receives `Value::Bytes` on both sides.
+fn type_concat(left: &mut SqlExpr, right: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<()> {
+    match (operand_type(left, scope), operand_type(right, scope)) {
+        (OperandType::Typed(a), OperandType::Untyped) if a.class == CompareClass::Bytes => {
+            coerce_untyped(right, a, false)
+        }
+        (OperandType::Untyped, OperandType::Typed(b)) if b.class == CompareClass::Bytes => {
+            coerce_untyped(left, b, false)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The PostgreSQL operator a comparison runs as, for an error message.

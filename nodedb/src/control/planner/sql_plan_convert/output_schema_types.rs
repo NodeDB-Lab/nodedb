@@ -152,8 +152,16 @@ pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -
                     arithmetic_type(lt, rt)
                 }
             }
-            // `||` is string concatenation.
-            BinaryOp::Concat => DdlColType::Text,
+            // `||` is bytea concatenation when either operand is bytea, else text.
+            BinaryOp::Concat => {
+                let lt = infer_computed_expr_type_scoped(left, types);
+                let rt = infer_computed_expr_type_scoped(right, types);
+                if matches!(lt, DdlColType::Bytea) || matches!(rt, DdlColType::Bytea) {
+                    DdlColType::Bytea
+                } else {
+                    DdlColType::Text
+                }
+            }
         },
         SqlExpr::UnaryOp { op, expr } => match op {
             UnaryOp::Not => DdlColType::Bool,

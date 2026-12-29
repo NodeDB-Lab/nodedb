@@ -409,7 +409,11 @@ fn binary_type(
             }
         }
         BinaryOp::Concat => {
-            if is_text_like(operand_type(left, scope)) && is_text_like(operand_type(right, scope)) {
+            let lt = operand_type(left, scope);
+            let rt = operand_type(right, scope);
+            if is_bytes_concat(lt, rt) {
+                BYTEA
+            } else if is_text_like(lt) && is_text_like(rt) {
                 TEXT
             } else {
                 OperandType::Unknown
@@ -432,6 +436,19 @@ fn is_text_like(t: OperandType) -> bool {
         OperandType::Typed(p) => p.class == CompareClass::Text,
         OperandType::Untyped => true,
         OperandType::Unknown => false,
+    }
+}
+
+/// Whether `lt || rt` is PostgreSQL's `bytea || bytea` operator: two bytea
+/// operands, or a bytea operand paired with an untyped literal.
+fn is_bytes_concat(lt: OperandType, rt: OperandType) -> bool {
+    match (lt, rt) {
+        (OperandType::Typed(a), OperandType::Typed(b)) => {
+            a.class == CompareClass::Bytes && b.class == CompareClass::Bytes
+        }
+        (OperandType::Typed(a), OperandType::Untyped)
+        | (OperandType::Untyped, OperandType::Typed(a)) => a.class == CompareClass::Bytes,
+        _ => false,
     }
 }
 

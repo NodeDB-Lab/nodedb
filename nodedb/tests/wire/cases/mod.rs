@@ -56,6 +56,7 @@ mod block_recreate_events;
 mod block_recreate_policies;
 mod budget_emergency_recovery_457;
 mod bulk_dml_event_emission;
+mod bytea_concat_dml;
 mod bytea_hex_literals;
 mod cagg_create_permission;
 mod call_and_event_admin_guard;
