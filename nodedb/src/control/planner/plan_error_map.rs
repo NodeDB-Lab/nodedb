@@ -130,6 +130,13 @@ pub(crate) fn map_plan_error(
             )
             .into()
         }
+        nodedb_sql::SqlError::InvalidNtileArgument { detail } => {
+            crate::control::server::shared::ddl::DdlError::new(
+                nodedb_types::error::sqlstate::INVALID_ARGUMENT_FOR_NTILE_FUNCTION,
+                detail,
+            )
+            .into()
+        }
         nodedb_sql::SqlError::InvalidColumnReference { detail, secondary } => {
             crate::Error::InvalidColumnReference { detail, secondary }
         }

@@ -285,7 +285,9 @@ pub fn code_for_sqlstate(sqlstate_str: &str) -> ErrorCode {
         sqlstate::CARDINALITY_VIOLATION => ErrorCode::CARDINALITY_VIOLATION,
         // A bad parameter value or COPY file format is a data exception:
         // class `22`, the class the code renders back.
-        "22023" | sqlstate::BAD_COPY_FILE_FORMAT => ErrorCode::DATA_EXCEPTION,
+        "22023"
+        | sqlstate::BAD_COPY_FILE_FORMAT
+        | sqlstate::INVALID_ARGUMENT_FOR_NTILE_FUNCTION => ErrorCode::DATA_EXCEPTION,
         sqlstate::NUMERIC_VALUE_OUT_OF_RANGE => ErrorCode::OVERFLOW,
         sqlstate::DIVISION_BY_ZERO => ErrorCode::DIVISION_BY_ZERO,
         sqlstate::INVALID_LIMIT_VALUE => ErrorCode::INVALID_LIMIT_VALUE,

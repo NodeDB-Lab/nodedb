@@ -384,6 +384,7 @@ mod nested_cte_and_temporal;
 mod non_epic_index_range;
 mod non_epic_top_lateral;
 mod not_operator_boolean_only;
+mod ntile_invalid_argument;
 mod null_comparison_semantics;
 mod object_literal_array_insert;
 mod object_literal_dml_row_level_security;

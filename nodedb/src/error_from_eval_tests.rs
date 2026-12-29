@@ -68,3 +68,18 @@ fn range_faults_keep_their_class() {
         other => panic!("expected Error::NumericValueOutOfRange, got {other:?}"),
     }
 }
+
+#[test]
+fn ntile_argument_value_fault_keeps_sqlstate_22014() {
+    let e = nodedb_query::EvalError::ArgumentValue {
+        function: "ntile",
+        position: 1,
+        reason: "must be greater than zero".into(),
+    };
+    let mapped = Error::from(e);
+    let (_, sqlstate, _) = crate::control::server::pgwire::types::error_to_sqlstate(&mapped);
+    assert_eq!(
+        sqlstate,
+        nodedb_types::error::sqlstate::INVALID_ARGUMENT_FOR_NTILE_FUNCTION
+    );
+}

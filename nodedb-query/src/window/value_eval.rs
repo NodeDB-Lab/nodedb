@@ -55,6 +55,8 @@ pub fn evaluate_window_functions_value(
     for spec in specs {
         if spec.func_name == "nth_value" {
             parse_nth_position(spec)?;
+        } else if spec.func_name == "ntile" {
+            ntile_count(spec)?;
         }
         let partitions = build_value_partitions(rows, column_index, crs, spec)?;
         let write_col = rows.first().map(|r| r.len()).unwrap_or(0);

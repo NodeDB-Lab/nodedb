@@ -193,6 +193,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
             sqlstate::GROUPING_ERROR
         }
         SqlError::WindowingError { .. } => sqlstate::WINDOWING_ERROR,
+        SqlError::InvalidNtileArgument { .. } => sqlstate::INVALID_ARGUMENT_FOR_NTILE_FUNCTION,
         SqlError::InvalidColumnReference { .. } => sqlstate::INVALID_COLUMN_REFERENCE,
         SqlError::InvalidFromReference { .. } => sqlstate::UNDEFINED_TABLE,
         SqlError::TextColumn { fault, .. } => fault.sqlstate(),

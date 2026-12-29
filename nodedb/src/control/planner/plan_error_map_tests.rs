@@ -54,3 +54,16 @@ fn a_datetime_field_overflow_maps_to_datetime_field_overflow() {
         crate::Error::DatetimeFieldOverflow { .. }
     ));
 }
+
+#[test]
+fn an_invalid_ntile_argument_maps_to_sqlstate_22014() {
+    let error = nodedb_sql::SqlError::InvalidNtileArgument {
+        detail: "argument of ntile must be greater than zero".into(),
+    };
+    let mapped = map_plan_error(error, TenantId::new(1));
+    let (_, sqlstate, _) = crate::control::server::pgwire::types::error_to_sqlstate(&mapped);
+    assert_eq!(
+        sqlstate,
+        nodedb_types::error::sqlstate::INVALID_ARGUMENT_FOR_NTILE_FUNCTION
+    );
+}

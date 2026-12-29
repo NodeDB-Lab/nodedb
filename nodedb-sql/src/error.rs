@@ -117,6 +117,11 @@ pub enum SqlError {
     #[error("{detail}")]
     WindowingError { detail: String },
 
+    /// `ntile(n)` called with `n <= 0`. PostgreSQL rejects the same input with
+    /// SQLSTATE `22014` (`invalid_argument_for_ntile_function`).
+    #[error("{detail}")]
+    InvalidNtileArgument { detail: String },
+
     /// A clause takes a value of a type it cannot use, such as a WHERE whose
     /// value is no boolean. PostgreSQL rejects the same input with SQLSTATE
     /// `42804` (`datatype_mismatch`).

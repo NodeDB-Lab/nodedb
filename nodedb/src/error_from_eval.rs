@@ -12,6 +12,13 @@ impl From<nodedb_query::EvalError> for Error {
         match e {
             nodedb_query::EvalError::DivisionByZero => Self::DivisionByZero,
             nodedb_query::EvalError::UnknownFunction { name } => Self::UndefinedFunction { name },
+            e @ nodedb_query::EvalError::ArgumentValue {
+                function: "ntile", ..
+            } => crate::control::server::shared::ddl::DdlError::new(
+                nodedb_types::error::sqlstate::INVALID_ARGUMENT_FOR_NTILE_FUNCTION,
+                e.to_string(),
+            )
+            .into(),
             e @ (nodedb_query::EvalError::VectorDimensionMismatch { .. }
             | nodedb_query::EvalError::ArgumentType { .. }
             | nodedb_query::EvalError::InvalidJsonPath { .. }
