@@ -88,7 +88,7 @@ fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec
     for key in sort_keys {
         match &key.expr {
             SqlExpr::Column { table, name } => {
-                if !projects_column(&original, table.as_deref(), name) {
+                if !projects_column(&original, table.as_deref(), name, merged_rows) {
                     projection.push(Projection::Column(qualified_name(table.as_deref(), name)));
                     widened = true;
                 }
@@ -116,7 +116,7 @@ fn retain_sort_columns(input: &mut SqlPlan, sort_keys: &[SortKey]) -> Result<Vec
                     });
                 }
                 for (table, name) in cols {
-                    if !projects_column(&original, table.as_deref(), name) {
+                    if !projects_column(&original, table.as_deref(), name, merged_rows) {
                         let qualified = qualified_name(table.as_deref(), name);
                         if !projection.iter().any(|p| matches!(p, Projection::Column(c) if c.eq_ignore_ascii_case(&qualified))) {
                             projection.push(Projection::Column(qualified));
@@ -227,7 +227,16 @@ fn collect_expr_columns<'a>(
 /// A qualified column is emitted only by an entry that reads it. An entry of
 /// another relation can share its name: `SELECT x.name ... ORDER BY y.name`
 /// projects no `y.name`, and neither does `x.id AS name`.
-fn projects_column(projection: &[Projection], table: Option<&str>, name: &str) -> bool {
+///
+/// Over merged join rows (`merged_rows`) a qualified key reads the row key
+/// `x.name`. A renamed entry writes its value under the alias alone, also when
+/// the alias repeats the name: `SELECT x.name AS name ... ORDER BY x.name`.
+fn projects_column(
+    projection: &[Projection],
+    table: Option<&str>,
+    name: &str,
+    merged_rows: bool,
+) -> bool {
     let reads = |other: Option<&str>, column: &str| {
         column.eq_ignore_ascii_case(name)
             && match (other, table) {
@@ -243,7 +252,8 @@ fn projects_column(projection: &[Projection], table: Option<&str>, name: &str) -
         Projection::Computed { alias, expr } => {
             alias.eq_ignore_ascii_case(name)
                 && (table.is_none()
-                    || matches!(expr, SqlExpr::Column { table: other, name: column }
+                    || !merged_rows
+                        && matches!(expr, SqlExpr::Column { table: other, name: column }
                         if reads(other.as_deref(), column)))
         }
         Projection::CpComputed { alias, .. } => table.is_none() && alias.eq_ignore_ascii_case(name),
@@ -315,20 +325,32 @@ mod tests {
             alias: "k".into(),
         };
         let other = [Projection::Column("x.k".into())];
-        assert!(!projects_column(&other, Some("y"), "k"));
-        assert!(projects_column(&other, Some("x"), "k"));
-        assert!(projects_column(&other, None, "k"));
+        assert!(!projects_column(&other, Some("y"), "k", false));
+        assert!(projects_column(&other, Some("x"), "k", false));
+        assert!(projects_column(&other, None, "k", false));
         assert!(!projects_column(
             &[renamed(column("x", "n"))],
             Some("y"),
-            "k"
+            "k",
+            false
         ));
         assert!(projects_column(
             &[renamed(column("y", "k"))],
             Some("y"),
-            "k"
+            "k",
+            false
         ));
-        assert!(projects_column(&[renamed(column("x", "n"))], None, "k"));
+        assert!(projects_column(
+            &[renamed(column("x", "n"))],
+            None,
+            "k",
+            false
+        ));
+        // A merged row holds the renamed value under `k`, not under `y.k`.
+        let renamed_to_itself = [renamed(column("y", "k"))];
+        assert!(!projects_column(&renamed_to_itself, Some("y"), "k", true));
+        assert!(projects_column(&renamed_to_itself, None, "k", true));
+        assert!(projects_column(&other, Some("x"), "k", true));
     }
 
     #[test]
