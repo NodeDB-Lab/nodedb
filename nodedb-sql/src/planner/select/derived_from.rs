@@ -5,7 +5,7 @@
 use sqlparser::ast::{self, Select};
 
 use super::cte_catalog::CteCatalog;
-use super::derived_output::rekey_join_output;
+use super::derived_output::body_under_column_list;
 use super::entry::plan_query;
 use super::helpers::plain_table_factor;
 use super::query_tail::QueryTail;
@@ -74,6 +74,8 @@ pub(in crate::planner::select) fn try_plan_derived_from(
         functions,
         temporal,
     )?;
+    // The outer query reads the body by its output names.
+    let body = body_under_column_list(inner_plan, &alias_name, &star, &declared)?;
     let derived_catalog = CteCatalog {
         inner: catalog,
         relations: vec![(
@@ -100,8 +102,7 @@ pub(in crate::planner::select) fn try_plan_derived_from(
 
     Ok(Some(PlannedSelect {
         plan: SqlPlan::Cte(CtePlan {
-            // The outer query reads the body by its output names.
-            definitions: vec![(alias_name, rekey_join_output(inner_plan))],
+            definitions: vec![(alias_name, body)],
             outer: Box::new(outer.plan),
         }),
         scope: outer.scope,

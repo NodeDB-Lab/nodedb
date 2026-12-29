@@ -9,6 +9,7 @@ mod aggregate_non_finite_float;
 mod aggregate_over_join;
 mod aggregate_routing_multicore;
 mod alert_webhook_egress;
+mod alias_column_list;
 mod alias_join_and_aggregate;
 mod alter_add_column_columnar_family;
 mod alter_add_column_engines;
