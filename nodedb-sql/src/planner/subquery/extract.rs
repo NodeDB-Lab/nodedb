@@ -112,6 +112,7 @@ pub fn extract_subqueries(
         let (joins, qualifiers) = super::quantified_scalar::rewrite_quantified_exprs(
             rem,
             extracted.scalar_values.len(),
+            super::quantified_scalar::ScalarSubqueries::Join,
             outer,
             catalog,
             functions,
@@ -352,12 +353,33 @@ mod tests {
     }
 
     #[test]
-    fn non_conjunct_where_quantified_subqueries_lower_as_scalar_joins() {
+    fn non_conjunct_where_subqueries_lower_as_scalar_joins() {
         let cat = strict_catalog();
         for sql in [
             "SELECT id FROM t WHERE id = 'a' OR n = ANY (SELECT n FROM s)",
             "SELECT id FROM t WHERE (n = ALL (SELECT n FROM s)) IS FALSE",
             "SELECT id FROM t WHERE CASE WHEN id = 'a' THEN n = ANY (SELECT n FROM s) ELSE false END",
+        ] {
+            let planned = plan(sql, &cat).expect(sql);
+            assert!(
+                matches!(
+                    planned,
+                    SqlPlan::Join {
+                        join_type: JoinType::ScalarCross,
+                        filters: ref f,
+                        ..
+                    } if !f.is_empty()
+                ),
+                "expected filtered ScalarCross Join for `{sql}`, got {planned:?}"
+            );
+        }
+
+        // A scalar subquery joins wherever the predicate holds it.
+        for sql in [
+            "SELECT id FROM t WHERE n > (SELECT count(*) FROM s) - 1",
+            "SELECT id FROM t WHERE id = 'a' OR n > (SELECT max(n) FROM s)",
+            "SELECT id FROM t WHERE NOT (n > (SELECT max(n) FROM s))",
+            "SELECT id FROM t WHERE (SELECT max(n) FROM s) IS NULL",
         ] {
             let planned = plan(sql, &cat).expect(sql);
             assert!(
