@@ -3,6 +3,7 @@
 //! Control operation handlers — module root.
 
 pub mod calvin;
+pub(in crate::data::executor) mod calvin_overlay_cas;
 mod calvin_overlay_stage;
 mod calvin_overlay_stage_bulk;
 mod calvin_overlay_stage_bulk_dispatch;

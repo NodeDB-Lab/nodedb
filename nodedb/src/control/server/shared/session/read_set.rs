@@ -213,7 +213,7 @@ pub async fn record_read_set(
         found,
     } = capture;
 
-    let key = read_key_of(plan, found);
+    let mut key = read_key_of(plan, found);
     let collection = extract_collection(plan)
         .map(String::from)
         .unwrap_or_default();
@@ -224,7 +224,7 @@ pub async fn record_read_set(
         .get_current_database(session_id)
         .unwrap_or(DatabaseId::DEFAULT);
 
-    let entries = ReadTree {
+    let mut entries = ReadTree {
         plan,
         read_vshards,
         found,
@@ -234,6 +234,12 @@ pub async fn record_read_set(
     .entries();
     if entries.is_empty() {
         return;
+    }
+
+    if let Some(narrowed) =
+        narrow_pk_predicate_key(state, database_id, tenant_id, plan, &mut entries)
+    {
+        key = narrowed;
     }
 
     sessions.record_read_entries(session_id, entries);
@@ -383,6 +389,99 @@ fn lock_key_to_wire(key: &LockKey) -> LockKeyWire {
             index: index.to_string(),
             value: value.to_vec(),
         },
+    }
+}
+
+/// Narrow a collection-scoped `ReadKey::Predicate` for a document
+/// `Scan`/`BulkUpdate`/`BulkDelete` whose top-level `AND` filters constrain
+/// the collection's single primary-key column by equality (`id = X AND ...`)
+/// to `ReadKey::Point { repr: ReadPoint::Surrogate(s) }` when `X` resolves to
+/// a bound surrogate (`#760`).
+///
+/// Leaves `ReadKey::Predicate` intact on miss, non-PK/composite-PK queries,
+/// decode errors, or lookup errors so phantom protection never weakens.
+fn narrow_pk_predicate_key(
+    state: &SharedState,
+    database_id: DatabaseId,
+    tenant_id: TenantId,
+    plan: &PhysicalPlan,
+    entries: &mut [ReadSetEntry],
+) -> Option<ReadKey> {
+    use nodedb_physical::physical_plan::DocumentOp;
+    use nodedb_query::scan_filter::FilterOp;
+
+    let (collection, filters) = match plan {
+        PhysicalPlan::Document(
+            DocumentOp::Scan {
+                collection,
+                filters,
+                ..
+            }
+            | DocumentOp::BulkUpdate {
+                collection,
+                filters,
+                ..
+            }
+            | DocumentOp::BulkDelete {
+                collection,
+                filters,
+                ..
+            },
+        ) if !filters.is_empty() => (collection, filters),
+        _ => return None,
+    };
+
+    let collection_key =
+        nodedb_types::CollectionKey::from_qualified_str(database_id, collection.as_str()).ok()?;
+    let declared_pk = state
+        .credentials
+        .catalog()
+        .declared_primary_key(database_id, tenant_id.as_u64(), collection_key.name())
+        .ok()?;
+    let pk_col = match declared_pk.as_slice() {
+        [single] => single.as_str(),
+        [] => nodedb_types::DEFAULT_IDENTITY_COLUMN,
+        // Composite PK: a single-column equality does not address one row.
+        _ => return None,
+    };
+
+    let decoded =
+        crate::bridge::scan_filter::decode_scan_filters(filters, "read-set pk narrow").ok()?;
+    let pk_bytes = decoded.iter().find_map(|f| {
+        if f.op != FilterOp::Eq || f.field != pk_col {
+            return None;
+        }
+        scalar_pk_bytes(&f.value)
+    })?;
+
+    let surrogate = state
+        .surrogate_assigner
+        .lookup_bound(collection_key, tenant_id, &pk_bytes)
+        .ok()??;
+    let narrowed = ReadKey::Point {
+        repr: ReadPoint::Surrogate(surrogate.as_u32()),
+    };
+
+    let mut matched = false;
+    for entry in entries.iter_mut() {
+        if entry.home.is_none()
+            && entry.collection == collection.as_str()
+            && matches!(entry.key, ReadKey::Predicate)
+        {
+            entry.key = narrowed.clone();
+            matched = true;
+        }
+    }
+    matched.then_some(narrowed)
+}
+
+fn scalar_pk_bytes(value: &nodedb_types::Value) -> Option<Vec<u8>> {
+    use nodedb_types::Value;
+    match value {
+        Value::String(s) => Some(s.as_bytes().to_vec()),
+        Value::Integer(i) => Some(i.to_string().into_bytes()),
+        Value::Bool(b) => Some(b.to_string().into_bytes()),
+        _ => None,
     }
 }
 
