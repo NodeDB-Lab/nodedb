@@ -109,7 +109,7 @@ fn validate_arg(
     }
 }
 
-pub(super) fn function_arg_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
+pub(crate) fn function_arg_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
     if let SqlExpr::Function { name, .. } = expr {
         let registry = crate::planner::const_fold::default_registry();
         if let Some(meta) = registry.lookup(&name.to_ascii_lowercase())

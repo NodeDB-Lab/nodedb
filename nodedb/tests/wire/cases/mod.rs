@@ -165,6 +165,7 @@ mod declared_width_computed_writes;
 mod define_event_per_target_alter;
 mod define_field_type_update;
 mod delete_limit;
+mod derived_aliased_column_type;
 mod derived_join_output_names;
 mod derived_star_projection_order;
 mod describe_columns_539;

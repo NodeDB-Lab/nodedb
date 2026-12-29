@@ -168,8 +168,14 @@ fn extract_equi_keys(
                 let (l_key, l_side) = resolve_join_operand(scope, l, left_ids, right_ids)?;
                 let (r_key, r_side) = resolve_join_operand(scope, r, left_ids, right_ids)?;
                 match (l_side, r_side) {
-                    (OperandSide::Left, OperandSide::Right) => keys.push((l_key, r_key)),
-                    (OperandSide::Right, OperandSide::Left) => keys.push((r_key, l_key)),
+                    (OperandSide::Left, OperandSide::Right) => {
+                        check_equi_key_types(scope, &l_key, &r_key)?;
+                        keys.push((l_key, r_key));
+                    }
+                    (OperandSide::Right, OperandSide::Left) => {
+                        check_equi_key_types(scope, &r_key, &l_key)?;
+                        keys.push((r_key, l_key));
+                    }
                     _ => non_equi.push(expr.clone()),
                 }
             } else {
@@ -183,11 +189,10 @@ fn extract_equi_keys(
     Ok(())
 }
 
-/// Verify an equi-join key pair `(l_key, r_key)` obeys the same comparison
-/// type rules as `WHERE` and non-equi `ON` predicates (preserving the text PK
-/// allowance handled by `compare_type`).
-fn check_equi_key_types(l_key: &str, r_key: &str, scope: &TableScope) -> Result<()> {
-    let col_expr = |key: &str| match key.rsplit_once('.') {
+/// Check that an equi-join key pair `(left, right)` compares compatible
+/// plan-time types under the shared comparison rule (`type_comparisons`).
+fn check_equi_key_types(scope: &TableScope, left: &str, right: &str) -> Result<()> {
+    let to_col = |key: &str| match key.rsplit_once('.') {
         Some((table, name)) => SqlExpr::Column {
             table: Some(table.to_string()),
             name: name.to_string(),
@@ -198,9 +203,9 @@ fn check_equi_key_types(l_key: &str, r_key: &str, scope: &TableScope) -> Result<
         },
     };
     let mut eq = SqlExpr::BinaryOp {
-        left: Box::new(col_expr(l_key)),
-        op: crate::types::BinaryOp::Eq,
-        right: Box::new(col_expr(r_key)),
+        left: Box::new(to_col(left)),
+        op: BinaryOp::Eq,
+        right: Box::new(to_col(right)),
     };
     crate::planner::compare_type::type_comparisons(&mut eq, &ColumnScope::Relations(scope))
 }

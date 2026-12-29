@@ -7,11 +7,14 @@ use sqlparser::ast::{self, Expr, SelectItem, SelectItemQualifiedWildcardKind, Se
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
+use crate::planner::compare_type::{OperandType, PgType, function_arg_type};
 use crate::planner::cte::join_constraint;
+use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
 use crate::resolver::star::relation_star;
 use crate::temporal::TemporalScope;
 use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlCatalog, SqlDataType, SqlPlan};
+use nodedb_types::columnar::{FloatWidth, IntWidth};
 
 /// The relation a subquery alias exposes.
 ///
@@ -340,10 +343,12 @@ fn infer_select_projection(
                     None => open = true,
                 }
             }
-            SelectItem::ExprWithAlias { alias, .. } => {
-                columns.push(ProjectedColumn::named(synthetic_column(&normalize_ident(
-                    alias,
-                ))));
+            SelectItem::ExprWithAlias { expr, alias } => {
+                columns.push(ProjectedColumn::named(inferred_column(
+                    &scope,
+                    expr,
+                    &normalize_ident(alias),
+                )));
             }
             SelectItem::UnnamedExpr(expr) => {
                 columns.push(ProjectedColumn::named(unnamed_column(&scope, expr)));
@@ -366,9 +371,21 @@ fn infer_select_projection(
 /// The column an unaliased projection item exposes.
 ///
 /// A bare or two-part column reference keeps the source column's declared
-/// type. Anything else takes its rendered form as its name, matching how the
-/// projection converter names a computed output.
+/// name and type. Any other expression takes its rendered form as its name
+/// and its plan-time expression type when known.
 fn unnamed_column(scope: &TableScope, expr: &Expr) -> ColumnInfo {
+    let name = match expr {
+        Expr::Identifier(ident) => normalize_ident(ident),
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => normalize_ident(&parts[1]),
+        _ => crate::planner::select::helpers::unaliased_item_name(expr),
+    };
+    inferred_column(scope, expr, &name)
+}
+
+/// The column `expr` exposes under `name`, keeping its declared column type
+/// when `expr` names a column of `scope` and otherwise its plan-time
+/// expression type.
+fn inferred_column(scope: &TableScope, expr: &Expr, name: &str) -> ColumnInfo {
     let named = match expr {
         Expr::Identifier(ident) => Some((None, normalize_ident(ident))),
         Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
@@ -376,15 +393,54 @@ fn unnamed_column(scope: &TableScope, expr: &Expr) -> ColumnInfo {
         }
         _ => None,
     };
-    match named {
-        Some((qualifier, name)) => match scope.declared_column(qualifier.as_deref(), &name) {
+    if let Some((qualifier, col_name)) = named {
+        return match scope.declared_column(qualifier.as_deref(), &col_name) {
             Some(column) => ColumnInfo {
-                name,
+                name: name.to_string(),
                 ..column.clone()
             },
-            None => synthetic_column(&name),
-        },
-        None => synthetic_column(&crate::planner::select::helpers::unaliased_item_name(expr)),
+            None => synthetic_column(name),
+        };
+    }
+    let col_scope = ColumnScope::Relations(scope);
+    let Ok(converted) = crate::resolver::expr::convert_expr(expr, &col_scope) else {
+        return synthetic_column(name);
+    };
+    match function_arg_type(&converted, &col_scope) {
+        OperandType::Typed(pg) => column_from_pg_type(name, pg),
+        OperandType::Untyped | OperandType::Unknown => synthetic_column(name),
+    }
+}
+
+/// A derived column carrying the `SqlDataType` and width corresponding to `pg`.
+fn column_from_pg_type(name: &str, pg: PgType) -> ColumnInfo {
+    let (data_type, int_width, float_width, raw_type) = match pg.name {
+        "smallint" => (SqlDataType::Int64, Some(IntWidth::I16), None, None),
+        "integer" => (SqlDataType::Int64, Some(IntWidth::I32), None, None),
+        "bigint" => (SqlDataType::Int64, Some(IntWidth::I64), None, None),
+        "real" => (SqlDataType::Float64, None, Some(FloatWidth::F32), None),
+        "double precision" => (SqlDataType::Float64, None, Some(FloatWidth::F64), None),
+        "numeric" => (SqlDataType::Decimal(None), None, None, None),
+        "text" => (SqlDataType::String, None, None, None),
+        "boolean" => (SqlDataType::Bool, None, None, None),
+        "timestamp without time zone" => (SqlDataType::Timestamp, None, None, None),
+        "timestamp with time zone" => (SqlDataType::Timestamptz, None, None, None),
+        "uuid" => (SqlDataType::Uuid, None, None, None),
+        "bytea" => (SqlDataType::Bytes, None, None, None),
+        "jsonb" => (SqlDataType::Json, None, None, None),
+        "geometry" => (SqlDataType::Geometry, None, None, None),
+        "anyarray" => (SqlDataType::Json, None, None, Some("ARRAY".to_string())),
+        _ => return synthetic_column(name),
+    };
+    ColumnInfo {
+        name: name.to_string(),
+        data_type,
+        nullable: true,
+        is_primary_key: false,
+        default: None,
+        raw_type,
+        int_width,
+        float_width,
     }
 }
 
@@ -499,6 +555,20 @@ mod tests {
         ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
             Ok(match name {
                 "src" => Some(strict("src", &["a", "b"])),
+                "labels" => {
+                    let mut info = strict("labels", &["id"]);
+                    info.columns.push(ColumnInfo {
+                        name: "g".into(),
+                        data_type: SqlDataType::String,
+                        nullable: false,
+                        is_primary_key: false,
+                        default: None,
+                        raw_type: None,
+                        int_width: None,
+                        float_width: None,
+                    });
+                    Some(info)
+                }
                 "loose" => {
                     let mut info = strict("loose", &["x"]);
                     info.engine = EngineType::DocumentSchemaless;
@@ -556,10 +626,34 @@ mod tests {
     }
 
     #[test]
-    fn alias_names_the_output_column() {
-        let info = infer("SELECT a + 1 AS total FROM src");
+    fn alias_names_the_output_column_and_keeps_its_expression_type() {
+        let info = infer("SELECT a + 1 AS total, a AS k, a % 2 AS parity FROM src");
         assert_eq!(info.columns[0].name, "total");
-        assert_eq!(info.columns[0].data_type, SqlDataType::Unknown);
+        assert_eq!(info.columns[0].data_type, SqlDataType::Int64);
+        assert_eq!(info.columns[1].name, "k");
+        assert_eq!(info.columns[1].data_type, SqlDataType::Int64);
+        assert_eq!(info.columns[2].name, "parity");
+        assert_eq!(info.columns[2].data_type, SqlDataType::Int64);
+
+        let plan = |sql: &str| {
+            crate::planner::select::plan_query(
+                &parse_query(sql),
+                &TestCatalog,
+                &crate::functions::registry::FunctionRegistry::new(),
+                TemporalScope::default(),
+            )
+        };
+        for bad in [
+            "SELECT * FROM (SELECT a % 2 AS k FROM src) q JOIN labels r ON q.k = r.g",
+            "SELECT * FROM (SELECT a AS k FROM src) q JOIN labels r ON q.k = r.g",
+            "WITH q AS (SELECT a % 2 AS k FROM src) SELECT * FROM q JOIN labels r ON q.k = r.g",
+        ] {
+            assert!(
+                matches!(plan(bad), Err(SqlError::UndefinedOperator { .. })),
+                "expected 42883 for `{bad}`, got {:?}",
+                plan(bad)
+            );
+        }
     }
 
     #[test]
