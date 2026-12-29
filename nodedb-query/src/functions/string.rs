@@ -126,6 +126,9 @@ fn eval_replace(args: &[Value]) -> Result<Value, EvalError> {
     let Some(to) = req_text_arg(args, 2, "replace")? else {
         return Ok(Value::Null);
     };
+    if from.is_empty() {
+        return Ok(Value::String(s));
+    }
     Ok(Value::String(s.replace(&from, &to)))
 }
 
@@ -255,6 +258,49 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             Value::Null
+        );
+    }
+
+    #[test]
+    fn replace_with_empty_search_string_returns_input_unchanged() {
+        assert_eq!(
+            try_eval(
+                "replace",
+                &[
+                    Value::String("aaa".into()),
+                    Value::String(String::new()),
+                    Value::String("b".into()),
+                ]
+            )
+            .unwrap()
+            .unwrap(),
+            Value::String("aaa".into())
+        );
+        assert_eq!(
+            try_eval(
+                "replace",
+                &[
+                    Value::String(String::new()),
+                    Value::String(String::new()),
+                    Value::String("b".into()),
+                ]
+            )
+            .unwrap()
+            .unwrap(),
+            Value::String(String::new())
+        );
+        assert_eq!(
+            try_eval(
+                "replace",
+                &[
+                    Value::String("aaa".into()),
+                    Value::String("a".into()),
+                    Value::String("b".into()),
+                ]
+            )
+            .unwrap()
+            .unwrap(),
+            Value::String("bbb".into())
         );
     }
 }
