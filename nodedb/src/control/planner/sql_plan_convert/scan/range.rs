@@ -9,7 +9,7 @@ use nodedb_types::{DatabaseId, SystemTimeScope, TenantId};
 
 use super::super::aggregate::extract_projection_names;
 use super::super::filter::serialize_filters;
-use super::super::value::sql_value_to_index_text;
+use super::super::value::sql_value_to_index_text_opt;
 
 pub(in crate::control::planner::sql_plan_convert) fn convert_document_index_range(
     plan: &RangeScanPlan,
@@ -24,14 +24,14 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_document_index_rang
             ),
         });
     }
+    // `AsOf(ms)` is a wall-clock timestamp, not a `sys_from` ordinal.
     let sys_cutoff = match plan.temporal.system_time {
         SystemTimeScope::Current | SystemTimeScope::TxnSnapshot { .. } => None,
-        SystemTimeScope::AsOf(ms) => Some(ms),
         SystemTimeScope::Pinned { ordinal, .. } => Some(ordinal),
-        SystemTimeScope::AllVersions => {
+        SystemTimeScope::AsOf(_) | SystemTimeScope::AllVersions => {
             return Err(crate::Error::PlanError {
                 detail: format!(
-                    "index range scan on '{}' cannot list every version",
+                    "index range scan on '{}' requires Current or Pinned system time",
                     plan.collection
                 ),
             });
@@ -41,14 +41,32 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_document_index_rang
     let collection_key = nodedb_types::CollectionKey::from_bare(database_id, &plan.collection);
     let qualified_collection =
         nodedb_types::QualifiedCollection::new(database_id, &plan.collection);
-    let lower = plan
-        .lower
-        .as_ref()
-        .map(|v| sql_value_to_index_text(v).into_bytes());
-    let upper = plan
-        .upper
-        .as_ref()
-        .map(|v| sql_value_to_index_text(v).into_bytes());
+    let lower = match plan.lower.as_ref() {
+        Some(v) => Some(
+            sql_value_to_index_text_opt(v)
+                .ok_or_else(|| crate::Error::PlanError {
+                    detail: format!(
+                        "index range scan on '{}' received non-indexable lower bound",
+                        plan.collection
+                    ),
+                })?
+                .into_bytes(),
+        ),
+        None => None,
+    };
+    let upper = match plan.upper.as_ref() {
+        Some(v) => Some(
+            sql_value_to_index_text_opt(v)
+                .ok_or_else(|| crate::Error::PlanError {
+                    detail: format!(
+                        "index range scan on '{}' received non-indexable upper bound",
+                        plan.collection
+                    ),
+                })?
+                .into_bytes(),
+        ),
+        None => None,
+    };
     let filter_bytes = serialize_filters(&plan.filters)?;
     let proj_names = extract_projection_names(&plan.projection, &[]);
     let vshard = collection_key.vshard();

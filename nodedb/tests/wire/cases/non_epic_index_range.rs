@@ -38,13 +38,13 @@ async fn indexed_numeric_range_and_order_by_asc_desc_limit_strict() {
 
     // Strict numeric order (never lexical "-100" < "-5" < "0" < "10" < "100" < "2").
     let asc = server
-        .query_text("SELECT id FROM r759_num ORDER BY n ASC LIMIT 3")
+        .query_text("SELECT id FROM r759_num WHERE n IS NOT NULL ORDER BY n ASC LIMIT 3")
         .await
         .expect("order asc");
     assert_eq!(asc, vec!["a", "b", "c"]);
 
     let desc = server
-        .query_text("SELECT id FROM r759_num ORDER BY n DESC LIMIT 3")
+        .query_text("SELECT id FROM r759_num WHERE n IS NOT NULL ORDER BY n DESC LIMIT 3")
         .await
         .expect("order desc");
     assert_eq!(desc, vec!["f", "e", "d"]);
@@ -80,7 +80,7 @@ async fn indexed_numeric_range_and_order_by_asc_desc_limit_strict() {
     assert_eq!(between, vec!["b", "c", "d", "e"]);
 
     let explain = server
-        .query_text("EXPLAIN SELECT id FROM r759_num ORDER BY n DESC LIMIT 3")
+        .query_text("EXPLAIN SELECT id FROM r759_num WHERE n IS NOT NULL ORDER BY n DESC LIMIT 3")
         .await
         .expect("explain");
     let joined = explain.join("\n");
@@ -88,6 +88,12 @@ async fn indexed_numeric_range_and_order_by_asc_desc_limit_strict() {
         joined.contains("RangeScan"),
         "expected RangeScan in EXPLAIN, got:\n{joined}"
     );
+
+    let empty_between = server
+        .query_text("SELECT id FROM r759_num WHERE n BETWEEN 10 AND -5")
+        .await
+        .expect("reversed between");
+    assert!(empty_between.is_empty());
 }
 
 #[tokio::test]
@@ -117,7 +123,7 @@ async fn indexed_text_range_and_desc_limit_schemaless() {
     }
 
     let desc = server
-        .query_text("SELECT id FROM r759_txt ORDER BY ts DESC LIMIT 2")
+        .query_text("SELECT id FROM r759_txt WHERE ts IS NOT NULL ORDER BY ts DESC LIMIT 2")
         .await
         .expect("text desc limit");
     assert_eq!(desc, vec!["t4", "t3"]);
@@ -133,7 +139,7 @@ async fn indexed_text_range_and_desc_limit_schemaless() {
     assert_eq!(between, vec!["t2", "t3"]);
 
     let explain = server
-        .query_text("EXPLAIN SELECT id FROM r759_txt ORDER BY ts DESC LIMIT 2")
+        .query_text("EXPLAIN SELECT id FROM r759_txt WHERE ts IS NOT NULL ORDER BY ts DESC LIMIT 2")
         .await
         .expect("explain");
     let joined = explain.join("\n");

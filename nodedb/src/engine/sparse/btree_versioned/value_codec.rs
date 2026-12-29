@@ -79,6 +79,30 @@ pub fn encode_i64(value: i64) -> String {
     format!("n:{ordered:016x}{delta_u16:04x}")
 }
 
+/// Encode an unsigned 64-bit integer using the unified numeric format,
+/// preserving exact precision above `i64::MAX` via an `i128` delta.
+#[inline]
+pub fn encode_u64(value: u64) -> String {
+    let as_f64 = value as f64;
+    let ordered = ieee_ordered_u64(as_f64);
+    let delta = (value as i128) - (as_f64 as i128);
+    let delta_u16 = (delta + 0x8000) as u16;
+    format!("n:{ordered:016x}{delta_u16:04x}")
+}
+
+/// Encode a `Decimal` numerically: exact `i64` values use [`encode_i64`];
+/// fractional or wider values use [`encode_f64`].
+#[inline]
+pub fn encode_decimal(value: &rust_decimal::Decimal) -> Option<String> {
+    use rust_decimal::prelude::ToPrimitive;
+    if value.scale() == 0
+        && let Some(i) = value.to_i64()
+    {
+        return Some(encode_i64(i));
+    }
+    value.to_f64().and_then(encode_f64)
+}
+
 /// Encode a `serde_json::Value` scalar into the order-preserving index key
 /// representation. Returns `None` for `Null`, `NaN`, arrays, and objects.
 pub fn encode_json_scalar(val: &serde_json::Value) -> Option<String> {
@@ -88,7 +112,7 @@ pub fn encode_json_scalar(val: &serde_json::Value) -> Option<String> {
             if let Some(i) = n.as_i64() {
                 Some(encode_i64(i))
             } else if let Some(u) = n.as_u64() {
-                encode_f64(u as f64)
+                Some(encode_u64(u))
             } else {
                 n.as_f64().and_then(encode_f64)
             }
@@ -110,7 +134,7 @@ pub fn encode_typed_value(val: &nodedb_types::Value) -> Option<String> {
         nodedb_types::Value::String(s) => Some(encode_text(s)),
         nodedb_types::Value::Uuid(u) => Some(encode_text(u)),
         nodedb_types::Value::Ulid(u) => Some(encode_text(u)),
-        nodedb_types::Value::Decimal(d) => Some(encode_text(&d.normalize().to_string())),
+        nodedb_types::Value::Decimal(d) => encode_decimal(d),
         _ => None,
     }
 }
@@ -196,6 +220,30 @@ mod tests {
         assert!(b1 < n0);
         assert!(n0 < s_ts1);
         assert!(s_ts1 < s_ts2);
+    }
+
+    #[test]
+    fn u64_above_i64_max_and_decimal_sort_numerically() {
+        let u1 = encode_u64(i64::MAX as u64 + 1);
+        let u2 = encode_u64(u64::MAX - 1);
+        let u3 = encode_u64(u64::MAX);
+        assert!(encode_i64(i64::MAX) < u1);
+        assert!(u1 < u2);
+        assert!(u2 < u3);
+
+        use std::str::FromStr;
+        let d_neg =
+            encode_decimal(&rust_decimal::Decimal::from_str("-10.5").expect("dec")).expect("enc");
+        let d_zero =
+            encode_decimal(&rust_decimal::Decimal::from_str("0").expect("dec")).expect("enc");
+        let d_two =
+            encode_decimal(&rust_decimal::Decimal::from_str("2.00").expect("dec")).expect("enc");
+        let d_ten =
+            encode_decimal(&rust_decimal::Decimal::from_str("10.25").expect("dec")).expect("enc");
+        assert!(d_neg < d_zero);
+        assert!(d_zero < d_two);
+        assert_eq!(d_two, encode_i64(2));
+        assert!(d_two < d_ten);
     }
 
     #[test]

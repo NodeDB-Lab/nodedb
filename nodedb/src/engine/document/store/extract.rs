@@ -86,7 +86,7 @@ fn rmpv_scalar_to_string(val: &rmpv::Value) -> Option<String> {
             if let Some(v) = i.as_i64() {
                 Some(value_codec::encode_i64(v))
             } else {
-                i.as_u64().and_then(|u| value_codec::encode_f64(u as f64))
+                i.as_u64().map(value_codec::encode_u64)
             }
         }
         rmpv::Value::Boolean(b) => Some(value_codec::encode_bool(*b)),
@@ -97,9 +97,7 @@ fn rmpv_scalar_to_string(val: &rmpv::Value) -> Option<String> {
         // share one key. A probe on a decimal literal reads the same text.
         rmpv::Value::Ext(ext_type, payload) => {
             match nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload)? {
-                nodedb_types::Value::Decimal(d) => {
-                    Some(value_codec::encode_text(&d.normalize().to_string()))
-                }
+                nodedb_types::Value::Decimal(d) => value_codec::encode_decimal(&d),
                 nodedb_types::Value::Uuid(u) => Some(value_codec::encode_text(&u)),
                 _ => None,
             }
