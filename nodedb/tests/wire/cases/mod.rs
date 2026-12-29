@@ -326,6 +326,7 @@ mod lateral_mixed_from;
 mod lateral_on_correlated;
 mod lateral_on_subquery;
 mod lateral_outer_clauses;
+mod lateral_scalar_subquery;
 mod lateral_star_open_outer;
 mod live_select_rls_and_syntax;
 mod materialized_sum_calvin_metering;
