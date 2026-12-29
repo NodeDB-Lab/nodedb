@@ -109,3 +109,50 @@ fn overflow_returns_out_of_range_instead_of_panicking() {
         Err(crate::Error::NumericValueOutOfRange { .. })
     ));
 }
+
+#[test]
+fn typed_scalar_join_keys_match_pk_string_rendering() {
+    use nodedb_types::{NdbDateTime, NdbDuration, Value};
+    use std::collections::HashMap;
+
+    let ts = NdbDateTime::parse("2024-01-01T02:00:00").expect("ts");
+    let dur = NdbDuration::from_micros(3_600_000_000);
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let docs = vec![
+        Value::Object(HashMap::from([
+            (
+                "account_id".into(),
+                Value::Decimal(Decimal::from_str("12.50").expect("dec")),
+            ),
+            ("amount".into(), Value::Integer(10)),
+        ])),
+        Value::Object(HashMap::from([
+            ("account_id".into(), Value::NaiveDateTime(ts)),
+            ("amount".into(), Value::Integer(20)),
+        ])),
+        Value::Object(HashMap::from([
+            ("account_id".into(), Value::Duration(dur)),
+            ("amount".into(), Value::Integer(30)),
+        ])),
+        Value::Object(HashMap::from([
+            ("account_id".into(), Value::Uuid(uuid.into())),
+            ("amount".into(), Value::Integer(40)),
+        ])),
+        Value::Object(HashMap::from([
+            ("account_id".into(), Value::Float(f64::NAN)),
+            ("amount".into(), Value::Integer(99)),
+        ])),
+    ];
+    let deltas =
+        binding_insert_deltas_value(&binding(), &docs, &nodedb_crs::CrsContext::builtin_only())
+            .expect("fold typed keys");
+    assert_eq!(
+        deltas,
+        vec![
+            ("12.50".to_string(), Decimal::from(10)),
+            ("2024-01-01T02:00:00.000000Z".to_string(), Decimal::from(20)),
+            ("1h".to_string(), Decimal::from(30)),
+            (uuid.to_string(), Decimal::from(40)),
+        ]
+    );
+}

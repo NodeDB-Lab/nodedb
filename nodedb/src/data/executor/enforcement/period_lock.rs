@@ -280,6 +280,12 @@ fn extract_field_string_for(
         | nodedb_types::Value::Ulid(value)
         | nodedb_types::Value::Regex(value) => Some(value.clone()),
         nodedb_types::Value::Integer(value) => Some(value.to_string()),
+        nodedb_types::Value::Decimal(value) => Some(value.to_string()),
+        nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
+            Some(dt.to_iso8601())
+        }
+        nodedb_types::Value::Duration(d) => Some(d.to_string()),
+        nodedb_types::Value::Bytes(bytes) => Some(format!("\\x{}", hex::encode(bytes))),
         nodedb_types::Value::Null => None,
         // No period can be read from the value, so the lock cannot be checked.
         _ => {

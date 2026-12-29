@@ -35,7 +35,7 @@ pub fn check_state_transitions_value(
             continue;
         }
 
-        let Some(nodedb_types::Value::String(old_str)) = old_raw else {
+        let Some(old_str) = old_raw.and_then(state_value_text) else {
             return Err(ErrorCode::StateTransitionViolation {
                 collection: collection.to_string(),
                 detail: format!(
@@ -46,7 +46,7 @@ pub fn check_state_transitions_value(
                 ),
             });
         };
-        let Some(nodedb_types::Value::String(new_str)) = new_raw else {
+        let Some(new_str) = new_raw.and_then(state_value_text) else {
             return Err(ErrorCode::StateTransitionViolation {
                 collection: collection.to_string(),
                 detail: format!(
@@ -63,7 +63,7 @@ pub fn check_state_transitions_value(
         let matching_rule = constraint
             .transitions
             .iter()
-            .find(|r| r.from == *old_str && r.to == *new_str);
+            .find(|r| r.from == old_str.as_ref() && r.to == new_str.as_ref());
 
         match matching_rule {
             None => {
@@ -108,6 +108,23 @@ pub fn check_state_transitions(
     let old_val = nodedb_types::Value::from(old_doc.clone());
     let new_val = nodedb_types::Value::from(new_doc.clone());
     check_state_transitions_value(collection, constraints, &old_val, &new_val, user_roles)
+}
+
+fn state_value_text(value: &nodedb_types::Value) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    match value {
+        nodedb_types::Value::String(s)
+        | nodedb_types::Value::Uuid(s)
+        | nodedb_types::Value::Ulid(s)
+        | nodedb_types::Value::Regex(s) => Some(Cow::Borrowed(s.as_str())),
+        nodedb_types::Value::Decimal(d) => Some(Cow::Owned(d.to_string())),
+        nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
+            Some(Cow::Owned(dt.to_iso8601()))
+        }
+        nodedb_types::Value::Duration(d) => Some(Cow::Owned(d.to_string())),
+        nodedb_types::Value::Bytes(bytes) => Some(Cow::Owned(hex::encode(bytes))),
+        _ => None,
+    }
 }
 
 fn format_raw_state_value(raw: Option<&nodedb_types::Value>) -> String {

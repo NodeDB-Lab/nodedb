@@ -213,6 +213,38 @@ fn extract_entry_value_handles_integer_uuid_and_decimal() {
     assert_eq!(e_uuid.group_key, uuid);
     assert_eq!(e_uuid.amount, d("50.25"));
 
+    // DECIMAL, TIMESTAMP, TIMESTAMPTZ, DURATION, and BYTEA group keys use
+    // `index_value_text`, so none fail open and `10.00` matches `10`.
+    let ts = nodedb_types::NdbDateTime::parse("2024-01-01T02:00:00").expect("ts");
+    let tstz = nodedb_types::NdbDateTime::parse("2024-01-01T02:00:00Z").expect("tstz");
+    let dur = nodedb_types::NdbDuration::from_micros(3_600_000_000);
+    for (key_val, expected_key) in [
+        (nodedb_types::Value::Decimal(d("10.00")), "10"),
+        (nodedb_types::Value::Decimal(d("10.50")), "10.5"),
+        (
+            nodedb_types::Value::NaiveDateTime(ts),
+            "2024-01-01T02:00:00.000000Z",
+        ),
+        (
+            nodedb_types::Value::DateTime(tstz),
+            "2024-01-01T02:00:00.000000Z",
+        ),
+        (nodedb_types::Value::Duration(dur), "1h"),
+        (nodedb_types::Value::Bytes(vec![0xde, 0xad]), "3q0"),
+    ] {
+        let row = nodedb_types::Value::Object(HashMap::from([
+            ("journal_id".into(), key_val.clone()),
+            (
+                "entry_type".into(),
+                nodedb_types::Value::String("DEBIT".into()),
+            ),
+            ("amount".into(), nodedb_types::Value::Decimal(d("25.00"))),
+        ]));
+        let entry = extract_entry_value(&test_def(), &row)
+            .unwrap_or_else(|| panic!("group key {key_val:?} must not fail open"));
+        assert_eq!(entry.group_key, expected_key, "{key_val:?}");
+    }
+
     let json_int = serde_json::json!({"journal_id": 101, "entry_type": "DEBIT", "amount": "50.00"});
     assert_eq!(
         extract_entry(&test_def(), &json_int)

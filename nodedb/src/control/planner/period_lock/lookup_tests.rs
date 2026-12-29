@@ -24,3 +24,64 @@ fn a_text_and_an_integer_hold_a_period_key() {
         assert_eq!(key(column), None, "{column}");
     }
 }
+
+#[test]
+fn period_key_text_value_handles_typed_decimal_timestamp_duration_uuid_and_bytes() {
+    use nodedb_types::{NdbDateTime, NdbDuration, Value};
+    use std::collections::HashMap;
+
+    let ts = NdbDateTime::parse("2024-01-01T02:00:00").expect("ts");
+    let dur = NdbDuration::from_micros(3_600_000_000);
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let row = Value::Object(HashMap::from([
+        ("text".into(), Value::String("2026-01".into())),
+        ("int".into(), Value::Integer(202601)),
+        ("uuid".into(), Value::Uuid(uuid.into())),
+        (
+            "dec".into(),
+            Value::Decimal("2026.01".parse().expect("dec")),
+        ),
+        ("ts".into(), Value::NaiveDateTime(ts)),
+        ("tstz".into(), Value::DateTime(ts)),
+        ("dur".into(), Value::Duration(dur)),
+        ("bin".into(), Value::Bytes(vec![0xde, 0xad])),
+        ("float".into(), Value::Float(1.5)),
+        ("flag".into(), Value::Bool(true)),
+        ("null".into(), Value::Null),
+    ]));
+    assert_eq!(
+        super::period_key_text_value(&row, "text").as_deref(),
+        Some("2026-01")
+    );
+    assert_eq!(
+        super::period_key_text_value(&row, "int").as_deref(),
+        Some("202601")
+    );
+    assert_eq!(
+        super::period_key_text_value(&row, "uuid").as_deref(),
+        Some(uuid)
+    );
+    assert_eq!(
+        super::period_key_text_value(&row, "dec").as_deref(),
+        Some("2026.01")
+    );
+    assert_eq!(
+        super::period_key_text_value(&row, "ts").as_deref(),
+        Some("2024-01-01T02:00:00.000000Z")
+    );
+    assert_eq!(
+        super::period_key_text_value(&row, "tstz").as_deref(),
+        Some("2024-01-01T02:00:00.000000Z")
+    );
+    assert_eq!(
+        super::period_key_text_value(&row, "dur").as_deref(),
+        Some("1h")
+    );
+    assert_eq!(
+        super::period_key_text_value(&row, "bin").as_deref(),
+        Some("\\xdead")
+    );
+    for col in ["float", "flag", "null", "absent"] {
+        assert_eq!(super::period_key_text_value(&row, col), None, "{col}");
+    }
+}

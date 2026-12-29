@@ -40,7 +40,10 @@ pub(super) fn period_key_text(row: &serde_json::Value, period_column: &str) -> O
     }
 }
 
-/// Typed counterpart of [`period_key_text`] over a `nodedb_types::Value` row.
+/// Typed counterpart of [`period_key_text`] over a `nodedb_types::Value` row,
+/// aligned with `nodedb_types::value_to_pk_string` for every scalar type that
+/// JSON renders as text or an exact integer (while keeping floats, booleans,
+/// and nulls excluded).
 pub(super) fn period_key_text_value(
     row: &nodedb_types::Value,
     period_column: &str,
@@ -48,8 +51,15 @@ pub(super) fn period_key_text_value(
     match row.get(period_column)? {
         nodedb_types::Value::String(text)
         | nodedb_types::Value::Uuid(text)
-        | nodedb_types::Value::Ulid(text) => Some(text.clone()),
+        | nodedb_types::Value::Ulid(text)
+        | nodedb_types::Value::Regex(text) => Some(text.clone()),
         nodedb_types::Value::Integer(number) => Some(number.to_string()),
+        nodedb_types::Value::Decimal(d) => Some(d.to_string()),
+        nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
+            Some(dt.to_iso8601())
+        }
+        nodedb_types::Value::Duration(d) => Some(d.to_string()),
+        nodedb_types::Value::Bytes(bytes) => Some(format!("\\x{}", hex::encode(bytes))),
         _ => None,
     }
 }

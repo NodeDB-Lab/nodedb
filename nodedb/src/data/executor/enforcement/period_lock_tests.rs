@@ -5,15 +5,38 @@ use nodedb_types::columnar::ColumnDef;
 
 #[test]
 fn tagged_period_fields_use_the_same_string_values() {
-    let fields = std::collections::HashMap::from([(
-        "period".into(),
-        nodedb_types::Value::String("2026-03".into()),
-    )]);
+    let ts = nodedb_types::NdbDateTime::parse("2026-03-01T00:00:00Z").expect("ts");
+    let dur = nodedb_types::NdbDuration::from_micros(3_600_000_000);
+    let fields = std::collections::HashMap::from([
+        (
+            "period".into(),
+            nodedb_types::Value::String("2026-03".into()),
+        ),
+        (
+            "dec".into(),
+            nodedb_types::Value::Decimal("2026.03".parse().expect("dec")),
+        ),
+        ("ts".into(), nodedb_types::Value::NaiveDateTime(ts)),
+        ("tstz".into(), nodedb_types::Value::DateTime(ts)),
+        ("dur".into(), nodedb_types::Value::Duration(dur)),
+        ("bin".into(), nodedb_types::Value::Bytes(vec![0xde, 0xad])),
+    ]);
     let bytes = zerompk::to_msgpack_vec(&nodedb_types::Value::Object(fields)).unwrap();
     assert_eq!(
         extract_field_string(&bytes, "period"),
         Some("2026-03".into())
     );
+    assert_eq!(extract_field_string(&bytes, "dec"), Some("2026.03".into()));
+    assert_eq!(
+        extract_field_string(&bytes, "ts"),
+        Some("2026-03-01T00:00:00.000000Z".into())
+    );
+    assert_eq!(
+        extract_field_string(&bytes, "tstz"),
+        Some("2026-03-01T00:00:00.000000Z".into())
+    );
+    assert_eq!(extract_field_string(&bytes, "dur"), Some("1h".into()));
+    assert_eq!(extract_field_string(&bytes, "bin"), Some("\\xdead".into()));
 }
 
 /// Reads a reference row's current version from `sparse`.

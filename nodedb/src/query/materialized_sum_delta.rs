@@ -31,18 +31,18 @@ pub(super) fn json_join_key(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Render a scalar typed join key to the target primary-key string form:
-/// strings/UUIDs/ULIDs verbatim, exact integers as decimal, booleans as
-/// `"true"`/`"false"`. Floats, nulls, arrays, and objects yield `None`.
+/// Render a scalar typed join key to the target primary-key string form,
+/// sharing [`nodedb_types::value_to_pk_string`] with plan-time
+/// `join_value_from_body` so `DECIMAL`, `TIMESTAMP`, `TIMESTAMPTZ`,
+/// `DURATION`, `UUID`, `BYTEA`, `INT`, `BOOL`, and `TEXT` keys stay aligned
+/// across both planes. Non-finite floats, nulls, arrays, and objects yield `None`.
 pub(super) fn value_join_key(value: &nodedb_types::Value) -> Option<String> {
-    match value {
-        nodedb_types::Value::String(s)
-        | nodedb_types::Value::Uuid(s)
-        | nodedb_types::Value::Ulid(s) => Some(s.clone()),
-        nodedb_types::Value::Integer(i) => Some(i.to_string()),
-        nodedb_types::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
+    if let nodedb_types::Value::Float(f) = value
+        && !f.is_finite()
+    {
+        return None;
     }
+    nodedb_types::value_to_pk_string(value)
 }
 
 /// The row's join-key value, or `None` when the row does not participate in the

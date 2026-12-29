@@ -66,17 +66,12 @@ pub(in crate::data::executor) fn entries_for(
     }
 }
 
-/// Render a scalar typed group key (`TEXT`, `INT`, `UUID`, `ULID`, `BOOL`) to
-/// its canonical text form, aligned with materialized-sum and period-lock keys.
+/// Render a scalar typed group key via the single document-index text rule
+/// (`index_value_text`), so `DECIMAL`, `TIMESTAMP`, `TIMESTAMPTZ`, `DURATION`,
+/// `UUID`, `INT`, `BOOL`, `BYTEA`, and `TEXT` keys all participate in the
+/// balanced boundary instead of failing open as `None`.
 fn value_group_key(value: &nodedb_types::Value) -> Option<String> {
-    match value {
-        nodedb_types::Value::String(s)
-        | nodedb_types::Value::Uuid(s)
-        | nodedb_types::Value::Ulid(s) => Some(s.clone()),
-        nodedb_types::Value::Integer(i) => Some(i.to_string()),
-        nodedb_types::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
+    crate::engine::document::store::index_value_text(value)
 }
 
 /// Render a scalar JSON group key (`string`, exact integer, `bool`) to text.
