@@ -257,7 +257,7 @@ fn column_at(
             | ast::SelectItem::ExprWithAliases { .. } => {
                 counted += 1;
                 if counted == target {
-                    return item_key(clause, item, items).ok_or_else(out_of_range);
+                    return item_key(clause, item, items, stars)?.ok_or_else(out_of_range);
                 }
             }
         }
@@ -265,52 +265,112 @@ fn column_at(
     Err(out_of_range())
 }
 
+/// The output name an item publishes when it is an explicit `AS` alias or a
+/// bare/qualified column reference.
+fn item_output_name(item: &ast::SelectItem) -> Option<String> {
+    match item {
+        ast::SelectItem::ExprWithAlias { alias, .. } => {
+            Some(crate::parser::normalize::normalize_ident(alias))
+        }
+        ast::SelectItem::UnnamedExpr(expr) => match unwrap_nested(expr) {
+            ast::Expr::Identifier(ident) => Some(crate::parser::normalize::normalize_ident(ident)),
+            ast::Expr::CompoundIdentifier(parts) => {
+                parts.last().map(crate::parser::normalize::normalize_ident)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether any `ExprWithAlias` in `items` introduces an alias equal to `name`.
+fn has_explicit_alias(items: &[ast::SelectItem], name: &str) -> bool {
+    items.iter().any(|other| {
+        matches!(
+            other,
+            ast::SelectItem::ExprWithAlias { alias, .. }
+                if crate::parser::normalize::normalize_ident(alias) == name
+        )
+    })
+}
+
+/// Whether `expr` is a window function call (`fn(...) OVER (...)`).
+fn is_window_expr(expr: &ast::Expr) -> bool {
+    matches!(unwrap_nested(expr), ast::Expr::Function(func) if func.over.is_some())
+}
+
+fn unwrap_nested(mut expr: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+/// Protect a positional item expression from being misinterpreted downstream:
+/// wrap numeric constants in parentheses so they are not re-read as positions,
+/// and qualify a bare input column when an explicit SELECT alias shares its
+/// name so the alias pass never shadows the stored column.
+fn positional_expr(
+    clause: Clause,
+    expr: &ast::Expr,
+    items: &[ast::SelectItem],
+    stars: &mut StarColumns<'_>,
+) -> Result<ast::Expr> {
+    if constant_key(expr).is_some() {
+        return Ok(ast::Expr::Nested(Box::new(expr.clone())));
+    }
+    if matches!(clause, Clause::OrderBy | Clause::DistinctOn)
+        && let ast::Expr::Identifier(ident) = unwrap_nested(expr)
+    {
+        let name = crate::parser::normalize::normalize_ident(ident);
+        if has_explicit_alias(items, &name)
+            && let Some(qualified) = stars.qualify_column(ident)?
+        {
+            return Ok(qualified);
+        }
+    }
+    Ok(expr.clone())
+}
+
 /// The key a positional reference to `item` reads, when the item has one.
 ///
 /// An item that is itself a number keys by its value. Parentheses keep it
 /// apart from a position, so no later clause reads it as one. When two items
-/// share an explicit alias, an ORDER BY / DISTINCT ON position falls back to
-/// the item's expression so distinct columns do not collapse to the first
-/// matching alias.
+/// share an output name (whether through `AS` or an unaliased column), an
+/// ORDER BY / DISTINCT ON position falls back to the item's expression so
+/// distinct columns do not collapse to a colliding alias; bare column
+/// expressions colliding with an explicit alias are qualified with their
+/// owning relation so the alias pass reads the stored column.
 fn item_key(
     clause: Clause,
     item: &ast::SelectItem,
     items: &[ast::SelectItem],
-) -> Option<ast::Expr> {
+    stars: &mut StarColumns<'_>,
+) -> Result<Option<ast::Expr>> {
     match (item, clause) {
         (ast::SelectItem::ExprWithAlias { expr, alias }, Clause::OrderBy | Clause::DistinctOn) => {
             let target = crate::parser::normalize::normalize_ident(alias);
             let duplicated = items
                 .iter()
-                .filter(|other| {
-                    matches!(
-                        other,
-                        ast::SelectItem::ExprWithAlias { alias: a, .. }
-                            if crate::parser::normalize::normalize_ident(a) == target
-                    )
-                })
+                .filter(|other| item_output_name(other).as_deref() == Some(target.as_str()))
                 .count()
                 > 1;
-            if duplicated {
-                Some(match constant_key(expr) {
-                    Some(_) => ast::Expr::Nested(Box::new(expr.clone())),
-                    None => expr.clone(),
-                })
+            if duplicated && !is_window_expr(expr) {
+                Ok(Some(positional_expr(clause, expr, items, stars)?))
             } else {
-                Some(ast::Expr::Identifier(alias.clone()))
+                Ok(Some(ast::Expr::Identifier(alias.clone())))
             }
         }
         (ast::SelectItem::ExprWithAlias { expr, .. }, Clause::GroupBy)
-        | (ast::SelectItem::UnnamedExpr(expr), _) => Some(match constant_key(expr) {
-            Some(_) => ast::Expr::Nested(Box::new(expr.clone())),
-            None => expr.clone(),
-        }),
+        | (ast::SelectItem::UnnamedExpr(expr), _) => {
+            Ok(Some(positional_expr(clause, expr, items, stars)?))
+        }
         (
             ast::SelectItem::ExprWithAliases { .. }
             | ast::SelectItem::Wildcard(_)
             | ast::SelectItem::QualifiedWildcard(..),
             _,
-        ) => None,
+        ) => Ok(None),
     }
 }
 
@@ -563,6 +623,48 @@ mod tests {
             group_keys(&select),
             ["\"t\".\"a\"", "\"t\".\"b\"", "\"t\".\"c\""]
         );
+    }
+
+    /// A position naming an unaliased column or aliased expression whose
+    /// output name collides with another SELECT item always selects its own
+    /// item rather than the colliding alias.
+    #[test]
+    fn a_position_over_a_shared_output_name_picks_its_own_item() {
+        assert_eq!(
+            order_keys("SELECT b AS a, a FROM t ORDER BY 2").expect("resolves"),
+            ["\"t\".\"a\""]
+        );
+        assert_eq!(
+            order_keys("SELECT a, b AS a FROM t ORDER BY 1").expect("resolves"),
+            ["\"t\".\"a\""]
+        );
+        assert_eq!(
+            order_keys("SELECT a, b AS a FROM t ORDER BY 2").expect("resolves"),
+            ["b"]
+        );
+        assert_eq!(
+            order_keys("SELECT b AS a, a FROM t ORDER BY 1, 2").expect("resolves"),
+            ["b", "\"t\".\"a\""]
+        );
+        // Chained alias collision: position 2 falls back to `b`, which collides
+        // with `c AS b`, so `b` is qualified to `"t"."b"`.
+        assert_eq!(
+            order_keys("SELECT a, b AS a, c AS b FROM t ORDER BY 2").expect("resolves"),
+            ["\"t\".\"b\""]
+        );
+        // Join: unique column `a` from `t` is qualified to `"t"."a"`.
+        assert_eq!(
+            order_keys("SELECT u.x AS a, a FROM t JOIN u ON t.b = u.y ORDER BY 2")
+                .expect("resolves"),
+            ["\"t\".\"a\""]
+        );
+        // DISTINCT ON position 2 over shared name also qualifies stored `a`.
+        let select =
+            select_keys("SELECT DISTINCT ON (2) b AS a, a FROM t ORDER BY 2, 1").expect("resolves");
+        let Some(ast::Distinct::On(keys)) = &select.distinct else {
+            panic!("expected DISTINCT ON");
+        };
+        assert_eq!(keys[0].to_string(), "\"t\".\"a\"");
     }
 
     /// A star column keeps its relation's qualifier, so a SELECT alias of the
