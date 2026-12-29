@@ -180,6 +180,7 @@ fn clause_error(clause: &str, owner: &str, error: &SqlError) -> DdlError {
         SqlError::MathDomain(fault) => fault.sqlstate(),
         SqlError::InvalidTextRepresentation { .. } => sqlstate::INVALID_TEXT_REPRESENTATION,
         SqlError::InvalidDatetimeFormat { .. } => sqlstate::INVALID_DATETIME_FORMAT,
+        SqlError::DatetimeFieldOverflow { .. } => sqlstate::DATETIME_FIELD_OVERFLOW,
         SqlError::InvalidLimitValue { .. } => sqlstate::INVALID_LIMIT_VALUE,
         SqlError::UnknownTable { .. } | SqlError::CollectionDeactivated { .. } => {
             sqlstate::UNDEFINED_TABLE

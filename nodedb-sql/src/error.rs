@@ -216,6 +216,15 @@ pub enum SqlError {
         text: String,
     },
 
+    /// A typed date or timestamp literal has an out-of-range calendar field,
+    /// such as `DATE '2024-02-30'`. Rendered as SQLSTATE `22008`
+    /// (`datetime_field_overflow`).
+    #[error("date/time field value out of range for type {type_name}: \"{text}\"")]
+    DatetimeFieldOverflow {
+        type_name: &'static str,
+        text: String,
+    },
+
     /// A LIMIT, OFFSET, or FETCH FIRST clause resolved to a value outside
     /// `[0, usize::MAX]`, or to an expression the planner cannot read as a
     /// literal. PostgreSQL rejects the same input with SQLSTATE `2201W`.

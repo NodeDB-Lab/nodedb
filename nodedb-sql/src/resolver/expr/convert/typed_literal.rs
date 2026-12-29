@@ -20,6 +20,7 @@ use crate::types::SqlValue;
 /// A SQL type whose literal resolves to its own typed `SqlValue`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TypedKind {
+    Date,
     Timestamp,
     Timestamptz,
     Uuid,
@@ -40,6 +41,7 @@ impl TypedKind {
     /// [`SqlError::DataException`].
     pub(super) fn of(data_type: &DataType) -> Result<Option<Self>> {
         Ok(match data_type {
+            DataType::Date => Some(Self::Date),
             DataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone)
             | DataType::TimestampNtz(_) => Some(Self::Timestamp),
             DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
@@ -74,6 +76,24 @@ impl TypedKind {
     /// [`SqlError::InvalidTextRepresentation`].
     pub(super) fn parse_text(self, text: &str) -> Result<SqlValue> {
         match self {
+            Self::Date => nodedb_types::NdbDateTime::parse_date_strict(text)
+                .map(|(year, month, day)| {
+                    SqlValue::String(format!("{year:04}-{month:02}-{day:02}"))
+                })
+                .map_err(|err| match err {
+                    nodedb_types::datetime::DateParseError::FieldOverflow => {
+                        SqlError::DatetimeFieldOverflow {
+                            type_name: "date",
+                            text: text.to_owned(),
+                        }
+                    }
+                    nodedb_types::datetime::DateParseError::InvalidFormat => {
+                        SqlError::InvalidDatetimeFormat {
+                            type_name: "date",
+                            text: text.to_owned(),
+                        }
+                    }
+                }),
             Self::Timestamp => nodedb_types::NdbDateTime::parse(text)
                 .map(SqlValue::Timestamp)
                 .ok_or_else(|| SqlError::InvalidDatetimeFormat {
@@ -131,6 +151,13 @@ impl TypedKind {
     pub(super) fn cast(self, value: SqlValue) -> Result<Option<SqlValue>> {
         Ok(Some(match (self, value) {
             (_, SqlValue::Null) => SqlValue::Null,
+            (Self::Date, SqlValue::String(text)) => {
+                // Validate calendar range and format (22008/22007), then leave
+                // the cast intact because no runtime DATE value exists.
+                let _ = self.parse_text(&text)?;
+                return Ok(None);
+            }
+            (Self::Date, _) => return Ok(None),
             (_, SqlValue::String(text)) => self.parse_text(&text)?,
             (Self::Timestamp, SqlValue::Timestamp(at) | SqlValue::Timestamptz(at)) => {
                 SqlValue::Timestamp(at)
@@ -337,5 +364,38 @@ mod tests {
             TypedKind::Decimal(None).cast(SqlValue::String("x".into())),
             Err(SqlError::InvalidTextRepresentation { .. })
         ));
+    }
+
+    #[test]
+    fn date_literal_distinguishes_calendar_overflow_from_bad_format() {
+        assert_eq!(TypedKind::of(&DataType::Date), Ok(Some(TypedKind::Date)));
+        assert_eq!(
+            TypedKind::Date.parse_text("2024-02-29"),
+            Ok(SqlValue::String("2024-02-29".into()))
+        );
+        for overflow in ["2024-02-30", "2023-02-29", "2024-13-01", "2024-00-10"] {
+            assert!(
+                matches!(
+                    TypedKind::Date.parse_text(overflow),
+                    Err(SqlError::DatetimeFieldOverflow {
+                        type_name: "date",
+                        ..
+                    })
+                ),
+                "{overflow} must fail with DatetimeFieldOverflow (22008)"
+            );
+        }
+        for bad in ["not-a-date", "2024/02/01", ""] {
+            assert!(
+                matches!(
+                    TypedKind::Date.parse_text(bad),
+                    Err(SqlError::InvalidDatetimeFormat {
+                        type_name: "date",
+                        ..
+                    })
+                ),
+                "{bad} must fail with InvalidDatetimeFormat (22007)"
+            );
+        }
     }
 }

@@ -15,4 +15,4 @@ pub mod timestamp;
 
 pub use duration::NdbDuration;
 pub use error::NdbDateTimeError;
-pub use timestamp::{DateTimeComponents, NdbDateTime};
+pub use timestamp::{DateParseError, DateTimeComponents, NdbDateTime};

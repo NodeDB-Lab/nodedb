@@ -44,19 +44,6 @@ pub(super) fn fold_cast(inner: SqlValue, to_type: &str) -> FoldResult {
         // REGCLASS needs the session catalog. Keep the cast intact for the
         // contextual catalog-fold pass rather than erasing it to a string.
         "REGCLASS" => Ok(None),
-        // `JSON` / `JSONB` — JSON values live internally as their text form
-        // in `SqlValue::String`; the write path parses JSON-looking strings
-        // into document structure. The cast elides to the inner value's JSON
-        // text (mirrors the `::tsvector` / `::tsquery` elision in the resolver).
-        "JSON" | "JSONB" => Ok(match inner {
-            SqlValue::String(s) => Some(SqlValue::String(s)),
-            SqlValue::Int(i) => Some(SqlValue::String(i.to_string())),
-            SqlValue::Float(f) => Some(SqlValue::String(f.to_string())),
-            SqlValue::Decimal(d) => Some(SqlValue::String(d.to_string())),
-            SqlValue::Bool(b) => Some(SqlValue::String(b.to_string())),
-            SqlValue::Null => Some(SqlValue::Null),
-            _ => None,
-        }),
         _ => {
             let cast_type = if base == "BPCHAR" {
                 Some(CastType::String)
@@ -75,7 +62,9 @@ pub(super) fn fold_cast(inner: SqlValue, to_type: &str) -> FoldResult {
                     | CastType::Duration
                     | CastType::Uuid
                     | CastType::Timestamp
-                    | CastType::Timestamptz),
+                    | CastType::Timestamptz
+                    | CastType::Json
+                    | CastType::Jsonb),
                 ) => match nodedb_query::cast::eval_cast(&sql_to_ndb_value(inner), &cast_type) {
                     Ok(value) => Ok(Some(ndb_to_sql_value(value))),
                     Err(e) => eval_failure(e),

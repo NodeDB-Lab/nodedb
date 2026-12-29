@@ -298,7 +298,7 @@ fn cast_target_type(to_type: &str) -> OperandType {
         Some(CastType::Timestamp) => TIMESTAMP,
         Some(CastType::Timestamptz) => TIMESTAMPTZ,
         Some(CastType::Duration) => INTERVAL,
-        None => OperandType::Unknown,
+        Some(CastType::Json | CastType::Jsonb) | None => OperandType::Unknown,
     }
 }
 

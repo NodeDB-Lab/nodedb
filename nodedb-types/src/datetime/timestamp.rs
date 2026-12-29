@@ -364,25 +364,70 @@ fn is_valid_civil(year: i32, month: u32, day: u32, hour: u32, minute: u32, secon
         && second <= 59
 }
 
-/// Parse `YYYY-MM-DD` into its three validated components.
-fn parse_civil_date(s: &str) -> Option<(i32, u32, u32)> {
+/// Failure classifying a strict civil-date parse (`YYYY-MM-DD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateParseError {
+    /// Text does not match `YYYY-MM-DD` (SQLSTATE `22007`).
+    InvalidFormat,
+    /// Syntax is `YYYY-MM-DD`, but month, day, or year is out of calendar range
+    /// (SQLSTATE `22008`).
+    FieldOverflow,
+}
+
+impl NdbDateTime {
+    /// Validate a SQL `DATE` literal (`YYYY-MM-DD`, or a date-time whose date
+    /// part is extracted), distinguishing syntax errors (`22007`) from
+    /// out-of-range calendar fields such as `2024-02-30` (`22008`).
+    pub fn parse_date_strict(s: &str) -> Result<(i32, u32, u32), DateParseError> {
+        let trimmed = s.trim();
+        let date_part = match trimmed.split_once('T').or_else(|| trimmed.split_once(' ')) {
+            Some((date, _)) => {
+                let parsed = parse_civil_date_strict(date)?;
+                // Verify the time/offset tail parses too.
+                if Self::parse(trimmed).is_none() {
+                    return Err(DateParseError::InvalidFormat);
+                }
+                return Ok(parsed);
+            }
+            None => trimmed,
+        };
+        let (year, month, day) = parse_civil_date_strict(date_part)?;
+        if Self::from_civil(year, month, day, 0, 0, 0, 0).is_none() {
+            return Err(DateParseError::FieldOverflow);
+        }
+        Ok((year, month, day))
+    }
+}
+
+/// Parse `YYYY-MM-DD` strictly, separating format errors from calendar-range
+/// overflows.
+fn parse_civil_date_strict(s: &str) -> Result<(i32, u32, u32), DateParseError> {
     let mut parts = s.split('-');
     let (Some(year_str), Some(month_str), Some(day_str), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return None;
+        return Err(DateParseError::InvalidFormat);
     };
     let is_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     if !is_digits(year_str) || !is_digits(month_str) || !is_digits(day_str) {
-        return None;
+        return Err(DateParseError::InvalidFormat);
     }
-    let year: i32 = year_str.parse().ok()?;
-    let month: u32 = month_str.parse().ok()?;
-    let day: u32 = day_str.parse().ok()?;
+    let year: i32 = year_str
+        .parse()
+        .map_err(|_| DateParseError::FieldOverflow)?;
+    let month: u32 = month_str
+        .parse()
+        .map_err(|_| DateParseError::FieldOverflow)?;
+    let day: u32 = day_str.parse().map_err(|_| DateParseError::FieldOverflow)?;
     if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
-        return None;
+        return Err(DateParseError::FieldOverflow);
     }
-    Some((year, month, day))
+    Ok((year, month, day))
+}
+
+/// Parse `YYYY-MM-DD` into its three validated components.
+fn parse_civil_date(s: &str) -> Option<(i32, u32, u32)> {
+    parse_civil_date_strict(s).ok()
 }
 
 impl std::fmt::Display for NdbDateTime {

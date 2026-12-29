@@ -380,7 +380,9 @@ pub fn cast_type(to_type: &str) -> DdlColType {
         Some(CastType::Uuid) => DdlColType::Uuid,
         Some(CastType::Timestamp) => DdlColType::Timestamp,
         Some(CastType::Timestamptz) => DdlColType::Timestamptz,
-        Some(CastType::String | CastType::Duration) | None => DdlColType::Text,
+        Some(CastType::String | CastType::Duration | CastType::Json | CastType::Jsonb) | None => {
+            DdlColType::Text
+        }
     }
 }
 

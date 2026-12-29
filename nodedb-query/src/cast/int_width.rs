@@ -95,7 +95,9 @@ impl IntWidth {
             | CastType::Uuid
             | CastType::Timestamp
             | CastType::Timestamptz
-            | CastType::Duration => None,
+            | CastType::Duration
+            | CastType::Json
+            | CastType::Jsonb => None,
         }
     }
 

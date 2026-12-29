@@ -42,3 +42,15 @@ fn a_recursion_cap_is_a_program_limit() {
         })
     ));
 }
+
+#[test]
+fn a_datetime_field_overflow_maps_to_datetime_field_overflow() {
+    let error = nodedb_sql::SqlError::DatetimeFieldOverflow {
+        type_name: "date",
+        text: "2024-02-30".into(),
+    };
+    assert!(matches!(
+        map_plan_error(error, TenantId::new(1)),
+        crate::Error::DatetimeFieldOverflow { .. }
+    ));
+}

@@ -220,6 +220,8 @@ fn cast_type(cast: &CastType) -> Option<&'static str> {
         CastType::Timestamp => "timestamp without time zone",
         CastType::Timestamptz => "timestamp with time zone",
         CastType::Duration => "interval",
+        CastType::Json => "json",
+        CastType::Jsonb => "jsonb",
     })
 }
 

@@ -4,7 +4,8 @@
 //!
 //! A type without a payload encodes as its tag, an unsigned integer. Tags
 //! are stable and MUST NOT be renumbered: Int=0, Float=1, String=2, Bool=3,
-//! Decimal=4, Uuid=5, Timestamp=6, Timestamptz=7, Duration=8, Int2=9, Int4=10.
+//! Decimal=4, Uuid=5, Timestamp=6, Timestamptz=7, Duration=8, Int2=9, Int4=10,
+//! Json=11, Jsonb=12.
 //! `Decimal` encodes as the array `[4, precision | nil, scale | nil]`.
 
 use nodedb_types::columnar::DecimalTypmod;
@@ -32,6 +33,10 @@ pub enum CastType {
     Int2,
     /// `INTEGER` / `INT` / `INT4`.
     Int4,
+    /// `JSON`.
+    Json,
+    /// `JSONB`.
+    Jsonb,
 }
 
 const TAG_INT: u64 = 0;
@@ -45,6 +50,8 @@ const TAG_TIMESTAMPTZ: u64 = 7;
 const TAG_DURATION: u64 = 8;
 const TAG_INT2: u64 = 9;
 const TAG_INT4: u64 = 10;
+const TAG_JSON: u64 = 11;
+const TAG_JSONB: u64 = 12;
 
 impl CastType {
     /// The cast type a SQL type name names, as the planner prints it:
@@ -79,6 +86,8 @@ impl CastType {
             "BOOL" | "BOOLEAN" => Self::Bool,
             "UUID" => Self::Uuid,
             "DURATION" | "INTERVAL" => Self::Duration,
+            "JSON" => Self::Json,
+            "JSONB" => Self::Jsonb,
             "NUMERIC" | "DECIMAL" | "DEC" => Self::Decimal(match args {
                 None => None,
                 Some(args) => Some(decimal_typmod(args)?),
@@ -115,6 +124,8 @@ impl zerompk::ToMessagePack for CastType {
             Self::Duration => TAG_DURATION,
             Self::Int2 => TAG_INT2,
             Self::Int4 => TAG_INT4,
+            Self::Json => TAG_JSON,
+            Self::Jsonb => TAG_JSONB,
             Self::Decimal(typmod) => {
                 writer.write_array_len(3)?;
                 writer.write_u64(TAG_DECIMAL)?;
@@ -150,6 +161,8 @@ impl<'a> zerompk::FromMessagePack<'a> for CastType {
                 TAG_DURATION => Ok(Self::Duration),
                 TAG_INT2 => Ok(Self::Int2),
                 TAG_INT4 => Ok(Self::Int4),
+                TAG_JSON => Ok(Self::Json),
+                TAG_JSONB => Ok(Self::Jsonb),
                 other => Err(zerompk::Error::InvalidMarker(
                     u8::try_from(other).unwrap_or(u8::MAX),
                 )),
@@ -210,6 +223,8 @@ mod tests {
             CastType::Duration,
             CastType::Int2,
             CastType::Int4,
+            CastType::Json,
+            CastType::Jsonb,
         ] {
             assert_eq!(round_trip(cast), cast);
         }
@@ -261,6 +276,8 @@ mod tests {
             vec![0x0a]
         );
         assert_eq!(CastType::from_type_name("NUMERIC(0)"), None);
-        assert_eq!(CastType::from_type_name("JSONB"), None);
+        assert_eq!(CastType::from_type_name("JSON"), Some(CastType::Json));
+        assert_eq!(CastType::from_type_name("JSONB"), Some(CastType::Jsonb));
+        assert_eq!(CastType::from_type_name("UNKNOWN_TYPE"), None);
     }
 }
