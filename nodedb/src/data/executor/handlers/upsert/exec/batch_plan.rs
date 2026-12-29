@@ -105,11 +105,11 @@ impl CoreLoop {
                 // The key's earlier row stored `post`, so this row merges
                 // into it.
                 Some(key) => {
-                    let existing = nodedb_types::value_from_msgpack(&key.post).map_err(|_| {
-                        ErrorCode::Internal {
-                            detail: "failed to decode document for upsert".into(),
-                        }
-                    })?;
+                    let existing =
+                        crate::data::executor::doc_format::decode_document_value(&key.post)
+                            .map_err(|_| ErrorCode::Internal {
+                                detail: "failed to decode document for upsert".into(),
+                            })?;
                     let merged = merge_upsert_body(
                         existing,
                         value,
@@ -170,3 +170,7 @@ impl CoreLoop {
         Ok(keys)
     }
 }
+
+#[cfg(test)]
+#[path = "batch_plan_tests.rs"]
+mod tests;
