@@ -662,6 +662,7 @@ mod sql_sum_integer_binary;
 mod sql_synonym_group;
 mod sql_temp_tables;
 mod sql_text_domain;
+mod sql_text_extremum_order;
 mod sql_three_source_rrf;
 mod sql_three_source_rrf_scoped;
 mod sql_transactions;

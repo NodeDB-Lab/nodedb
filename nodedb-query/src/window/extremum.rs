@@ -19,8 +19,7 @@ pub fn value_replaces(candidate: &Value, current: Option<&Value>, want_max: bool
     let Some(current) = current else {
         return true;
     };
-    let order = crate::value_ops::numeric_order(candidate, current)
-        .unwrap_or_else(|| crate::value_ops::compare_values(candidate, current));
+    let order = crate::value_ops::compare_sort_values(candidate, current);
     let wanted = if want_max {
         Ordering::Greater
     } else {
@@ -89,5 +88,15 @@ mod tests {
         assert!(value_replaces(&big, Some(&float), true));
         assert!(!value_replaces(&big, Some(&float), false));
         assert!(value_replaces(&float, Some(&big), false));
+    }
+
+    #[test]
+    fn text_values_compare_lexicographically() {
+        let ten = Value::String("10".into());
+        let nine = Value::String("9".into());
+        assert!(value_replaces(&ten, Some(&nine), false));
+        assert!(!value_replaces(&nine, Some(&ten), false));
+        assert!(value_replaces(&nine, Some(&ten), true));
+        assert!(!value_replaces(&ten, Some(&nine), true));
     }
 }
