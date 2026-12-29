@@ -63,3 +63,30 @@ async fn every_string_spelling_stores_and_compares_as_its_text() {
         );
     }
 }
+
+/// A stored body and a stored predicate are text of their own. They read an
+/// escape string as a statement does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn escape_strings_in_a_body_and_a_check_name_their_text() {
+    let server = TestServer::start().await;
+    for sql in [
+        r"CREATE COLLECTION esc_body (id INT PRIMARY KEY, s TEXT) WITH (engine='document_strict')",
+        r"CREATE PROCEDURE esc_put(k INT) AS BEGIN INSERT INTO esc_body (id, s) VALUES (k, E'a\'b;c\td'); END",
+        r"CALL esc_put(1)",
+        r"ALTER COLLECTION esc_body ADD CONSTRAINT no_tab CHECK (s <> E'\t')",
+    ] {
+        server.exec(sql).await.expect(sql);
+    }
+    assert_eq!(
+        server
+            .query_rows("SELECT s FROM esc_body")
+            .await
+            .expect("read"),
+        vec![vec!["a'b;c\td"]]
+    );
+    let refused = server
+        .exec("INSERT INTO esc_body (id, s) VALUES (2, E'\t')")
+        .await
+        .expect_err("a tab fails the check");
+    assert!(refused.contains("23514"), "{refused}");
+}

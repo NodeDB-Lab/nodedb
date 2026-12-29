@@ -71,6 +71,19 @@ async fn a_star_of_one_side_names_its_columns_in_branches_and_tails() {
                 ),
                 vec![vec!["20", "1"], vec!["10", "2"]],
             ),
+            (
+                format!(
+                    "WITH q AS ({star}), r AS (SELECT * FROM q UNION SELECT * FROM {u}) \
+                     SELECT count(*), sum(n) FROM r"
+                ),
+                vec![vec!["3", "70"]],
+            ),
+            (
+                format!(
+                    "SELECT id FROM (SELECT * FROM {u} UNION SELECT id, k, n FROM {u}) q ORDER BY 1"
+                ),
+                vec![vec!["1"], vec!["2"], vec!["4"]],
+            ),
         ] {
             assert_eq!(
                 server.query_rows(&sql).await.expect(&sql),
