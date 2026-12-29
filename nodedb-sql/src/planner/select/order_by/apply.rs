@@ -255,6 +255,7 @@ pub(in crate::planner::select) fn apply_order_by(
         // silently answer `ORDER BY ts DESC` with ascending rows.
         SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection,
+            alias,
             time_range,
             bucket_interval_ms,
             group_by,
@@ -280,6 +281,7 @@ pub(in crate::planner::select) fn apply_order_by(
             let sort_keys = one_relation_keys(sort_keys, scope);
             Ok(SqlPlan::TimeseriesScan(TimeseriesScanPlan {
                 collection: collection.clone(),
+                alias: alias.clone(),
                 time_range: *time_range,
                 bucket_interval_ms: *bucket_interval_ms,
                 group_by: group_by.clone(),

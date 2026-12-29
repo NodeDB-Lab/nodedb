@@ -11,6 +11,8 @@ use crate::types_expr::{SqlExpr, SqlValue};
 #[derive(Debug, Clone)]
 pub struct TimeseriesScanPlan {
     pub collection: String,
+    /// The FROM-clause alias. A join qualifies this side's columns by it.
+    pub alias: Option<String>,
     pub time_range: (i64, i64),
     pub bucket_interval_ms: i64,
     pub group_by: Vec<String>,

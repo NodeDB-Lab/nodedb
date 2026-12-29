@@ -11,7 +11,7 @@ use crate::types::DatabaseId;
 use nodedb_physical::physical_plan::*;
 
 use super::super::aggregate::{
-    extract_join_projection_specs, extract_scan_alias, serialize_join_computed_projection,
+    extract_join_projection_specs, scan_qualifier, serialize_join_computed_projection,
 };
 use super::super::convert::convert_one;
 use super::super::filter::{expr_filter_qualified, serialize_join_post_filters};
@@ -52,7 +52,7 @@ fn side_qualifier(plan: &SqlPlan) -> Option<String> {
     if let SqlPlan::Cte(cte) = plan {
         return side_qualifier(&cte.outer);
     }
-    extract_scan_alias(plan).or_else(|| super::super::aggregate::extract_collection_name(plan))
+    scan_qualifier(plan)
 }
 
 /// Whether a join of `join_type` gives the same rows when both sides are
