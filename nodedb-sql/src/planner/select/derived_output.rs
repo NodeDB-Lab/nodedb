@@ -69,18 +69,42 @@ pub(crate) fn body_under_column_list(
             ),
         });
     }
-    let projection = output
-        .iter()
+    let emitted = emitted_names(&body)
+        .filter(|emitted| emitted.len() == output.len())
+        .unwrap_or_else(|| output.iter().map(|column| column.name.clone()).collect());
+    let projection = emitted
+        .into_iter()
         .zip(names)
-        .map(|(column, alias)| Projection::Computed {
-            expr: SqlExpr::Column {
-                table: None,
-                name: column.name.clone(),
-            },
+        .map(|(name, alias)| Projection::Computed {
+            expr: SqlExpr::Column { table: None, name },
             alias,
         })
         .collect();
     Ok(tail(body, projection))
+}
+
+/// The key each output column of `body` is emitted under, in order. `None`
+/// for a body with no SELECT list of its own, or with a star in it.
+///
+/// An unaliased expression is keyed by its text over the relation, `n + 1`,
+/// while the output column is named by its text as written, `x.n + 1`.
+fn emitted_names(body: &SqlPlan) -> Option<Vec<String>> {
+    if let SqlPlan::Subquery {
+        input, projection, ..
+    } = body
+        && projection.is_empty()
+    {
+        return emitted_names(input);
+    }
+    let mut body = body.clone();
+    let projection = super::post_process::body_projection_mut(&mut body)?;
+    if projection.is_empty() {
+        return None;
+    }
+    projection
+        .iter()
+        .map(|item| output_name(item).map(str::to_string))
+        .collect()
 }
 
 /// The join `body` with its projection renamed to `names` by position. The

@@ -164,3 +164,53 @@ async fn a_join_branch_of_a_set_operation_is_read_by_its_output_names() {
         .await;
     }
 }
+
+/// `WITH q(a, b) AS (...)` renames by position, whatever the body calls its
+/// columns: a plain column, an unaliased expression, or an aggregate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_alias_list_names_the_values_of_the_body() {
+    let server = TestServer::start().await;
+    for engine in ENGINES {
+        let (_, b) = people_and_books(&server, engine).await;
+        check(
+            &server,
+            engine,
+            vec![
+                (
+                    format!("WITH q(a) AS (SELECT x.n + 1 FROM {b} x) SELECT a FROM q ORDER BY 1"),
+                    vec![vec!["11"], vec!["51"]],
+                ),
+                (
+                    format!("WITH q(a) AS (SELECT (x.n) FROM {b} x) SELECT a FROM q ORDER BY 1"),
+                    vec![vec!["10"], vec!["50"]],
+                ),
+                (
+                    format!(
+                        "WITH q(a, b) AS (SELECT name, upper(name) FROM {b}) \
+                         SELECT a, b FROM q ORDER BY 1"
+                    ),
+                    vec![vec!["buku", "BUKU"], vec!["pen", "PEN"]],
+                ),
+                (
+                    format!(
+                        "WITH q(a, b) AS (SELECT tid, sum(n) + 1 FROM {b} GROUP BY tid) \
+                         SELECT a, b FROM q"
+                    ),
+                    vec![vec!["1", "61"]],
+                ),
+                (
+                    format!("SELECT c0 FROM (SELECT x.n * 2 FROM {b} x) q(c0) ORDER BY 1"),
+                    vec![vec!["20"], vec!["100"]],
+                ),
+                (
+                    format!(
+                        "WITH q(a) AS (SELECT x.n * 2 FROM {b} x ORDER BY x.n DESC LIMIT 1) \
+                         SELECT a FROM q"
+                    ),
+                    vec![vec!["100"]],
+                ),
+            ],
+        )
+        .await;
+    }
+}

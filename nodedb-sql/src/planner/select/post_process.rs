@@ -265,7 +265,7 @@ fn projects_column(
 ///
 /// `None` means the variant emits whatever columns its source produced, so a
 /// sort key cannot be projected away.
-fn body_projection_mut(plan: &mut SqlPlan) -> Option<&mut Vec<Projection>> {
+pub(super) fn body_projection_mut(plan: &mut SqlPlan) -> Option<&mut Vec<Projection>> {
     match plan {
         SqlPlan::Scan { projection, .. }
         | SqlPlan::Join { projection, .. }
