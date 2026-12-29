@@ -136,7 +136,7 @@ pub fn operand_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
         SqlExpr::Column { table, name } => scope
             .declared_column_with_engine(table.as_deref(), name)
             .map_or(OperandType::Unknown, |(engine, col)| {
-                if is_synthesized_schemaless_pk(engine, col) {
+                if engine.is_some_and(|engine| is_synthesized_schemaless_pk(engine, col)) {
                     OperandType::Unknown
                 } else {
                     column_type(col)

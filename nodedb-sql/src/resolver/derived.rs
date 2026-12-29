@@ -413,7 +413,7 @@ fn inferred_column(scope: &TableScope, expr: &Expr, name: &str) -> ColumnInfo {
 }
 
 /// A derived column carrying the `SqlDataType` and width corresponding to `pg`.
-fn column_from_pg_type(name: &str, pg: PgType) -> ColumnInfo {
+pub(crate) fn column_from_pg_type(name: &str, pg: PgType) -> ColumnInfo {
     let (data_type, int_width, float_width, raw_type) = match pg.name {
         "smallint" => (SqlDataType::Int64, Some(IntWidth::I16), None, None),
         "integer" => (SqlDataType::Int64, Some(IntWidth::I32), None, None),

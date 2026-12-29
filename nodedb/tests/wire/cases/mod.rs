@@ -114,6 +114,7 @@ mod clone_write_isolation_fuzz;
 mod clone_write_preconditions;
 mod clone_write_route_parity;
 mod clone_write_suppresses_source_row;
+mod coalesce_aggregate_timestamp_type;
 mod collection_name_separator;
 mod columnar_bitemporal_star_columns;
 mod columnar_composite_key_delete;

@@ -28,8 +28,9 @@ use crate::aggregate_walk::contains_aggregate;
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::planner::agg_bind::{BindName, bind_having_aggregate_calls};
-use crate::planner::agg_naming::aggregate_output_key;
+use crate::planner::agg_naming::{aggregate_output_key, group_key_row_names};
 use crate::planner::ast_helpers::{flatten_and_expr, rebuild_and_expr};
+use crate::planner::compare_type::group_row_column_types;
 use crate::planner::group_key_bind::{
     GroupKeyColumns, computed_key_row_names, require_grouped_columns,
 };
@@ -106,8 +107,12 @@ pub fn plan_having(
         .collect();
     // The GROUP BY keys carry the naming of `scope`, so the predicate binds
     // to them and is checked against them in that naming.
-    let key_scope = scope.with_output_names(output_names.iter().cloned());
-    let keyed = GroupKeyColumns::new(group_by, &key_scope).bind(&rewritten);
+    let key_names = group_key_row_names(group_by);
+    let typed_cols =
+        group_row_column_types(group_by, &key_names, &key_names, aggregates, scope, true);
+    let bind_scope = scope.with_output_names(output_names.iter().cloned());
+    let keyed = GroupKeyColumns::new(group_by, &bind_scope).bind(&rewritten);
+    let key_scope = bind_scope.with_typed_output_columns(typed_cols);
     let checked = convert_expr(&keyed, &ColumnScope::Relations(&key_scope))?;
     require_grouped_columns(&checked, group_by, &output_names, &key_scope)?;
 
@@ -227,8 +232,12 @@ pub(crate) fn plan_having_with_subqueries(
         .chain(computed_key_row_names(group_by))
         .chain(select_output_aliases(projection))
         .collect();
-    let key_scope = scope.with_output_names(output_names.iter().cloned());
-    let keyed = GroupKeyColumns::new(group_by, &key_scope).bind(&rewritten);
+    let key_names = group_key_row_names(group_by);
+    let typed_cols =
+        group_row_column_types(group_by, &key_names, &key_names, aggregates, scope, false);
+    let bind_scope = scope.with_output_names(output_names.iter().cloned());
+    let keyed = GroupKeyColumns::new(group_by, &bind_scope).bind(&rewritten);
+    let key_scope = bind_scope.with_typed_output_columns(typed_cols);
     let checked_scope = scalar_value_scope(&key_scope, qualifiers)?;
     let checked = convert_expr(&keyed, &ColumnScope::Relations(&checked_scope))?;
     require_grouped_columns(&checked, group_by, &output_names, &checked_scope)?;

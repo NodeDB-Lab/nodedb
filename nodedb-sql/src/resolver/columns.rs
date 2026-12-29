@@ -56,6 +56,9 @@ pub struct TableScope {
     /// aliases visible to ORDER BY, GROUP BY, and HAVING, plus the output
     /// names substituted for aggregate calls.
     output_names: Vec<String>,
+    /// Plan-time column types for output columns that belong to no input
+    /// relation (finalized aggregates and computed/aliased GROUP BY keys).
+    output_column_types: HashMap<String, ColumnInfo>,
     /// The enclosing query's scope, for a correlated subquery. A qualifier
     /// naming no relation here resolves there instead. Boxed rather than
     /// borrowed: a lifetime on `TableScope` would ripple through every
@@ -272,6 +275,22 @@ impl TableScope {
         out
     }
 
+    /// A copy of this scope widened with plan-time types for output columns
+    /// such as finalized aggregates and computed GROUP BY keys.
+    pub fn with_typed_output_columns(&self, columns: impl IntoIterator<Item = ColumnInfo>) -> Self {
+        let mut out = self.clone();
+        for column in columns {
+            out.output_column_types
+                .insert(column.name.to_lowercase(), column);
+        }
+        out
+    }
+
+    /// The plan-time type registered for an output column, if any.
+    pub(crate) fn output_column_type(&self, column: &str) -> Option<&ColumnInfo> {
+        self.output_column_types.get(&column.to_lowercase())
+    }
+
     /// A single-relation scope, for the DML planners that resolve one
     /// collection and build no FROM clause.
     pub fn single(table: ResolvedTable) -> Result<Self> {
@@ -431,25 +450,27 @@ impl TableScope {
         })
     }
 
-    /// The declared column a reference names, when the relation declares it.
+    /// The declared column a reference names, when the relation declares it,
+    /// with the engine of that relation. `None` in place of the engine for a
+    /// column the query computes.
     pub fn declared_column_with_engine(
         &self,
         table_ref: Option<&str>,
         column: &str,
-    ) -> Option<(crate::types::EngineType, &ColumnInfo)> {
+    ) -> Option<(Option<crate::types::EngineType>, &ColumnInfo)> {
         let col = column;
         match table_ref {
             Some(tref) => {
                 let table = self.table_by_ref(tref)?;
                 let info = table.info.columns.iter().find(|c| c.name == col)?;
-                Some((table.info.engine, info))
+                Some((Some(table.info.engine), info))
             }
             None => self.tables_in_order().find_map(|t| {
                 t.info
                     .columns
                     .iter()
                     .find(|c| c.name == col)
-                    .map(|c| (t.info.engine, c))
+                    .map(|c| (Some(t.info.engine), c))
             }),
         }
     }

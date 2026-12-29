@@ -250,3 +250,90 @@ fn computed_group_by_key_is_text() {
     assert_eq!(schema.columns[0].display_name, "u");
     assert_eq!(schema.columns[0].ty, DdlColType::Text);
 }
+
+#[test]
+fn coalesce_over_aggregate_subquery_preserves_timestamp_type() {
+    use nodedb_sql::catalog::{SqlCatalog, SqlCatalogError};
+    use nodedb_sql::types::collection::ColumnInfo;
+    use nodedb_sql::types::query::{AggOutputSlot, EngineType, Projection};
+    use nodedb_sql::types_expr::{SqlDataType, SqlValue};
+
+    struct TsCatalog;
+    impl SqlCatalog for TsCatalog {
+        fn get_collection(
+            &self,
+            _: nodedb_types::DatabaseId,
+            name: &str,
+        ) -> Result<Option<nodedb_sql::types::CollectionInfo>, SqlCatalogError> {
+            if name != "events" {
+                return Ok(None);
+            }
+            Ok(Some(nodedb_sql::types::CollectionInfo {
+                name: "events".to_string(),
+                engine: EngineType::DocumentStrict,
+                columns: vec![ColumnInfo {
+                    name: "ts".to_string(),
+                    data_type: SqlDataType::Timestamp,
+                    nullable: true,
+                    is_primary_key: false,
+                    default: None,
+                    raw_type: None,
+                    int_width: None,
+                    float_width: None,
+                }],
+                primary_key: None,
+                has_auto_tier: false,
+                indexes: Vec::new(),
+                bitemporal: false,
+                primary: nodedb_types::PrimaryEngine::Document,
+                vector_primary: None,
+                partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+                open_schema: false,
+                text_indexes: None,
+                vector_indexes: None,
+            }))
+        }
+    }
+
+    let agg_plan = SqlPlan::Aggregate {
+        input: Box::new(scan_plan("events", vec![])),
+        group_by: Vec::new(),
+        group_by_aliases: Vec::new(),
+        output_order: vec![AggOutputSlot::Aggregate(0)],
+        aggregates: vec![agg_expr("max", vec![metrics_column("ts")], "max(ts)")],
+        having: Vec::new(),
+        limit: 0,
+        grouping_sets: None,
+        sort_keys: Vec::new(),
+    };
+    let tail = SqlPlan::Subquery {
+        input: Box::new(agg_plan),
+        filters: Vec::new(),
+        projection: vec![Projection::Computed {
+            expr: SqlExpr::Function {
+                name: "coalesce".to_string(),
+                args: vec![
+                    SqlExpr::Column {
+                        table: None,
+                        name: "max(ts)".to_string(),
+                    },
+                    SqlExpr::Literal(SqlValue::Timestamp(
+                        nodedb_types::NdbDateTime::from_unix_micros(0),
+                    )),
+                ],
+                distinct: false,
+            },
+            alias: "coalesce(max(ts), '1970-01-01')".to_string(),
+        }],
+        window_functions: Vec::new(),
+        sort_keys: Vec::new(),
+        offset: 0,
+        distinct: false,
+        limit: None,
+    };
+
+    let schema = build_output_schema(&[tail], &TsCatalog, nodedb_types::DatabaseId::DEFAULT, None)
+        .expect("schema derives");
+    assert_eq!(schema.columns.len(), 1);
+    assert_eq!(schema.columns[0].ty, DdlColType::Timestamp);
+}

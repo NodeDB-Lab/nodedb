@@ -5,14 +5,14 @@
 use super::super::columns::{column_types_for, group_by_key_column};
 use crate::control::planner::sql_plan_convert::lateral::collection_name_from_plan;
 use crate::control::planner::sql_plan_convert::output_schema_types::{
-    infer_aggregate_type, time_bucket_type,
+    ColumnTypes, infer_aggregate_type, infer_aggregate_type_scoped, time_bucket_type,
 };
 use crate::control::server::response_shape::schema::{OutputColumn, OutputSchema};
 use crate::control::server::response_shape::types::DdlColType;
 use nodedb_sql::SqlError;
 use nodedb_sql::catalog::SqlCatalog;
 use nodedb_sql::types::query::{AggOutputSlot, AggregateExpr};
-use nodedb_sql::types::{SqlPlan, TimeseriesAggOutput, TimeseriesScanPlan};
+use nodedb_sql::types::{RangeScanPlan, SqlPlan, TimeseriesAggOutput, TimeseriesScanPlan};
 use nodedb_sql::types_expr::SqlExpr;
 use std::collections::HashMap;
 
@@ -118,12 +118,37 @@ fn encoder_order(scan: &TimeseriesScanPlan) -> Vec<TimeseriesAggOutput> {
 
 /// The collection whose catalog types the aggregate's input columns.
 ///
-/// A timeseries scan feeds the generic aggregate whenever the native grouped
-/// scan cannot compute the query, and its rows carry the collection's types.
+/// A timeseries, range, or spatial scan feeds the generic aggregate whenever
+/// the native grouped scan cannot compute the query, and its rows carry the
+/// collection's types.
 fn aggregate_input_collection(input: &SqlPlan) -> Option<String> {
     match input {
-        SqlPlan::TimeseriesScan(TimeseriesScanPlan { collection, .. }) => Some(collection.clone()),
+        SqlPlan::TimeseriesScan(TimeseriesScanPlan { collection, .. })
+        | SqlPlan::RangeScan(RangeScanPlan { collection, .. })
+        | SqlPlan::SpatialScan { collection, .. } => Some(collection.clone()),
         other => collection_name_from_plan(other),
+    }
+}
+
+/// Catalog column types for an aggregate's input plan plus whether qualified
+/// lookups must stay strict (join inputs).
+fn aggregate_input_types<C: SqlCatalog + ?Sized>(
+    input: &SqlPlan,
+    catalog: &C,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<(HashMap<String, DdlColType>, bool), SqlError> {
+    if let Some(collection) = aggregate_input_collection(input) {
+        return Ok((column_types_for(catalog, database_id, &collection)?, false));
+    }
+    match input {
+        SqlPlan::Join { left, right, .. } => Ok((
+            super::super::join_types::join_column_types(left, right, catalog, database_id)?,
+            true,
+        )),
+        SqlPlan::Subquery {
+            input, projection, ..
+        } if projection.is_empty() => aggregate_input_types(input, catalog, database_id),
+        _ => Ok((HashMap::new(), false)),
     }
 }
 
@@ -154,10 +179,8 @@ pub(super) fn aggregate_schema<C: SqlCatalog + ?Sized>(
     // point-get / timeseries-scan style). GROUP BY bare keys and
     // MIN/MAX/SUM/AVG argument columns are typed against this; anything
     // unresolvable stays Text.
-    let types = match aggregate_input_collection(input) {
-        Some(collection) => column_types_for(catalog, database_id, &collection)?,
-        None => HashMap::new(),
-    };
+    let (types, strict_qualified) = aggregate_input_types(input, catalog, database_id)?;
+    let col_types = ColumnTypes::new(&types, strict_qualified);
     // Derives the `OutputColumn` for one GROUP BY key: `group_by_aliases`
     // is parallel to `group_by` when populated, but may be empty when the
     // plan was built without a projection in scope — treat a
@@ -197,7 +220,7 @@ pub(super) fn aggregate_schema<C: SqlCatalog + ?Sized>(
                 &row_names,
                 &final_names,
             ),
-            ty: infer_aggregate_type(agg, &types),
+            ty: infer_aggregate_type_scoped(agg, col_types),
         })
     };
     let mut columns = Vec::with_capacity(group_by.len() + aggregates.len());
