@@ -13,7 +13,7 @@ async fn pg16_radix_underscores_and_multiline_strings() {
         .query_text_joined("SELECT 0x1F, 0b101, 0o77, 1_000, 1_000.5_0")
         .await
         .expect("PG16 numeric literals");
-    assert_eq!(nums, ["31|5|63|1000|1000.50"]);
+    assert_eq!(nums, ["31\t5\t63\t1000\t1000.50"]);
 
     let text = server
         .query_text("SELECT 'a'\n'b'")
