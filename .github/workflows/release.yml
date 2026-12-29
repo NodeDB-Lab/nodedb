@@ -86,7 +86,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || inputs.tag }}
+          ref: ${{ inputs.tag }}
+
+      - name: Verify single-commit tag-only publish
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_REF: ${{ inputs.ref }}
+          EXPECTED_SHA: ${{ needs.validate-version.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [[ "$HEAD_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Checked-out tag '$INPUT_TAG' ($HEAD_SHA) does not match validated commit ($EXPECTED_SHA)."
+            exit 1
+          fi
+          if [[ -n "$INPUT_REF" ]]; then
+            git fetch --no-tags origin "$INPUT_REF"
+            REF_SHA=$(git rev-parse FETCH_HEAD)
+            if [[ "$REF_SHA" != "$HEAD_SHA" ]]; then
+              echo "::error::inputs.ref '$INPUT_REF' ($REF_SHA) differs from tag '$INPUT_TAG' ($HEAD_SHA). Publishing crates requires a single tagged commit."
+              exit 1
+            fi
+          fi
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -175,6 +196,26 @@ jobs:
               wait_for "$crate" "$VERSION"
             fi
           done
+
+      - name: Post-publish crates.io build check
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          CHECK_DIR=$(mktemp -d /tmp/nodedb-publish-check-XXXXXX)
+          trap 'rm -rf "$CHECK_DIR"' EXIT
+          cat > "$CHECK_DIR/Cargo.toml" <<EOF
+          [package]
+          name = "nodedb-publish-check"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          nodedb = "=${VERSION}"
+          EOF
+          mkdir -p "$CHECK_DIR/src"
+          echo "fn main() {}" > "$CHECK_DIR/src/main.rs"
+          cargo check --manifest-path "$CHECK_DIR/Cargo.toml"
 
   # ── Docker (full releases only) ──────────────────────────────────────────────
   # Native runner per arch (no QEMU). The image is assembled from the binary the
