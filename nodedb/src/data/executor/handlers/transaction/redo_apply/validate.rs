@@ -279,17 +279,17 @@ impl CoreLoop {
         };
         match op {
             RedoDocOp::Put { value, .. } => {
-                let new_doc = doc_format::decode_document_value(value).ok();
+                let new_doc = self.derived_typed_document(scope.config, value)?;
                 let old_doc = match prior {
                     Some(bytes) => Some(self.decode_stored_value(scope.config, bytes)?),
                     None => None,
                 };
-                let images = match (old_doc.as_ref(), new_doc.as_ref()) {
-                    (Some(old_doc), Some(new_doc)) => RowImages::Update { old_doc, new_doc },
-                    (None, Some(new_doc)) => RowImages::Insert { new_doc },
-                    // A post-image with no readable document carries no
-                    // column the definition can read.
-                    (_, None) => return Ok(Vec::new()),
+                let images = match old_doc.as_ref() {
+                    Some(old_doc) => RowImages::Update {
+                        old_doc,
+                        new_doc: &new_doc,
+                    },
+                    None => RowImages::Insert { new_doc: &new_doc },
                 };
                 balanced::entries_for(scope.collection, def, &images)
             }

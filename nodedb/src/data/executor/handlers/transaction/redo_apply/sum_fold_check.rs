@@ -419,7 +419,7 @@ impl CoreLoop {
 
     /// Decode `body` as a typed row and inject typeguard defaults / evaluate
     /// generated columns without downgrading fields through JSON.
-    fn derived_typed_document(
+    pub(super) fn derived_typed_document(
         &self,
         config: &crate::engine::document::store::CollectionConfig,
         body: &[u8],

@@ -774,6 +774,51 @@ fn a_balanced_sum_out_of_range_is_a_verdict() {
     );
 }
 
+#[test]
+fn balanced_put_with_undecodable_body_refuses_instead_of_dropping_prior_leg() {
+    let mut held = hold(ledger_core);
+    let ordinal = held.core.bitemporal_ordinal();
+    held.core
+        .sparse
+        .put(
+            0,
+            TID,
+            LEDGER,
+            &StorageKey::for_surrogate(Surrogate::new(80)),
+            &doc_format::encode_to_msgpack(&serde_json::json!({
+                "j": "g1",
+                "t": "D",
+                "a": 10,
+            })),
+            ordinal,
+        )
+        .expect("seed ledger leg");
+
+    // Overwriting an existing debit leg with malformed MessagePack or JSON
+    // must fail validation instead of returning empty BALANCED entries.
+    for (surrogate, bytes, expected) in [
+        (80u32, &[0x81u8, 0xff][..], "msgpack"),
+        (80u32, &b"not-json"[..], "json"),
+        (81u32, &b""[..], "empty body"),
+    ] {
+        let bad = doc_put_sub_record(LEDGER, &format!("l{surrogate}"), bytes, surrogate);
+        let verdict = parity(
+            &mut held.core,
+            &mut held.wal,
+            &framed_ops(vec![bad]),
+            &Run::commit(),
+        );
+        assert!(
+            matches!(verdict, Err(ErrorCode::Internal { .. })),
+            "undecodable body ({expected}) must refuse commit boundary, got {verdict:?}"
+        );
+        assert!(
+            refusal_text(&verdict).contains(expected),
+            "expected '{expected}' in refusal, got {verdict:?}"
+        );
+    }
+}
+
 // ── Materialized-sum folds ───────────────────────────────────────────────
 
 pub(in crate::data::executor::handlers::transaction::redo_apply) const CHARGES: &str = "charges";
