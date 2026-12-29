@@ -173,21 +173,33 @@ pub fn group_by_output_aliases(
     scope: &TableScope,
 ) -> Vec<Option<String>> {
     let keys = GroupKeyColumns::new(group_by, scope);
-    (0..group_by.len())
-        .map(|index| projection_alias_for_key(projection, &keys, index))
+    group_by
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let computed = !matches!(key, SqlExpr::Column { .. });
+            projection_alias_for_key(projection, &keys, index, computed)
+        })
         .collect()
 }
 
 /// The explicit alias of the projection item whose expression equals the
-/// computed GROUP BY key at `index`.
+/// GROUP BY key at `index`, or the bare identifier name when a coalesced
+/// `USING` key lowers to a computed expression (`COALESCE(...)`).
 fn projection_alias_for_key(
     projection: &[ast::SelectItem],
     keys: &GroupKeyColumns<'_>,
     index: usize,
+    computed: bool,
 ) -> Option<String> {
     projection.iter().find_map(|item| match item {
         ast::SelectItem::ExprWithAlias { expr, alias } if keys.is_key(expr, index) => {
             Some(normalize_ident(alias))
+        }
+        ast::SelectItem::UnnamedExpr(expr @ ast::Expr::Identifier(ident))
+            if computed && keys.is_key(expr, index) =>
+        {
+            Some(normalize_ident(ident))
         }
         ast::SelectItem::ExprWithAlias { .. }
         | ast::SelectItem::UnnamedExpr(_)

@@ -264,6 +264,153 @@ mod tests {
         );
     }
 
+    fn is_coalesce_ab_id(expr: &SqlExpr) -> bool {
+        matches!(
+            expr,
+            SqlExpr::Function { name, args, .. }
+                if name == "coalesce"
+                    && args.len() == 2
+                    && matches!(&args[0], SqlExpr::Column { table: Some(t), name: n } if t == "a" && n == "id")
+                    && matches!(&args[1], SqlExpr::Column { table: Some(t), name: n } if t == "b" && n == "id")
+        )
+    }
+
+    #[test]
+    fn right_join_using_reads_right_side_in_where_group_by_and_order_by() {
+        let where_plan = crate::plan_sql(
+            "SELECT id, v, w FROM a RIGHT JOIN b USING (id) WHERE id = 3 ORDER BY id",
+            &JoinCatalog,
+        )
+        .expect("right join where/order plans");
+        let SqlPlan::Subquery {
+            input, sort_keys, ..
+        } = &where_plan[0]
+        else {
+            panic!("expected Subquery tail, got {:?}", where_plan[0]);
+        };
+        assert!(
+            matches!(
+                &sort_keys[0].expr,
+                SqlExpr::Column { table: Some(t), name } if t == "b" && name == "id"
+            ),
+            "expected RIGHT JOIN ORDER BY id -> b.id, got {:?}",
+            sort_keys[0].expr
+        );
+        let SqlPlan::Join { filters, .. } = input.as_ref() else {
+            panic!("expected Join input, got {:?}", input);
+        };
+        assert_eq!(filters.len(), 1);
+        assert!(
+            matches!(
+                &filters[0].expr,
+                crate::types::FilterExpr::Expr(SqlExpr::BinaryOp { left, .. })
+                    if matches!(left.as_ref(), SqlExpr::Column { table: Some(t), name } if t == "b" && name == "id")
+            ),
+            "RIGHT JOIN WHERE must filter b.id, got {:?}",
+            filters[0].expr
+        );
+
+        let group_plan = crate::plan_sql(
+            "SELECT id, count(*) FROM a RIGHT JOIN b USING (id) GROUP BY id ORDER BY id",
+            &JoinCatalog,
+        )
+        .expect("right join group by plans");
+        let SqlPlan::Aggregate {
+            group_by,
+            sort_keys,
+            ..
+        } = &group_plan[0]
+        else {
+            panic!("expected Aggregate plan, got {:?}", group_plan[0]);
+        };
+        assert!(
+            matches!(
+                &group_by[0],
+                SqlExpr::Column { table: Some(t), name } if t == "b" && name == "id"
+            ),
+            "expected RIGHT JOIN GROUP BY id -> b.id, got {:?}",
+            group_by[0]
+        );
+        assert!(
+            matches!(
+                &sort_keys[0].expr,
+                SqlExpr::Column { table: None, name } if name == "id"
+            ),
+            "expected RIGHT JOIN grouped ORDER BY id -> id, got {:?}",
+            sort_keys[0].expr
+        );
+    }
+
+    #[test]
+    fn full_outer_join_using_coalesces_in_where_group_by_having_and_order_by() {
+        let where_plan = crate::plan_sql(
+            "SELECT id, v, w FROM a FULL OUTER JOIN b USING (id) WHERE id = 3 ORDER BY id",
+            &JoinCatalog,
+        )
+        .expect("full outer where plans");
+        let SqlPlan::Subquery { input, .. } = &where_plan[0] else {
+            panic!("expected Subquery tail, got {:?}", where_plan[0]);
+        };
+        let SqlPlan::Join { filters, .. } = input.as_ref() else {
+            panic!("expected Join input, got {:?}", input);
+        };
+        assert_eq!(filters.len(), 1);
+        assert!(
+            matches!(
+                &filters[0].expr,
+                crate::types::FilterExpr::Expr(SqlExpr::BinaryOp { left, .. })
+                    if is_coalesce_ab_id(left)
+            ),
+            "expected FULL OUTER WHERE id = 3 to use COALESCE(a.id, b.id), got {:?}",
+            filters[0]
+        );
+
+        let group_plan = crate::plan_sql(
+            "SELECT id, count(*) FROM a FULL OUTER JOIN b USING (id) \
+             GROUP BY id HAVING id > 1 ORDER BY id",
+            &JoinCatalog,
+        )
+        .expect("full outer group by plans");
+        let SqlPlan::Aggregate {
+            group_by,
+            group_by_aliases,
+            having,
+            sort_keys,
+            ..
+        } = &group_plan[0]
+        else {
+            panic!("expected Aggregate plan, got {:?}", group_plan[0]);
+        };
+        assert!(
+            is_coalesce_ab_id(&group_by[0]),
+            "expected GROUP BY COALESCE(a.id, b.id), got {:?}",
+            group_by[0]
+        );
+        assert_eq!(
+            group_by_aliases,
+            &vec![Some("id".to_string())],
+            "bare id output column keeps name 'id'"
+        );
+        assert_eq!(having.len(), 1);
+        assert!(
+            matches!(
+                &having[0].expr,
+                crate::types::FilterExpr::Expr(SqlExpr::BinaryOp { left, .. })
+                    if matches!(left.as_ref(), SqlExpr::Column { table: None, name } if name == "group_0")
+            ),
+            "HAVING id must bind to group_0, got {:?}",
+            having[0].expr
+        );
+        assert!(
+            matches!(
+                &sort_keys[0].expr,
+                SqlExpr::Column { table: None, name } if name == "group_0"
+            ),
+            "ORDER BY id must read group_0, got {:?}",
+            sort_keys[0].expr
+        );
+    }
+
     #[test]
     fn unrelated_third_table_with_same_column_stays_ambiguous() {
         let err = crate::plan_sql(

@@ -18,6 +18,7 @@ use nodedb_query::working_field::is_working_field;
 use sqlparser::ast::{self, Visit, VisitMut, Visitor, VisitorMut};
 
 use crate::error::{Result, SqlError};
+use crate::parser::normalize::normalize_ident;
 use crate::planner::agg_naming::group_key_row_name;
 use crate::planner::ast_helpers::single_table_qualifiers;
 use crate::planner::column_qualifiers::unqualify_columns;
@@ -174,7 +175,7 @@ impl VisitorMut for KeyBinder<'_, '_> {
     /// The walk visits the children of the replacement, an identifier, so it
     /// does not descend into the matched key.
     fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<Self::Break> {
-        if self.query_depth > 0 || !is_key_candidate(expr) {
+        if self.query_depth > 0 || !is_key_candidate(expr, self.keys.key_scope) {
             return ControlFlow::Continue(());
         }
         if let Some(name) = self.keys.row_name_of(expr) {
@@ -186,13 +187,18 @@ impl VisitorMut for KeyBinder<'_, '_> {
 
 /// Whether `expr` can equal a computed key.
 ///
-/// A computed key is never a bare column or a literal. An expression holding
-/// a subquery is never converted here: the clause's own conversion plans it.
-fn is_key_candidate(expr: &ast::Expr) -> bool {
-    !matches!(
-        expr,
-        ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) | ast::Expr::Value(_)
-    ) && !contains_query(expr)
+/// A plain column or literal is never a computed key, except a bare identifier
+/// that `FULL OUTER JOIN ... USING` coalesces into `COALESCE(left.col, right.col)`.
+/// An expression holding a subquery is never converted here: the clause's own
+/// conversion plans it.
+fn is_key_candidate(expr: &ast::Expr, scope: &TableScope) -> bool {
+    match expr {
+        ast::Expr::Identifier(ident) => scope
+            .using_coalesce_qualifiers(&normalize_ident(ident))
+            .is_some(),
+        ast::Expr::CompoundIdentifier(_) | ast::Expr::Value(_) => false,
+        _ => !contains_query(expr),
+    }
 }
 
 /// Whether `expr` holds a subquery at any depth.

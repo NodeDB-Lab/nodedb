@@ -44,4 +44,55 @@ async fn join_using_bare_column_resolves_across_join_kinds() {
         .await
         .expect("full outer join using");
     assert_eq!(full, vec!["1\t10\t100", "2\t20\t", "3\t\t300"]);
+
+    // WHERE on bare USING column for RIGHT and FULL OUTER joins.
+    let right_where = srv
+        .query_text_joined(
+            "SELECT id, v, w FROM ju_a RIGHT JOIN ju_b USING (id) WHERE id = 3 ORDER BY id",
+        )
+        .await
+        .expect("right join using where");
+    assert_eq!(right_where, vec!["3\t\t300"]);
+
+    let full_where_right = srv
+        .query_text_joined(
+            "SELECT id, v, w FROM ju_a FULL OUTER JOIN ju_b USING (id) WHERE id = 3 ORDER BY id",
+        )
+        .await
+        .expect("full outer join using where right-only row");
+    assert_eq!(full_where_right, vec!["3\t\t300"]);
+
+    let full_where_left = srv
+        .query_text_joined(
+            "SELECT id, v, w FROM ju_a FULL OUTER JOIN ju_b USING (id) WHERE id = 2 ORDER BY id",
+        )
+        .await
+        .expect("full outer join using where left-only row");
+    assert_eq!(full_where_left, vec!["2\t20\t"]);
+
+    // GROUP BY + HAVING + ORDER BY on bare USING column for RIGHT and FULL OUTER joins.
+    let right_group = srv
+        .query_text_joined(
+            "SELECT id, count(*) FROM ju_a RIGHT JOIN ju_b USING (id) GROUP BY id ORDER BY id",
+        )
+        .await
+        .expect("right join using group by");
+    assert_eq!(right_group, vec!["1\t1", "3\t1"]);
+
+    let full_group = srv
+        .query_text_joined(
+            "SELECT id, count(*) FROM ju_a FULL OUTER JOIN ju_b USING (id) GROUP BY id ORDER BY id",
+        )
+        .await
+        .expect("full outer join using group by");
+    assert_eq!(full_group, vec!["1\t1", "2\t1", "3\t1"]);
+
+    let full_having = srv
+        .query_text_joined(
+            "SELECT id, count(*) FROM ju_a FULL OUTER JOIN ju_b USING (id) \
+             GROUP BY id HAVING id >= 2 ORDER BY id",
+        )
+        .await
+        .expect("full outer join using group by having");
+    assert_eq!(full_having, vec!["2\t1", "3\t1"]);
 }
