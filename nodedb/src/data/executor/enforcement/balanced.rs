@@ -74,16 +74,6 @@ fn value_group_key(value: &nodedb_types::Value) -> Option<String> {
     crate::engine::document::store::index_value_text(value)
 }
 
-/// Render a scalar JSON group key (`string`, exact integer, `bool`) to text.
-fn json_group_key(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string()),
-        serde_json::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-
 /// Extract a balanced entry from a typed document using the constraint definition.
 ///
 /// Returns `None` if any required field is missing (the row is not part of
@@ -101,29 +91,6 @@ pub fn extract_entry_value(def: &BalancedDef, doc: &nodedb_types::Value) -> Opti
     };
 
     let amount = crate::query::value_to_decimal(obj.get(&def.amount_column)?)?;
-
-    Some(BalancedEntry {
-        group_key,
-        entry_type,
-        amount,
-    })
-}
-
-/// Extract a balanced entry from a JSON document using the constraint definition.
-///
-/// Returns `None` if any required field is missing (the row is not part of
-/// the balanced group and is ignored by the constraint).
-pub fn extract_entry(def: &BalancedDef, doc: &serde_json::Value) -> Option<BalancedEntry> {
-    let obj = doc.as_object()?;
-
-    let group_key = obj.get(&def.group_key_column).and_then(json_group_key)?;
-
-    let entry_type = obj
-        .get(&def.entry_type_column)?
-        .as_str()
-        .map(String::from)?;
-
-    let amount = extract_decimal(obj.get(&def.amount_column)?)?;
 
     Some(BalancedEntry {
         group_key,
@@ -195,22 +162,6 @@ pub(in crate::data::executor) fn group_violation(
         collection: collection.to_string(),
         detail: format!("group '{group_key}': debits {debit_sum} != credits {credit_sum}"),
     })
-}
-
-/// Extract a Decimal from a JSON value (number or string).
-fn extract_decimal(v: &serde_json::Value) -> Option<Decimal> {
-    match v {
-        serde_json::Value::Number(n) => {
-            // Try i64 first (exact), then f64 (lossy but common in JSON).
-            if let Some(i) = n.as_i64() {
-                Some(Decimal::from(i))
-            } else {
-                n.as_f64().and_then(|f| Decimal::try_from(f).ok())
-            }
-        }
-        serde_json::Value::String(s) => s.parse::<Decimal>().ok(),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

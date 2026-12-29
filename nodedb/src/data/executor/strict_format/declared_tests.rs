@@ -128,14 +128,24 @@ fn body_without_declared_columns_is_untouched() {
 }
 
 #[test]
-fn doc_rewrites_declared_fields_in_place() {
-    let mut doc = serde_json::json!({ "id": "a", "v": "1.005", "other": 9.999 });
-    coerce_declared_doc(&mut doc, &[column("DECIMAL(5,2)")]).expect("fits");
-    assert_eq!(doc["v"], serde_json::json!("1.01"));
-    assert_eq!(doc["other"], serde_json::json!(9.999));
+fn row_rewrites_declared_fields_in_place() {
+    let mut row = HashMap::from([
+        ("id".to_string(), Value::String("a".into())),
+        ("v".to_string(), Value::String("1.005".into())),
+        ("other".to_string(), Value::Float(9.999)),
+    ]);
+    coerce_declared_row(&mut row, &[column("DECIMAL(5,2)")]).expect("fits");
+    assert_eq!(
+        row.get("v"),
+        Some(&Value::Decimal("1.01".parse().expect("decimal")))
+    );
+    assert_eq!(row.get("other"), Some(&Value::Float(9.999)));
 
-    let mut doc = serde_json::json!({ "id": "a", "v": 1500.0 });
-    let err = coerce_declared_doc(&mut doc, &[column("DECIMAL(5,2)")]).expect_err("past precision");
+    let mut row = HashMap::from([
+        ("id".to_string(), Value::String("a".into())),
+        ("v".to_string(), Value::Float(1500.0)),
+    ]);
+    let err = coerce_declared_row(&mut row, &[column("DECIMAL(5,2)")]).expect_err("past precision");
     assert!(
         matches!(err, crate::Error::NumericValueOutOfRange { .. }),
         "{err:?}"

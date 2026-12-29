@@ -37,24 +37,6 @@ use super::columnar_write::row_values_to_user_object;
 use super::returning_doc;
 use super::rls_eval;
 
-/// Decide one already-decoded JSON row image against the compiled write
-/// policy.
-///
-/// Fails closed: an undecodable filter payload or an evaluation error denies,
-/// so an adversarial predicate cannot be turned into an admitted write.
-#[cfg(test)]
-pub(in crate::data::executor) fn admit_row(
-    rls_write_check: &RlsWriteCheck,
-    image: &serde_json::Value,
-    tid: u64,
-    collection: &str,
-    crs: &nodedb_crs::CrsContext<'_>,
-) -> crate::Result<()> {
-    decide(rls_write_check, tid, collection, |bytes| {
-        rls_eval::rls_check_document(bytes, image, crs)
-    })
-}
-
 /// Decide one already-decoded typed DOCUMENT row image against the compiled
 /// write policy.
 ///

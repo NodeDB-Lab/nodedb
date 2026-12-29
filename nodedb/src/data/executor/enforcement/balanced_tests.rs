@@ -143,14 +143,14 @@ fn empty_entries_ok() {
 }
 
 #[test]
-fn extract_entry_from_json() {
-    let doc = serde_json::json!({
+fn extract_entry_from_typed_float_amount() {
+    let doc = nodedb_types::Value::from(serde_json::json!({
         "journal_id": "j-001",
         "entry_type": "DEBIT",
         "amount": 100.50,
         "account_id": "cash"
-    });
-    let entry = extract_entry(&test_def(), &doc).unwrap();
+    }));
+    let entry = extract_entry_value(&test_def(), &doc).unwrap();
     assert_eq!(entry.group_key, "j-001");
     assert_eq!(entry.entry_type, "DEBIT");
     // f64 conversion: 100.50 → Decimal
@@ -159,19 +159,19 @@ fn extract_entry_from_json() {
 
 #[test]
 fn extract_entry_string_amount() {
-    let doc = serde_json::json!({
+    let doc = nodedb_types::Value::from(serde_json::json!({
         "journal_id": "j-002",
         "entry_type": "CREDIT",
         "amount": "250.75"
-    });
-    let entry = extract_entry(&test_def(), &doc).unwrap();
+    }));
+    let entry = extract_entry_value(&test_def(), &doc).unwrap();
     assert_eq!(entry.amount, d("250.75"));
 }
 
 #[test]
 fn extract_entry_missing_field() {
-    let doc = serde_json::json!({"journal_id": "j-001"});
-    assert!(extract_entry(&test_def(), &doc).is_none());
+    let doc = nodedb_types::Value::from(serde_json::json!({"journal_id": "j-001"}));
+    assert!(extract_entry_value(&test_def(), &doc).is_none());
 }
 
 fn leg(entry_type: &str, amount: &str) -> nodedb_types::Value {
@@ -244,14 +244,6 @@ fn extract_entry_value_handles_integer_uuid_and_decimal() {
             .unwrap_or_else(|| panic!("group key {key_val:?} must not fail open"));
         assert_eq!(entry.group_key, expected_key, "{key_val:?}");
     }
-
-    let json_int = serde_json::json!({"journal_id": 101, "entry_type": "DEBIT", "amount": "50.00"});
-    assert_eq!(
-        extract_entry(&test_def(), &json_int)
-            .expect("json int key")
-            .group_key,
-        "101"
-    );
 }
 
 #[test]

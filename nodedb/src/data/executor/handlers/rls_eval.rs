@@ -15,26 +15,10 @@ use nodedb_types::Value;
 
 use crate::bridge::scan_filter::ScanFilter;
 
-/// Evaluate RLS filters against a JSON document.
+/// Evaluate RLS filters against a typed `Value` document.
 ///
 /// Returns `true` if the document passes all RLS filters (or if no filters).
 /// Returns `false` if any filter rejects the document (caller must deny).
-///
-/// Used by the write gate over the JSON post-images the update paths build.
-pub fn rls_check_document(
-    rls_filters: &[u8],
-    doc: &serde_json::Value,
-    crs: &nodedb_crs::CrsContext<'_>,
-) -> bool {
-    if rls_filters.is_empty() {
-        return true;
-    }
-    check_value(rls_filters, &Value::from(doc.clone()), crs)
-}
-
-/// Evaluate RLS filters against a typed `Value` document.
-///
-/// Same contract as [`rls_check_document`]. The policy reads native fields directly.
 pub fn rls_check_value(rls_filters: &[u8], doc: &Value, crs: &nodedb_crs::CrsContext<'_>) -> bool {
     if rls_filters.is_empty() {
         return true;

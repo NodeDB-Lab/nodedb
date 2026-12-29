@@ -1,6 +1,10 @@
 use super::*;
 use crate::bridge::expr_eval::{BinaryOp, SqlExpr};
 
+fn row(v: serde_json::Value) -> nodedb_types::Value {
+    nodedb_types::Value::from(v)
+}
+
 fn make_check(name: &str, predicate: SqlExpr) -> TransitionCheckDef {
     TransitionCheckDef {
         name: name.to_string(),
@@ -15,10 +19,10 @@ fn simple_true_predicate() {
         "always_pass",
         SqlExpr::Literal(nodedb_types::Value::Bool(true)),
     );
-    let old = serde_json::json!({"x": 1});
-    let new = serde_json::json!({"x": 2});
+    let old = row(serde_json::json!({"x": 1}));
+    let new = row(serde_json::json!({"x": 2}));
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             &[check],
             &old,
@@ -35,10 +39,10 @@ fn simple_false_predicate() {
         "always_fail",
         SqlExpr::Literal(nodedb_types::Value::Bool(false)),
     );
-    let old = serde_json::json!({"x": 1});
-    let new = serde_json::json!({"x": 2});
+    let old = row(serde_json::json!({"x": 1}));
+    let new = row(serde_json::json!({"x": 2}));
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             &[check],
             &old,
@@ -62,10 +66,10 @@ fn old_equals_new_column_check() {
     );
 
     // OLD.sealed = false → predicate passes
-    let old = serde_json::json!({"sealed": false, "amount": 100});
-    let new = serde_json::json!({"sealed": false, "amount": 200});
+    let old = row(serde_json::json!({"sealed": false, "amount": 100}));
+    let new = row(serde_json::json!({"sealed": false, "amount": 200}));
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             std::slice::from_ref(&check),
             &old,
@@ -76,9 +80,9 @@ fn old_equals_new_column_check() {
     );
 
     // OLD.sealed = true → predicate fails
-    let old_sealed = serde_json::json!({"sealed": true, "amount": 100});
+    let old_sealed = row(serde_json::json!({"sealed": true, "amount": 100}));
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             std::slice::from_ref(&check),
             &old_sealed,
@@ -102,10 +106,10 @@ fn amount_cannot_decrease() {
     );
 
     // 200 >= 100 → ok
-    let old = serde_json::json!({"amount": 100});
-    let new = serde_json::json!({"amount": 200});
+    let old = row(serde_json::json!({"amount": 100}));
+    let new = row(serde_json::json!({"amount": 200}));
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             std::slice::from_ref(&check),
             &old,
@@ -116,9 +120,9 @@ fn amount_cannot_decrease() {
     );
 
     // 50 >= 100 → fail
-    let new_less = serde_json::json!({"amount": 50});
+    let new_less = row(serde_json::json!({"amount": 50}));
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             &[check],
             &old,
@@ -133,11 +137,11 @@ fn amount_cannot_decrease() {
 fn multiple_checks_all_must_pass() {
     let c1 = make_check("c1", SqlExpr::Literal(nodedb_types::Value::Bool(true)));
     let c2 = make_check("c2", SqlExpr::Literal(nodedb_types::Value::Bool(false)));
-    let old = serde_json::json!({});
-    let new = serde_json::json!({});
+    let old = row(serde_json::json!({}));
+    let new = row(serde_json::json!({}));
     // c1 passes but c2 fails → overall failure
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             &[c1, c2],
             &old,
@@ -150,10 +154,10 @@ fn multiple_checks_all_must_pass() {
 
 #[test]
 fn empty_checks_passes() {
-    let old = serde_json::json!({"x": 1});
-    let new = serde_json::json!({"x": 2});
+    let old = row(serde_json::json!({"x": 1}));
+    let new = row(serde_json::json!({"x": 2}));
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             &[],
             &old,
@@ -168,10 +172,10 @@ fn empty_checks_passes() {
 fn null_result_passes_transition_check() {
     // Missing column evaluates to NULL (UNKNOWN); Edge::TransitionCheck admits UNKNOWN.
     let check = make_check("null_check", SqlExpr::OldColumn("nonexistent".into()));
-    let old = serde_json::json!({"x": 1});
-    let new = serde_json::json!({"x": 2});
+    let old = row(serde_json::json!({"x": 1}));
+    let new = row(serde_json::json!({"x": 2}));
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             &[check],
             &old,
@@ -199,10 +203,10 @@ fn division_by_zero_predicate_errors_with_division_by_zero_code() {
             right: Box::new(SqlExpr::Literal(nodedb_types::Value::Integer(1))),
         },
     );
-    let old = serde_json::json!({"divisor": 0});
-    let new = serde_json::json!({"amount": 10});
+    let old = row(serde_json::json!({"divisor": 0}));
+    let new = row(serde_json::json!({"amount": 10}));
     assert!(matches!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             &[check],
             &old,
@@ -216,26 +220,26 @@ fn division_by_zero_predicate_errors_with_division_by_zero_code() {
 #[test]
 fn non_boolean_predicate_follows_general_check_rule() {
     let crs = nodedb_crs::CrsContext::builtin_only();
-    let old = serde_json::json!({"approved": 0, "amount": 10});
+    let old = row(serde_json::json!({"approved": 0, "amount": 10}));
 
     // Integer 0 rejects; non-zero integer admits, matching general CHECK.
     let int_check = make_check("approved_flag", SqlExpr::Column("approved".into()));
     assert!(matches!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             std::slice::from_ref(&int_check),
             &old,
-            &serde_json::json!({"approved": 0}),
+            &row(serde_json::json!({"approved": 0})),
             &crs,
         ),
         Err(ErrorCode::TransitionCheckViolation { .. })
     ));
     assert!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             &[int_check],
             &old,
-            &serde_json::json!({"approved": 1}),
+            &row(serde_json::json!({"approved": 1})),
             &crs,
         )
         .is_ok()
@@ -251,11 +255,11 @@ fn non_boolean_predicate_follows_general_check_rule() {
         },
     );
     assert!(matches!(
-        check_transition_predicates(
+        check_transition_predicates_value(
             "coll",
             &[diff_check],
             &old,
-            &serde_json::json!({"amount": 10}),
+            &row(serde_json::json!({"amount": 10})),
             &crs,
         ),
         Err(ErrorCode::TransitionCheckViolation { .. })
@@ -263,18 +267,18 @@ fn non_boolean_predicate_follows_general_check_rule() {
 
     // Other non-boolean values (string, float) reject rather than admitting.
     for val in [
-        serde_json::json!({"v": "yes"}),
-        serde_json::json!({"v": ""}),
-        serde_json::json!({"v": 1.5}),
-        serde_json::json!({"v": 0.0}),
+        row(serde_json::json!({"v": "yes"})),
+        row(serde_json::json!({"v": ""})),
+        row(serde_json::json!({"v": 1.5})),
+        row(serde_json::json!({"v": 0.0})),
     ] {
         let check = make_check("non_bool", SqlExpr::Column("v".into()));
         assert!(
             matches!(
-                check_transition_predicates("coll", &[check], &old, &val, &crs),
+                check_transition_predicates_value("coll", &[check], &old, &val, &crs),
                 Err(ErrorCode::TransitionCheckViolation { .. })
             ),
-            "must reject non-boolean value {val}"
+            "must reject non-boolean value {val:?}"
         );
     }
 }

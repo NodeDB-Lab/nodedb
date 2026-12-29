@@ -189,28 +189,6 @@ pub(crate) fn coerce_declared_body(
     Ok(nodedb_query::msgpack_scan::merge_fields(&body, &pairs))
 }
 
-/// Re-type every declared field of a decoded document, in place.
-#[cfg(test)]
-pub(crate) fn coerce_declared_doc(
-    doc: &mut serde_json::Value,
-    declared: &[DeclaredColumn],
-) -> crate::Result<()> {
-    if declared.is_empty() {
-        return Ok(());
-    }
-    let Some(object) = doc.as_object_mut() else {
-        return Ok(());
-    };
-    for column in declared {
-        let Some(slot) = object.get_mut(&column.name) else {
-            continue;
-        };
-        let coerced = coerce_declared(&Value::from(slot.clone()), column)?;
-        *slot = serde_json::Value::from(coerced);
-    }
-    Ok(())
-}
-
 /// Re-type every declared field of a decoded row, in place.
 pub(crate) fn coerce_declared_row(
     row: &mut HashMap<String, Value>,

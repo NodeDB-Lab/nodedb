@@ -85,12 +85,6 @@ pub(in crate::data::executor) fn value_to_decimal(v: &nodedb_types::Value) -> Op
     crate::query::value_to_decimal(v)
 }
 
-/// Convert a JSON value to `rust_decimal::Decimal`.
-#[cfg(test)]
-pub(in crate::data::executor) fn json_to_decimal(v: &serde_json::Value) -> Option<Decimal> {
-    crate::query::json_to_decimal(v)
-}
-
 #[cfg(test)]
 #[path = "delta_tests.rs"]
 mod tests;

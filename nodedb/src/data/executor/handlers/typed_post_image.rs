@@ -1,23 +1,11 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! The typed post-image an UPDATE stores, carried beside its JSON copy.
-//!
-//! Typeguards, generated columns and the declared-column rule run on a JSON
-//! document. JSON has no decimal, instant or UUID kind, so a row encoded
-//! from that copy turns each such field into text. The update paths keep
-//! the typed row next to the JSON copy and record a baseline of the JSON.
-//! After the JSON passes, a field whose JSON they changed takes the new
-//! value, and every other field keeps its typed value.
+//! Helpers keeping an UPDATE's typed post-image in sync with its identity-guard
+//! JSON mirror during field assignment and rewrite-schema field retention.
 
-#[cfg(test)]
-use nodedb_physical::physical_plan::DeclaredColumn;
 use nodedb_types::Value;
 
-#[cfg(test)]
-use crate::data::executor::strict_format::coerce_declared_row;
-
-/// Set `field` to `value` in the typed row, its JSON copy and the baseline,
-/// so the reconcile step keeps the assigned value typed.
+/// Set `field` to `value` in the typed row, its JSON copy and the baseline.
 pub(in crate::data::executor) fn assign_typed(
     post: &mut Value,
     json: &mut serde_json::Value,
@@ -35,42 +23,6 @@ pub(in crate::data::executor) fn assign_typed(
     if let Value::Object(fields) = post {
         fields.insert(field.to_string(), value);
     }
-}
-
-/// Bring the typed post-image in line with its JSON copy after the JSON-only
-/// passes. `baseline` is the JSON each field held before those passes. A
-/// field whose JSON the passes changed, or added, takes the JSON's value; a
-/// field the JSON dropped is dropped. A field the passes left alone keeps
-/// its typed value.
-#[cfg(test)]
-fn reconcile_post_image(post: &mut Value, baseline: &serde_json::Value, json: &serde_json::Value) {
-    let (Value::Object(typed), Some(json)) = (post, json.as_object()) else {
-        return;
-    };
-    typed.retain(|field, _| json.contains_key(field));
-    for (field, value) in json {
-        let unchanged =
-            typed.contains_key(field) && baseline.get(field).is_some_and(|before| before == value);
-        if !unchanged {
-            typed.insert(field.clone(), Value::from(value.clone()));
-        }
-    }
-}
-
-/// [`reconcile_post_image`], then the declared-column rule on the typed row:
-/// a declared field the JSON passes left as text reads back as its type.
-#[cfg(test)]
-pub(in crate::data::executor) fn finish_post_image(
-    post: &mut Value,
-    baseline: &serde_json::Value,
-    json: &serde_json::Value,
-    declared: &[DeclaredColumn],
-) -> crate::Result<()> {
-    reconcile_post_image(post, baseline, json);
-    if let Value::Object(fields) = post {
-        coerce_declared_row(fields, declared)?;
-    }
-    Ok(())
 }
 
 /// Keep only the fields `keep` accepts, in the typed row and its JSON copy.

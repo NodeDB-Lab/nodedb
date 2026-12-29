@@ -97,19 +97,6 @@ pub fn check_state_transitions_value(
     Ok(())
 }
 
-/// Check all state transition constraints for an UPDATE operation on JSON rows.
-pub fn check_state_transitions(
-    collection: &str,
-    constraints: &[StateTransitionDef],
-    old_doc: &serde_json::Value,
-    new_doc: &serde_json::Value,
-    user_roles: &[String],
-) -> Result<(), ErrorCode> {
-    let old_val = nodedb_types::Value::from(old_doc.clone());
-    let new_val = nodedb_types::Value::from(new_doc.clone());
-    check_state_transitions_value(collection, constraints, &old_val, &new_val, user_roles)
-}
-
 fn state_value_text(value: &nodedb_types::Value) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     match value {

@@ -51,19 +51,6 @@ pub fn check_transition_predicates_value(
     Ok(())
 }
 
-/// Check all transition check predicates for an UPDATE operation on JSON rows.
-pub fn check_transition_predicates(
-    collection: &str,
-    checks: &[TransitionCheckDef],
-    old_doc: &serde_json::Value,
-    new_doc: &serde_json::Value,
-    crs: &nodedb_crs::CrsContext<'_>,
-) -> Result<(), ErrorCode> {
-    let old_val = nodedb_types::Value::from(old_doc.clone());
-    let new_val = nodedb_types::Value::from(new_doc.clone());
-    check_transition_predicates_value(collection, checks, &old_val, &new_val, crs)
-}
-
 #[cfg(test)]
 #[path = "transition_check_tests.rs"]
 mod tests;

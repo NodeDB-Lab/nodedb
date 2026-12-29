@@ -160,29 +160,43 @@ fn clearing_the_join_column_reverses_the_old_contribution() {
 }
 
 #[test]
-fn json_to_decimal_integer() {
-    assert_eq!(json_to_decimal(&serde_json::json!(100)), Some(d("100")));
-}
-
-#[test]
-fn json_to_decimal_float() {
-    assert!(json_to_decimal(&serde_json::json!(99.5)).is_some());
-}
-
-#[test]
-fn json_to_decimal_string() {
+fn value_to_decimal_integer() {
     assert_eq!(
-        json_to_decimal(&serde_json::json!("1500.75")),
+        value_to_decimal(&nodedb_types::Value::Integer(100)),
+        Some(d("100"))
+    );
+}
+
+#[test]
+fn value_to_decimal_float() {
+    assert!(value_to_decimal(&nodedb_types::Value::Float(99.5)).is_some());
+}
+
+#[test]
+fn value_to_decimal_string() {
+    assert_eq!(
+        value_to_decimal(&nodedb_types::Value::String("1500.75".into())),
         Some(d("1500.75"))
     );
 }
 
 #[test]
-fn json_to_decimal_null() {
-    assert_eq!(json_to_decimal(&serde_json::Value::Null), None);
+fn value_to_decimal_decimal() {
+    assert_eq!(
+        value_to_decimal(&nodedb_types::Value::Decimal(d("123456789012345678.95"))),
+        Some(d("123456789012345678.95"))
+    );
 }
 
 #[test]
-fn json_to_decimal_negative() {
-    assert_eq!(json_to_decimal(&serde_json::json!(-250)), Some(d("-250")));
+fn value_to_decimal_null() {
+    assert_eq!(value_to_decimal(&nodedb_types::Value::Null), None);
+}
+
+#[test]
+fn value_to_decimal_negative() {
+    assert_eq!(
+        value_to_decimal(&nodedb_types::Value::Integer(-250)),
+        Some(d("-250"))
+    );
 }
