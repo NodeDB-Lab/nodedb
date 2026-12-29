@@ -11,7 +11,7 @@ use crate::types::RequestId;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::task::ExecutionTask;
 
-/// Parameters for a document range scan (`field` within `[lower, upper)`).
+/// Parameters for a document range scan (`field` within bounds).
 pub(in crate::data::executor) struct RangeScanArgs<'a> {
     pub tid: u64,
     pub collection: &'a str,
@@ -25,6 +25,14 @@ pub(in crate::data::executor) struct RangeScanArgs<'a> {
     pub rls_filters: &'a [u8],
     /// Each envelope names its row's stored valid interval.
     pub with_valid_time: bool,
+    pub lower_inclusive: bool,
+    pub upper_inclusive: bool,
+    pub ascending: bool,
+    pub codec_encoded: bool,
+    pub filters: &'a [u8],
+    pub offset: usize,
+    pub sys_cutoff: Option<i64>,
+    pub projection: &'a [String],
 }
 
 impl CoreLoop {

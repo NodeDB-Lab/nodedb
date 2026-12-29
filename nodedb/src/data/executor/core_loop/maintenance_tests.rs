@@ -31,8 +31,13 @@ fn put(core: &mut CoreLoop, value: serde_json::Value) {
 }
 
 fn rows(core: &CoreLoop, path: &str, value: &str) -> usize {
+    let encoded = if let Ok(i) = value.parse::<i64>() {
+        crate::engine::sparse::btree_versioned::encode_i64(i)
+    } else {
+        crate::engine::sparse::btree_versioned::encode_text(value)
+    };
     core.sparse
-        .versioned_index_lookup_as_of(0, 1, COLLECTION, path, value, None)
+        .versioned_index_lookup_as_of(0, 1, COLLECTION, path, &encoded, None)
         .expect("lookup")
         .len()
 }

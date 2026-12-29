@@ -49,10 +49,20 @@ pub struct DocumentIndexLookupPlan {
 #[derive(Debug, Clone)]
 pub struct RangeScanPlan {
     pub collection: String,
+    pub alias: Option<String>,
+    pub engine: EngineType,
     pub field: String,
     pub lower: Option<SqlValue>,
+    pub lower_inclusive: bool,
     pub upper: Option<SqlValue>,
-    pub limit: usize,
+    pub upper_inclusive: bool,
+    pub ascending: bool,
+    pub filters: Vec<Filter>,
+    pub sort_keys: Vec<SortKey>,
+    pub limit: Option<usize>,
+    pub offset: usize,
+    pub case_insensitive: bool,
+    pub temporal: TemporalScope,
     /// Resolved SELECT target list, for output-schema derivation.
     pub projection: Vec<Projection>,
 }

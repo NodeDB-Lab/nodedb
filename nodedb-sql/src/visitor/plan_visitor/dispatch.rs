@@ -14,8 +14,8 @@ use super::dispatch_rest::dispatch_rest;
 use super::trait_def::PlanVisitor;
 use crate::types::SqlPlan;
 use crate::types::{
-    DocumentIndexLookupPlan, InsertPlan, KvInsertPlan, RangeScanPlan, TextSearchPlan,
-    TimeseriesIngestPlan, TimeseriesScanPlan, UpsertPlan,
+    DocumentIndexLookupPlan, InsertPlan, KvInsertPlan, TextSearchPlan, TimeseriesIngestPlan,
+    TimeseriesScanPlan, UpsertPlan,
 };
 
 pub fn dispatch<V: PlanVisitor>(visitor: &mut V, plan: &SqlPlan) -> Result<V::Output, V::Error> {
@@ -89,14 +89,7 @@ pub fn dispatch<V: PlanVisitor>(visitor: &mut V, plan: &SqlPlan) -> Result<V::Ou
             case_insensitive: *case_insensitive,
             temporal,
         }),
-        SqlPlan::RangeScan(RangeScanPlan {
-            collection,
-            field,
-            lower,
-            upper,
-            limit,
-            projection: _,
-        }) => visitor.range_scan(collection, field, lower.as_ref(), upper.as_ref(), *limit),
+        SqlPlan::RangeScan(plan) => visitor.range_scan(plan),
         SqlPlan::Insert(InsertPlan {
             returning,
             collection,

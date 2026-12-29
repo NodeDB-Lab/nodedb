@@ -214,7 +214,7 @@ fn index_state(core: &CoreLoop) -> IndexState {
             .expect("versioned indexes"),
         alice: core
             .sparse
-            .versioned_index_lookup_as_of(DB, TID, USERS, OWNER, "alice", None)
+            .versioned_index_lookup_as_of(DB, TID, USERS, OWNER, "s:alice", None)
             .expect("lookup")
             .len(),
         maintained: core

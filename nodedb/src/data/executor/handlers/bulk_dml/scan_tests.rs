@@ -60,7 +60,7 @@ fn bitemporal_ledger(core: &mut CoreLoop, database_id: u64) {
                 tenant: TID,
                 coll: LEDGER,
                 field: "kind",
-                value: kind,
+                value: &crate::engine::sparse::btree_versioned::encode_text(kind),
                 doc_id: &key(surrogate),
                 sys_from: SEEDED_AT,
             })
@@ -111,7 +111,14 @@ fn indexed_rows(
 ) -> Vec<u32> {
     let mut rows: Vec<u32> = core
         .sparse
-        .versioned_index_lookup_as_of(database_id, TID, LEDGER, "kind", kind, sys_cutoff)
+        .versioned_index_lookup_as_of(
+            database_id,
+            TID,
+            LEDGER,
+            "kind",
+            &crate::engine::sparse::btree_versioned::encode_text(kind),
+            sys_cutoff,
+        )
         .expect("index lookup")
         .into_iter()
         .map(|k| k.surrogate().as_u32())

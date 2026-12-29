@@ -225,19 +225,40 @@ fn older_installed_image_only_adds_history_and_preserves_current_row_and_indexes
     );
     assert_eq!(
         core.sparse
-            .versioned_index_lookup_as_of(0, TID, COLL, "n", "2", None)
+            .versioned_index_lookup_as_of(
+                0,
+                TID,
+                COLL,
+                "n",
+                &crate::engine::sparse::btree_versioned::encode_i64(2),
+                None
+            )
             .unwrap(),
         vec![row(1).storage_key]
     );
     assert!(
         core.sparse
-            .versioned_index_lookup_as_of(0, TID, COLL, "n", "1", None)
+            .versioned_index_lookup_as_of(
+                0,
+                TID,
+                COLL,
+                "n",
+                &crate::engine::sparse::btree_versioned::encode_i64(1),
+                None
+            )
             .unwrap()
             .is_empty()
     );
     assert_eq!(
         core.sparse
-            .versioned_index_lookup_as_of(0, TID, COLL, "n", "1", Some(10))
+            .versioned_index_lookup_as_of(
+                0,
+                TID,
+                COLL,
+                "n",
+                &crate::engine::sparse::btree_versioned::encode_i64(1),
+                Some(10)
+            )
             .unwrap(),
         vec![row(1).storage_key]
     );

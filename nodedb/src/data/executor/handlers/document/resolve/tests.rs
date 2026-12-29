@@ -112,8 +112,9 @@ fn versions(core: &CoreLoop, collection: &str) -> Vec<(StorageKey, i64, Option<V
 }
 
 fn owners(core: &CoreLoop, collection: &str, field: &str, value: &str) -> Vec<StorageKey> {
+    let encoded = crate::engine::sparse::btree_versioned::encode_text(value);
     core.sparse
-        .versioned_index_lookup_as_of(0, 1, collection, field, value, None)
+        .versioned_index_lookup_as_of(0, 1, collection, field, &encoded, None)
         .expect("index")
 }
 

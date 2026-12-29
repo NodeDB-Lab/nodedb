@@ -407,6 +407,14 @@ pub(crate) async fn build_range_scan(
         limit,
         rls_filters: Vec::new(),
         with_valid_time: false,
+        lower_inclusive: true,
+        upper_inclusive: false,
+        ascending: true,
+        codec_encoded: false,
+        filters: Vec::new(),
+        offset: 0,
+        sys_cutoff: None,
+        projection: Vec::new(),
     }))
 }
 
