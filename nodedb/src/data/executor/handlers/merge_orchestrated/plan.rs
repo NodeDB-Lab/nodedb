@@ -385,7 +385,14 @@ pub(in crate::data::executor) fn classify_merge_insert_row(
     source_index: u64,
     source_doc: &serde_json::Value,
 ) -> crate::Result<Option<MergeInsert>> {
-    if let Some(arm) = find_arm(clauses, MergeClauseKindOp::NotMatched, source_doc, crs)?
+    // Arm conditions read source fields qualified as `<source_alias>.<col>`,
+    // matching `build_insert_doc` and the planner's `ColumnNaming::JoinWriteRow`.
+    let context = build_merged(
+        &serde_json::Value::Object(Default::default()),
+        source_doc,
+        source_alias,
+    );
+    if let Some(arm) = find_arm(clauses, MergeClauseKindOp::NotMatched, &context, crs)?
         && let MergeActionOp::Insert { columns, values } = &arm.action
     {
         let body = encode_doc_body(&build_insert_doc(
@@ -403,3 +410,7 @@ pub(in crate::data::executor) fn classify_merge_insert_row(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+#[path = "plan_tests.rs"]
+mod tests;
