@@ -49,7 +49,7 @@ tracing = { workspace = true }
 
 # Remote client dependencies (feature-gated)
 tokio-postgres = { workspace = true, optional = true, features = ["with-serde_json-1"] }
-tokio = { workspace = true, optional = true, features = ["rt", "sync"] }
+tokio = { workspace = true, optional = true, features = ["rt", "sync", "time"] }
 serde_json = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
@@ -65,7 +65,7 @@ sha2 = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
 rust_decimal = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
