@@ -112,6 +112,7 @@ pub fn extract_subqueries(
         let (joins, qualifiers) = super::quantified_scalar::rewrite_quantified_exprs(
             rem,
             extracted.scalar_values.len(),
+            super::quantified_scalar::ScalarSubqueries::Join,
             outer,
             catalog,
             functions,

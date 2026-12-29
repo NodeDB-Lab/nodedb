@@ -36,7 +36,9 @@ use crate::planner::group_key_bind::{
 use crate::planner::lateral::predicate_walk::holds_subquery;
 use crate::planner::select::select_output_aliases;
 use crate::planner::subquery::{
-    SubqueryJoin, extract::scalar_value_scope, quantified_scalar::rewrite_quantified_exprs,
+    SubqueryJoin,
+    extract::scalar_value_scope,
+    quantified_scalar::{ScalarSubqueries, rewrite_quantified_exprs},
 };
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ColumnNaming, TableScope};
@@ -207,6 +209,7 @@ pub(crate) fn plan_having_with_subqueries(
     let (post_joins, qualifiers) = rewrite_quantified_exprs(
         &mut rewritten,
         first_scalar_index,
+        ScalarSubqueries::Leave,
         scope,
         catalog,
         functions,
