@@ -266,13 +266,23 @@ pub(super) fn rewrite_quantified_operand(
     Ok(Some(planned))
 }
 
+/// What [`rewrite_quantified_exprs`] does with a scalar subquery it meets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalarSubqueries {
+    /// Join it, and read its value in its place.
+    Join,
+    /// Leave it for the caller to refuse.
+    Leave,
+}
+
 /// Rewrite every `ANY`/`SOME`/`ALL (subquery)` in `expr` outside nested
 /// subqueries (`query_depth == 0`) via [`rewrite_quantified_operand`],
 /// appending each generated join and working qualifier to `joins` /
-/// `qualifiers`.
+/// `qualifiers`. `scalars` says whether a scalar subquery joins too.
 pub(crate) fn rewrite_quantified_exprs(
     expr: &mut Expr,
     first_index: usize,
+    scalars: ScalarSubqueries,
     outer: &TableScope,
     catalog: &dyn SqlCatalog,
     functions: &FunctionRegistry,
@@ -280,6 +290,7 @@ pub(crate) fn rewrite_quantified_exprs(
 ) -> Result<(Vec<SubqueryJoin>, Vec<String>)> {
     struct Walker<'a> {
         first_index: usize,
+        scalars: ScalarSubqueries,
         outer: &'a TableScope,
         catalog: &'a dyn SqlCatalog,
         functions: &'a FunctionRegistry,
@@ -319,6 +330,32 @@ pub(crate) fn rewrite_quantified_exprs(
                 Ok(Some(planned)) => {
                     self.joins.push(planned.join);
                     self.qualifiers.push(planned.qualifier);
+                    return ControlFlow::Continue(());
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.error = Some(error);
+                    return ControlFlow::Break(());
+                }
+            }
+            let Expr::Subquery(subquery) = &*expr else {
+                return ControlFlow::Continue(());
+            };
+            if self.scalars == ScalarSubqueries::Leave {
+                return ControlFlow::Continue(());
+            }
+            match super::scalar::try_plan_scalar_subquery(
+                subquery,
+                index,
+                self.outer,
+                self.catalog,
+                self.functions,
+                self.temporal,
+            ) {
+                Ok(Some(scalar)) => {
+                    self.joins.push(scalar.join);
+                    self.qualifiers.push(scalar.qualifier);
+                    *expr = Expr::Nested(Box::new(scalar.replacement_expr));
                     ControlFlow::Continue(())
                 }
                 Ok(None) => ControlFlow::Continue(()),
@@ -332,6 +369,7 @@ pub(crate) fn rewrite_quantified_exprs(
 
     let mut walker = Walker {
         first_index,
+        scalars,
         outer,
         catalog,
         functions,
