@@ -361,6 +361,7 @@ mod materialized_sum_calvin_metering;
 mod materialized_sum_column_types;
 mod materialized_sum_crdt_delete_settlement_reads;
 mod materialized_sum_cross_shard_expanders;
+mod materialized_sum_cross_shard_generated;
 mod materialized_sum_cross_shard_http;
 mod materialized_sum_decimal_update;
 mod materialized_sum_native_block_reads;

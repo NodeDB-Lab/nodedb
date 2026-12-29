@@ -81,7 +81,7 @@ pub fn append_cross_shard_balance_tasks(
 
         let coercer = SourceCoercer::for_collection(state, tenant_id, database_id, collection)?;
         for doc in &mut docs {
-            coercer.coerce_row(doc)?;
+            coercer.coerce_row(doc, &crs)?;
         }
 
         let mut for_task = Vec::new();

@@ -202,7 +202,7 @@ fn an_upsert_conflict_branch_folds_the_submitted_body() {
     let images = images_of(
         &scope,
         Some(&stored),
-        &SourceCoercer::None,
+        &SourceCoercer::none(),
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -223,7 +223,7 @@ fn an_upsert_without_conflict_assignments_merges_the_body() {
     let images = images_of(
         &scope,
         Some(&stored),
-        &SourceCoercer::None,
+        &SourceCoercer::none(),
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -257,7 +257,7 @@ fn an_upsert_conflict_branch_can_move_the_join_key() {
     let images = images_of(
         &scope,
         Some(&stored),
-        &SourceCoercer::None,
+        &SourceCoercer::none(),
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -285,7 +285,7 @@ fn an_upsert_onto_no_row_folds_the_body_as_an_insert() {
     let images = images_of(
         &scope,
         None,
-        &SourceCoercer::None,
+        &SourceCoercer::none(),
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -319,7 +319,7 @@ fn a_put_onto_an_existing_row_folds_the_body_wholesale() {
     let images = images_of(
         &scope,
         Some(&stored),
-        &SourceCoercer::None,
+        &SourceCoercer::none(),
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -373,7 +373,7 @@ fn decimal_assignment_expression_preserves_precision_on_stored_row() {
     let images = images_of(
         &scope,
         Some(&stored),
-        &SourceCoercer::None,
+        &SourceCoercer::none(),
         &nodedb_crs::CrsContext::builtin_only(),
     )
     .expect("images");
@@ -390,9 +390,11 @@ fn point_update_and_upsert_coerce_post_image_to_declared_decimal_scale() {
     use std::collections::HashMap;
     use std::str::FromStr;
 
-    let coercer = SourceCoercer::Declared(vec![
-        DeclaredColumn::from_declared("amount", "DECIMAL(12,2)").expect("declared decimal"),
-    ]);
+    let coercer = SourceCoercer::declared(
+        vec![DeclaredColumn::from_declared("amount", "DECIMAL(12,2)").expect("declared decimal")],
+        Vec::new(),
+    )
+    .expect("coercer");
     let old_amount = Decimal::from_str("11.05").expect("decimal");
     let factor = Decimal::from_str("1.10").expect("decimal");
     let rounded = Decimal::from_str("12.16").expect("12.16");
@@ -453,5 +455,101 @@ fn point_update_and_upsert_coerce_post_image_to_declared_decimal_scale() {
     assert_eq!(
         upsert_images[0].1.as_ref().and_then(|r| r.get("amount")),
         Some(&nodedb_types::Value::Decimal(rounded))
+    );
+}
+
+#[test]
+fn point_update_and_upsert_recompute_generated_columns_on_post_image() {
+    use nodedb_physical::physical_plan::{DeclaredColumn, GeneratedColumnSpec};
+    use nodedb_query::expr::{BinaryOp, SqlExpr};
+    use rust_decimal::Decimal;
+    use std::collections::HashMap;
+    use std::str::FromStr;
+
+    let total_spec = GeneratedColumnSpec {
+        name: "total".to_string(),
+        expr: SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::Column("qty".to_string())),
+            op: BinaryOp::Mul,
+            right: Box::new(SqlExpr::Column("price".to_string())),
+        },
+        depends_on: vec!["qty".to_string(), "price".to_string()],
+    };
+    let coercer = SourceCoercer::declared(
+        vec![DeclaredColumn::from_declared("total", "DECIMAL(12,2)").expect("declared total")],
+        vec![total_spec],
+    )
+    .expect("coercer");
+
+    let stored = nodedb_types::Value::Object(HashMap::from([
+        (
+            "account_id".to_string(),
+            nodedb_types::Value::String("acc-1".to_string()),
+        ),
+        ("qty".to_string(), nodedb_types::Value::Integer(2)),
+        (
+            "price".to_string(),
+            nodedb_types::Value::Decimal(Decimal::from_str("5.00").expect("5.00")),
+        ),
+        (
+            "total".to_string(),
+            nodedb_types::Value::Decimal(Decimal::from_str("10.00").expect("10.00")),
+        ),
+    ]));
+
+    let update_op = DocumentOp::PointUpdate {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        surrogate: Some(ROW),
+        pk_bytes: b"e1".to_vec(),
+        updates: vec![("qty".to_string(), literal(serde_json::json!(3)))],
+        returning: None,
+        rls_filters: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        resolved_sum_targets: Vec::new(),
+        declared_primary_key: None,
+        valid_time: Default::default(),
+    };
+    let scope = stored_row_scope(&update_op, None).expect("scope");
+    let images = images_of(
+        &scope,
+        Some(&stored),
+        &coercer,
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("point update generated");
+    assert_eq!(
+        images[0].1.as_ref().and_then(|r| r.get("total")),
+        Some(&nodedb_types::Value::Decimal(
+            Decimal::from_str("15.00").expect("15.00")
+        ))
+    );
+
+    let upsert_body = zerompk::to_msgpack_vec(&nodedb_types::Value::Object(HashMap::from([
+        (
+            "account_id".to_string(),
+            nodedb_types::Value::String("acc-1".to_string()),
+        ),
+        ("qty".to_string(), nodedb_types::Value::Integer(4)),
+        (
+            "price".to_string(),
+            nodedb_types::Value::Decimal(Decimal::from_str("5.00").expect("5.00")),
+        ),
+    ])))
+    .expect("encode upsert body");
+    let upsert_op = upsert_with(upsert_body, vec![("qty".to_string(), excluded("qty"))]);
+    let upsert_scope = stored_row_scope(&upsert_op, None).expect("upsert scope");
+    let upsert_images = images_of(
+        &upsert_scope,
+        Some(&stored),
+        &coercer,
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("upsert generated");
+    assert_eq!(
+        upsert_images[0].1.as_ref().and_then(|r| r.get("total")),
+        Some(&nodedb_types::Value::Decimal(
+            Decimal::from_str("20.00").expect("20.00")
+        ))
     );
 }

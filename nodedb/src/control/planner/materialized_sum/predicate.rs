@@ -141,7 +141,7 @@ fn predicate_images(
             PredicateEffect::Assign => {
                 let mut post =
                     crate::query::apply_update_assignments_value(row, &scope.updates, crs)?;
-                coercer.coerce_row(&mut post)?;
+                coercer.coerce_row(&mut post, crs)?;
                 (Some(row.clone()), Some(post))
             }
         });

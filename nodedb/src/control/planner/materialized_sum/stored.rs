@@ -336,14 +336,14 @@ fn images_of(
 ) -> crate::Result<Vec<(Option<nodedb_types::Value>, Option<nodedb_types::Value>)>> {
     let assigned = |old: &nodedb_types::Value| {
         let mut post = crate::query::apply_update_assignments_value(old, scope.updates, crs)?;
-        coercer.coerce_row(&mut post)?;
+        coercer.coerce_row(&mut post, crs)?;
         Ok::<_, crate::Error>(post)
     };
     let coerced_body = |body: &[u8]| -> crate::Result<Option<nodedb_types::Value>> {
         let Some(mut post) = decode_body(body) else {
             return Ok(None);
         };
-        coercer.coerce_row(&mut post)?;
+        coercer.coerce_row(&mut post, crs)?;
         Ok(Some(post))
     };
     Ok(match (&scope.post_image, stored) {
@@ -369,7 +369,7 @@ fn images_of(
                 scope.updates,
                 crs,
             )?;
-            coercer.coerce_row(&mut post)?;
+            coercer.coerce_row(&mut post, crs)?;
             vec![(Some(old.clone()), Some(post))]
         }
         (PostImage::BodyOrAssigned(body), None) => vec![(None, coerced_body(body)?)],

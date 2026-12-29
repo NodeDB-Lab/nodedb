@@ -16,9 +16,8 @@ mod write_checks;
 
 pub(super) use balanced_gate::document_collection_write_gates;
 pub(super) use crdt_gate::document_collection_is_crdt;
-pub(super) use generated_cols::{
-    generated_eval_order, generated_specs_for, materialize_generated_row_with_pk,
-};
+pub(in crate::control::planner) use generated_cols::generated_eval_order;
+pub(super) use generated_cols::{generated_specs_for, materialize_generated_row_with_pk};
 pub(super) use insert::{
     ConvertInsertArgs, convert_insert, declared_key_columns_of, declared_primary_key_name,
 };
