@@ -255,6 +255,16 @@ fn is_duration_expr(expr: &SqlExpr) -> bool {
                 Some(nodedb_query::CastType::Duration)
             ) || to_type.eq_ignore_ascii_case("INTERVAL")
         }
+        SqlExpr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr,
+        } => is_duration_expr(expr),
+        SqlExpr::BinaryOp { left, op, right } => match op {
+            BinaryOp::Add | BinaryOp::Sub => is_duration_expr(left) && is_duration_expr(right),
+            BinaryOp::Mul => is_duration_expr(left) || is_duration_expr(right),
+            BinaryOp::Div => is_duration_expr(left),
+            _ => false,
+        },
         _ => false,
     }
 }

@@ -85,8 +85,8 @@ pub fn sql_data_type_to_ddl_col_type(
         SqlDataType::Uuid => DdlColType::Uuid,
         SqlDataType::Vector(_) => DdlColType::Float4Array,
         SqlDataType::Json => DdlColType::Json,
-        // Geometry renders as its GeoJSON text.
-        SqlDataType::Geometry => DdlColType::Text,
+        // Geometry renders as GeoJSON text; Duration renders as PG interval text.
+        SqlDataType::Geometry | SqlDataType::Duration => DdlColType::Text,
         // No declared type at all; the column resolves by name only.
         SqlDataType::Unknown => DdlColType::Text,
     }

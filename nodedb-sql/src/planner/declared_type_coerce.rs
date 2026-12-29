@@ -287,6 +287,7 @@ fn coerce_value_inner(
         SqlDataType::Bool
         | SqlDataType::Decimal(None)
         | SqlDataType::Uuid
+        | SqlDataType::Duration
         | SqlDataType::Geometry
         | SqlDataType::Unknown => Ok(value),
     }
@@ -390,6 +391,7 @@ fn coerce_to_instant(column: &str, value: SqlValue, declared: &SqlDataType) -> R
         | SqlDataType::Timestamp
         | SqlDataType::Decimal(_)
         | SqlDataType::Uuid
+        | SqlDataType::Duration
         | SqlDataType::Vector(_)
         | SqlDataType::Geometry
         | SqlDataType::Json
@@ -436,6 +438,7 @@ fn coerce_to_text(value: SqlValue) -> SqlValue {
     match value {
         SqlValue::Uuid(u) => SqlValue::String(u),
         SqlValue::Timestamp(at) | SqlValue::Timestamptz(at) => SqlValue::String(at.to_iso8601()),
+        SqlValue::Duration(d) => SqlValue::String(d.to_pg_interval()),
         other => other,
     }
 }
@@ -452,6 +455,7 @@ fn instant_declared_name(declared: &SqlDataType) -> &'static str {
         | SqlDataType::Timestamp
         | SqlDataType::Decimal(_)
         | SqlDataType::Uuid
+        | SqlDataType::Duration
         | SqlDataType::Vector(_)
         | SqlDataType::Geometry
         | SqlDataType::Json
@@ -1268,6 +1272,15 @@ mod tests {
         assert_eq!(
             coerced(&columns, "note", SqlValue::Timestamptz(early())).expect("instant to text"),
             SqlValue::String(early().to_iso8601())
+        );
+        assert_eq!(
+            coerced(
+                &columns,
+                "note",
+                SqlValue::Duration(nodedb_types::NdbDuration::from_hours(2).unwrap())
+            )
+            .expect("duration to text"),
+            SqlValue::String("02:00:00".into())
         );
         assert_eq!(
             coerced(&columns, "uid", SqlValue::Uuid(uuid.into())).expect("uuid stays"),

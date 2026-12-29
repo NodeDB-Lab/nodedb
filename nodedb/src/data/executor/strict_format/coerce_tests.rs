@@ -507,3 +507,27 @@ fn uuid_canonicalizes_to_lowercase_and_refuses_invalid_values() {
         .expect_err("integer must be rejected for UUID");
     assert!(matches!(wrong, crate::Error::DatatypeMismatch { .. }));
 }
+
+#[test]
+fn duration_parses_interval_text_and_refuses_invalid_text() {
+    let two_hours = nodedb_types::NdbDuration::from_hours(2).expect("2 hours");
+    assert_eq!(
+        coerce_typed(
+            &Value::String("02:00:00".into()),
+            &ColumnType::Duration,
+            "d",
+        )
+        .unwrap(),
+        Value::Duration(two_hours)
+    );
+    assert_eq!(
+        coerce_typed(&Value::String("2 hours".into()), &ColumnType::Duration, "d",).unwrap(),
+        Value::Duration(two_hours)
+    );
+    let bad = coerce_typed(&Value::String("soon".into()), &ColumnType::Duration, "d")
+        .expect_err("invalid duration text must fail");
+    assert!(matches!(
+        bad,
+        crate::Error::InvalidTextRepresentation { .. }
+    ));
+}

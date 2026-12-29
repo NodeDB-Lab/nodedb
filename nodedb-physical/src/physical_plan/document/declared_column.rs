@@ -65,7 +65,10 @@ impl DeclaredColumn {
     pub fn from_column_def(column: &ColumnDef) -> Option<Self> {
         let typed_scalar = matches!(
             column.column_type,
-            ColumnType::Timestamp | ColumnType::Timestamptz | ColumnType::Uuid
+            ColumnType::Timestamp
+                | ColumnType::Timestamptz
+                | ColumnType::Uuid
+                | ColumnType::Duration
         );
         (typed_scalar || fixes_stored_value(&column.column_type)).then(|| Self {
             name: column.name.clone(),
@@ -127,6 +130,9 @@ mod tests {
         let uuid = DeclaredColumn::from_column_def(&ColumnDef::nullable("u", ColumnType::Uuid))
             .expect("uuid column");
         assert_eq!(uuid.column_type, ColumnType::Uuid);
+        let dur = DeclaredColumn::from_column_def(&ColumnDef::nullable("d", ColumnType::Duration))
+            .expect("duration column");
+        assert_eq!(dur.column_type, ColumnType::Duration);
     }
 
     #[test]

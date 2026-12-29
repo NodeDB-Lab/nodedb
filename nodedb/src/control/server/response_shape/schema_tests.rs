@@ -164,4 +164,8 @@ fn maps_every_sql_data_type_variant() {
         sql_data_type_to_ddl_col_type(&SqlDataType::Geometry),
         DdlColType::Text
     );
+    assert_eq!(
+        sql_data_type_to_ddl_col_type(&SqlDataType::Duration),
+        DdlColType::Text
+    );
 }

@@ -205,5 +205,7 @@ pub enum SqlDataType {
     /// A structured value: a JSON document, or a typed `ARRAY`, `SET`,
     /// `RANGE` or `RECORD` cell. It reads back as its JSON text.
     Json,
+    /// A duration / interval column.
+    Duration,
     Unknown,
 }

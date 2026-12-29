@@ -284,10 +284,15 @@ fn coerce_to_type(val: &Value, col_type: &ColumnType, col_name: &str) -> crate::
         ColumnType::Duration => match val {
             Value::Duration(_) => Ok(val.clone()),
             Value::Integer(n) => Ok(Value::Integer(*n)),
-            Value::String(s) => s
-                .parse::<i64>()
-                .map(Value::Integer)
-                .map_err(|e| int_text_error(col_name, s, "DURATION", &e)),
+            Value::String(s) => {
+                if let Ok(n) = s.parse::<i64>() {
+                    Ok(Value::Integer(n))
+                } else if let Some(d) = nodedb_types::NdbDuration::parse(s) {
+                    Ok(Value::Duration(d))
+                } else {
+                    Err(invalid_text(col_name, s, "DURATION"))
+                }
+            }
             _ => Err(wrong_kind(col_name, val, "DURATION")),
         },
         ColumnType::Json

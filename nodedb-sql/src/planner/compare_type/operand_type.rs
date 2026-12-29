@@ -156,10 +156,10 @@ pub fn operand_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
             op: UnaryOp::Neg,
             expr: inner,
         } => match operand_type(inner, scope) {
-            numeric @ OperandType::Typed(PgType {
-                class: CompareClass::Numeric,
+            typed @ OperandType::Typed(PgType {
+                class: CompareClass::Numeric | CompareClass::Interval,
                 ..
-            }) => numeric,
+            }) => typed,
             OperandType::Typed(_) | OperandType::Untyped | OperandType::Unknown => {
                 OperandType::Unknown
             }
@@ -258,6 +258,7 @@ pub fn column_type(column: &ColumnInfo) -> OperandType {
         SqlDataType::Timestamp => TIMESTAMP,
         SqlDataType::Timestamptz => TIMESTAMPTZ,
         SqlDataType::Uuid => UUID,
+        SqlDataType::Duration => INTERVAL,
         SqlDataType::Vector(_)
         | SqlDataType::Geometry
         | SqlDataType::Json
@@ -355,6 +356,29 @@ fn binary_type(
                         if matches!(op, BinaryOp::Sub)
                             && a.class == CompareClass::Instant
                             && b.class == CompareClass::Instant =>
+                    {
+                        return INTERVAL;
+                    }
+                    (OperandType::Typed(a), OperandType::Typed(b))
+                        if a.class == CompareClass::Interval
+                            && b.class == CompareClass::Interval =>
+                    {
+                        return INTERVAL;
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
+                match (lt, op, rt) {
+                    (OperandType::Typed(a), _, OperandType::Typed(b))
+                        if a.class == CompareClass::Interval
+                            && b.class == CompareClass::Numeric =>
+                    {
+                        return INTERVAL;
+                    }
+                    (OperandType::Typed(a), BinaryOp::Mul, OperandType::Typed(b))
+                        if a.class == CompareClass::Numeric
+                            && b.class == CompareClass::Interval =>
                     {
                         return INTERVAL;
                     }

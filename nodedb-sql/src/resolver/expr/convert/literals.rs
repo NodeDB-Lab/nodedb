@@ -222,7 +222,9 @@ pub(super) fn convert_interval(interval: &Interval) -> Result<SqlExpr> {
         detail: format!("cannot parse INTERVAL '{full_str}'"),
     })?;
 
-    Ok(SqlExpr::Literal(SqlValue::Int(micros)))
+    Ok(SqlExpr::Literal(SqlValue::Duration(
+        nodedb_types::NdbDuration::from_micros(micros),
+    )))
 }
 
 #[cfg(test)]
@@ -265,6 +267,18 @@ mod tests {
         assert!(
             matches!(convert_value(&val), Err(SqlError::Unsupported { .. })),
             "DoubleQuotedString should be Unsupported, not silently accepted"
+        );
+    }
+
+    #[test]
+    fn interval_literal_is_duration() {
+        let expr = select_expr_lowered("SELECT INTERVAL '2 hours' FROM t");
+        assert!(
+            matches!(
+                expr,
+                SqlExpr::Literal(SqlValue::Duration(d)) if d.micros == 7_200_000_000
+            ),
+            "expected Literal(Duration(2h)), got {expr:?}"
         );
     }
 

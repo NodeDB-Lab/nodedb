@@ -115,6 +115,13 @@ pub fn fold_constant_scoped(
                 Some(SqlValue::Int(i64::MIN))
             }
             Some(SqlValue::Decimal(d)) => Some(SqlValue::Decimal(-d)),
+            Some(SqlValue::Duration(d)) => {
+                Some(SqlValue::Duration(nodedb_types::NdbDuration::from_micros(
+                    d.micros
+                        .checked_neg()
+                        .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
+                )))
+            }
             Some(SqlValue::Null) => Some(SqlValue::Null),
             _ => None,
         }),

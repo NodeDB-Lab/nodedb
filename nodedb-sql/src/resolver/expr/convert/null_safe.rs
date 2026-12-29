@@ -203,6 +203,7 @@ fn declared_type(data_type: &SqlDataType) -> Option<&'static str> {
         SqlDataType::Vector(_) => "vector",
         SqlDataType::Geometry => "geometry",
         SqlDataType::Json => "json",
+        SqlDataType::Duration => "interval",
     })
 }
 

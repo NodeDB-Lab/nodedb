@@ -282,6 +282,23 @@ pub(super) fn fold_binary(l: SqlValue, op: BinaryOp, r: SqlValue) -> FoldResult 
                     .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
             ))
         }
+        // Duration ± Duration and Duration scaled by Int/Float/Decimal: run
+        // through the row-scope evaluator so runtime and plan-time agree.
+        (
+            l @ SqlValue::Duration(_),
+            op @ (BinaryOp::Add | BinaryOp::Sub),
+            r @ SqlValue::Duration(_),
+        )
+        | (
+            l @ SqlValue::Duration(_),
+            op @ (BinaryOp::Mul | BinaryOp::Div),
+            r @ (SqlValue::Int(_) | SqlValue::Float(_) | SqlValue::Decimal(_)),
+        )
+        | (
+            l @ (SqlValue::Int(_) | SqlValue::Float(_) | SqlValue::Decimal(_)),
+            op @ BinaryOp::Mul,
+            r @ SqlValue::Duration(_),
+        ) => return super::predicate_fold::fold_by_evaluator(l, op, r),
         // Any other pair: text beside a number, a mixed `||`, a NULL.
         (l, op, r) => return super::predicate_fold::fold_mixed_pair(l, op, r),
     }))

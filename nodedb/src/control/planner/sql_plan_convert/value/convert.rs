@@ -47,7 +47,7 @@ pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
         SqlValue::Null => String::new(),
         // GeoJSON text, `crs` member included for a non-WGS 84 SRID.
         SqlValue::Geometry(g) => nodedb_types::geometry::geojson_tree(g).to_string(),
-        SqlValue::Duration(d) => d.to_string(),
+        SqlValue::Duration(d) => d.to_pg_interval(),
     }
 }
 

@@ -304,7 +304,7 @@ fn convert_column_type(ct: &nodedb_types::columnar::ColumnType) -> SqlDataType {
         ColumnType::Decimal(typmod) => SqlDataType::Decimal(*typmod),
         ColumnType::Uuid => SqlDataType::Uuid,
         ColumnType::Ulid | ColumnType::Regex | ColumnType::SparseVector => SqlDataType::String,
-        ColumnType::Duration => SqlDataType::Int64,
+        ColumnType::Duration => SqlDataType::Duration,
         ColumnType::Vector(dim) => SqlDataType::Vector(*dim as usize),
         // ColumnType is #[non_exhaustive]; unknown types surface as Bytes
         // until the planner learns about them.

@@ -11,7 +11,7 @@
 //! row stays raw and RESP `GET` keeps returning the bare value.
 
 use nodedb_physical::physical_plan::{DeclaredColumn, UpdateValue};
-use nodedb_query::msgpack_scan::{KvBodyError, kv_body_to_row, row_to_kv_body};
+use nodedb_query::msgpack_scan::{KvBodyError, KvBodyShape, kv_body_to_row, row_to_kv_body};
 use nodedb_types::Value;
 
 use crate::data::executor::handlers::kv::declared_body::coerce_kv_body;
@@ -40,6 +40,11 @@ pub(in crate::data::executor) fn merge_kv_conflict_body(
     if let Value::Object(map) = &mut merged {
         coerce_declared_row(map, declared)?;
     }
+    let shape = if shape == KvBodyShape::Map && !nodedb_types::plain_msgpack_keeps_type(&merged) {
+        KvBodyShape::Native
+    } else {
+        shape
+    };
     Ok(row_to_kv_body(&merged, shape)?)
 }
 

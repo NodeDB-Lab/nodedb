@@ -429,6 +429,7 @@ fn column_from_pg_type(name: &str, pg: PgType) -> ColumnInfo {
         "bytea" => (SqlDataType::Bytes, None, None, None),
         "jsonb" => (SqlDataType::Json, None, None, None),
         "geometry" => (SqlDataType::Geometry, None, None, None),
+        "interval" => (SqlDataType::Duration, None, None, None),
         "anyarray" => (SqlDataType::Json, None, None, Some("ARRAY".to_string())),
         _ => return synthetic_column(name),
     };
