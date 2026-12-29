@@ -12,6 +12,9 @@
 //! `WHERE tenant = 't1' AND embedding <-> $q` would silently drop the
 //! tenant predicate after the vector trigger fires.
 
+use std::ops::ControlFlow;
+
+use nodedb_query::working_field::WORKING_FIELD_MARK;
 use sqlparser::ast;
 
 use super::entry_ann::parse_ann_options;
@@ -24,6 +27,7 @@ use super::text_call::{TextCall, resolve_text_call};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::{FunctionRegistry, SearchTrigger};
 use crate::parser::normalize::normalize_ident;
+use crate::planner::ast_helpers::{flatten_and_expr, rebuild_and_expr};
 use crate::planner::computed_tail;
 use crate::types::*;
 
@@ -46,7 +50,57 @@ pub(super) fn try_extract_where_search(
     functions: &FunctionRegistry,
     projection: &[Projection],
 ) -> Result<Option<SqlPlan>> {
+    let mut terms = Vec::new();
+    flatten_and_expr(expr, &mut terms);
+    let (joined, stored): (Vec<_>, Vec<_>) = terms.into_iter().partition(reads_working_field);
+    // A search plan has no slot for a joined subquery value. A term that reads
+    // one cannot be carried as a scan filter, so the search is refused by name.
+    if !joined.is_empty() {
+        if stored.is_empty() {
+            return Ok(None);
+        }
+        let stored = rebuild_and_expr(stored);
+        return match try_extract_with_extra_filters(
+            &stored,
+            table,
+            catalog,
+            functions,
+            &[],
+            projection,
+        )? {
+            Some(plan) => refuse_dropped_clauses(
+                &plan,
+                SearchBodyClauses {
+                    has_subqueries: true,
+                    aggregates: false,
+                    distinct: false,
+                    windows: false,
+                },
+            )
+            .map(|()| None),
+            None => Ok(None),
+        };
+    }
     try_extract_with_extra_filters(expr, table, catalog, functions, &[], projection)
+}
+
+/// Whether `expr` names a column the planner made, such as the joined value of
+/// a scalar subquery.
+fn reads_working_field(expr: &ast::Expr) -> bool {
+    let marked = |ident: &ast::Ident| ident.value.contains(WORKING_FIELD_MARK);
+    ast::visit_expressions(expr, |node| {
+        let found = match node {
+            ast::Expr::Identifier(ident) => marked(ident),
+            ast::Expr::CompoundIdentifier(parts) => parts.iter().any(marked),
+            _ => false,
+        };
+        if found {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 /// Internal entry that threads the sibling-AND predicates through to the

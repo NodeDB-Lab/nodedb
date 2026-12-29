@@ -69,3 +69,31 @@ async fn a_scalar_subquery_reads_as_its_value_in_any_predicate() {
         }
     }
 }
+
+/// A search plan holds no joined subquery value. The refusal names that limit,
+/// and never the working name of the joined relation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_search_beside_a_scalar_subquery_is_refused_by_name() {
+    let server = TestServer::start().await;
+    for sql in [
+        "CREATE COLLECTION wst (id TEXT PRIMARY KEY, body TEXT, n INT) WITH (engine='document_strict')",
+        "CREATE SEARCH INDEX ON wst FIELDS body ANALYZER 'english'",
+        "INSERT INTO wst (id, body, n) VALUES ('a', 'red apple', 1), ('b', 'green apple', 5)",
+    ] {
+        server.exec(sql).await.expect(sql);
+    }
+    for predicate in [
+        "n > (SELECT min(n) FROM wst)",
+        "(n = 1 OR n > (SELECT count(*) FROM wst) - 3)",
+        "(SELECT max(n) FROM wst) IS NULL",
+    ] {
+        for sql in [
+            format!("SELECT id FROM wst WHERE text_match(body, 'apple') AND {predicate}"),
+            format!("SELECT id FROM wst WHERE {predicate} AND text_match(body, 'apple')"),
+        ] {
+            server
+                .expect_error(&sql, "a WHERE subquery over a WHERE-clause TextSearch")
+                .await;
+        }
+    }
+}
