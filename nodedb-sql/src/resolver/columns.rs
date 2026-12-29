@@ -611,6 +611,21 @@ impl TableScope {
                 detail: format!("table-valued function '{name}' is not supported"),
             });
         }
+        if let sqlparser::ast::TableFactor::Table {
+            name,
+            alias: Some(alias),
+            ..
+        } = factor
+            && !alias.columns.is_empty()
+        {
+            return Err(SqlError::FeatureNotSupported {
+                detail: format!(
+                    "a column alias list on table '{name}' is not supported; rename the columns \
+                     in a subquery: (SELECT col AS new_name FROM {name}) AS {}",
+                    alias.name
+                ),
+            });
+        }
         if let Some((name, alias)) = table_name_from_factor(factor)? {
             let info = catalog
                 .resolve_relation(DatabaseId::DEFAULT, &name)?
@@ -1071,6 +1086,13 @@ mod tests {
         assert!(
             matches!(tvf, SqlError::FeatureNotSupported { .. }),
             "expected FeatureNotSupported for TVF, got {tvf:?}"
+        );
+
+        let renamed = crate::plan_sql("SELECT k FROM t AS q(k)", &EmptyCatalog)
+            .expect_err("a column alias list on a table must be refused");
+        assert!(
+            matches!(renamed, SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported for a column alias list, got {renamed:?}"
         );
 
         let unaliased = crate::plan_sql("SELECT * FROM (SELECT 1)", &EmptyCatalog)
