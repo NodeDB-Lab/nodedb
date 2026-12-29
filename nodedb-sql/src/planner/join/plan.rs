@@ -119,10 +119,12 @@ impl JoinChain<'_> {
                     temporal: self.temporal,
                     order_by: self.order_by,
                 };
-                // The last item of a FROM with no WHERE subquery takes the
+                // The last item of a FROM with no clause subquery takes the
                 // LATERAL clauses, which push outer-only WHERE conjuncts down.
+                // Any subquery in WHERE, SELECT, or HAVING routes through
+                // `finish_joined_select`, which joins them over the merged rows.
                 let last = position + 1 == from.joins.len();
-                if finish && last && !self.select.selection.as_ref().is_some_and(holds_subquery) {
+                if finish && last && !select_clauses_hold_subquery(self.select) {
                     return plan_last_lateral(lateral, current_plan, outer)
                         .map(ChainPlan::Finished);
                 }
@@ -206,6 +208,19 @@ impl JoinChain<'_> {
         }
         scan_for_relation(relation, self.scope, self.temporal)
     }
+}
+
+/// Whether any clause of `select` evaluated over the FROM rows (WHERE,
+/// SELECT list, or HAVING) holds a subquery.
+fn select_clauses_hold_subquery(select: &Select) -> bool {
+    select.selection.as_ref().is_some_and(holds_subquery)
+        || select.having.as_ref().is_some_and(holds_subquery)
+        || select.projection.iter().any(|item| match item {
+            ast::SelectItem::UnnamedExpr(expr)
+            | ast::SelectItem::ExprWithAlias { expr, .. }
+            | ast::SelectItem::ExprWithAliases { expr, .. } => holds_subquery(expr),
+            ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..) => false,
+        })
 }
 
 /// Whether a join chain holds a `JOIN LATERAL` item, in a parenthesised

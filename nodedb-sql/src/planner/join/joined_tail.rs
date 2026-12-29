@@ -461,4 +461,95 @@ mod tests {
             "expected FeatureNotSupported, got {err:?}"
         );
     }
+
+    #[test]
+    fn lateral_with_select_list_scalar_subquery_joins_scalar_over_lateral() {
+        let p = plan(
+            "SELECT x.id, l.v, (SELECT count(*) FROM a) AS cnt \
+             FROM a x, LATERAL (SELECT y.n AS v FROM b y WHERE y.id = x.id ORDER BY y.n DESC LIMIT 1) l",
+        );
+        let SqlPlan::Join {
+            left,
+            join_type: JoinType::ScalarCross,
+            projection,
+            ..
+        } = p
+        else {
+            panic!("expected ScalarCross Join over LateralTopK, got {p:?}");
+        };
+        assert!(matches!(*left, SqlPlan::LateralTopK(_)), "got {left:?}");
+        assert_eq!(projection.len(), 3);
+    }
+
+    #[test]
+    fn lateral_with_correlated_select_scalar_subquery_plans_scalar_left() {
+        let p = plan(
+            "SELECT x.id, l.v, (SELECT count(*) FROM b y WHERE y.id = x.id) AS cnt \
+             FROM a x, LATERAL (SELECT z.n AS v FROM b z WHERE z.n >= x.n) l",
+        );
+        let SqlPlan::Join {
+            left,
+            join_type: JoinType::ScalarLeft,
+            ..
+        } = p
+        else {
+            panic!("expected ScalarLeft Join over LateralLoop, got {p:?}");
+        };
+        assert!(matches!(*left, SqlPlan::LateralLoop(_)), "got {left:?}");
+    }
+
+    #[test]
+    fn lateral_with_having_scalar_subquery_routes_through_grouped_scalars() {
+        let p = plan(
+            "SELECT x.k, sum(l.v) \
+             FROM a x, LATERAL (SELECT y.n AS v FROM b y WHERE y.id = x.id ORDER BY y.n DESC LIMIT 2) l \
+             GROUP BY x.k \
+             HAVING sum(l.v) > (SELECT min(n) FROM a)",
+        );
+        let SqlPlan::Subquery {
+            input, projection, ..
+        } = p
+        else {
+            panic!("expected Subquery tail over grouped scalar join, got {p:?}");
+        };
+        assert_eq!(projection.len(), 2);
+        let SqlPlan::Join {
+            left,
+            join_type: JoinType::ScalarCross,
+            filters,
+            ..
+        } = *input
+        else {
+            panic!("expected ScalarCross Join for HAVING scalar, got {input:?}");
+        };
+        assert!(!filters.is_empty(), "expected HAVING scalar filter on join");
+        assert!(matches!(*left, SqlPlan::Aggregate { .. }), "got {left:?}");
+    }
+
+    #[test]
+    fn lateral_with_grouped_select_and_having_scalar_subqueries_plans() {
+        let p = plan(
+            "SELECT x.k, sum(l.v), (SELECT count(*) FROM a) AS total \
+             FROM a x, LATERAL (SELECT y.n AS v FROM b y WHERE y.id = x.id) l \
+             GROUP BY x.k \
+             HAVING sum(l.v) > (SELECT min(n) FROM a)",
+        );
+        let SqlPlan::Subquery {
+            input, projection, ..
+        } = p
+        else {
+            panic!("expected Subquery tail, got {p:?}");
+        };
+        assert_eq!(projection.len(), 3);
+        assert!(
+            matches!(
+                *input,
+                SqlPlan::Join {
+                    join_type: JoinType::ScalarCross,
+                    ..
+                }
+            ),
+            "expected ScalarCross Join, got {input:?}"
+        );
+    }
 }
