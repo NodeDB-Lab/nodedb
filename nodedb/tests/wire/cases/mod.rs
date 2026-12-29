@@ -7,6 +7,7 @@ mod aggregate_filter_clause;
 mod aggregate_integer_exactness;
 mod aggregate_non_finite_float;
 mod aggregate_over_join;
+mod aggregate_qualified_items;
 mod aggregate_routing_multicore;
 mod alert_webhook_egress;
 mod alias_column_list;

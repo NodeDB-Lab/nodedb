@@ -187,11 +187,8 @@ fn an_alias_wins_over_a_column_without_input_columns() {
     );
 }
 
-#[test]
-fn aggregates_with_uppercase_string_literals_plan_cleanly() {
-    use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlDataType, SqlPlan};
-    use crate::valid_time::test_catalog::{Catalog, plan};
-
+/// A catalog holding `orders (id, st, n)`.
+fn orders_catalog() -> crate::valid_time::test_catalog::Catalog {
     let col = |name: &str, data_type: SqlDataType, is_primary_key: bool| ColumnInfo {
         name: name.to_string(),
         data_type,
@@ -202,7 +199,7 @@ fn aggregates_with_uppercase_string_literals_plan_cleanly() {
         int_width: None,
         float_width: None,
     };
-    let cat = Catalog(vec![CollectionInfo {
+    crate::valid_time::test_catalog::Catalog(vec![CollectionInfo {
         name: "orders".into(),
         engine: EngineType::DocumentStrict,
         columns: vec![
@@ -220,8 +217,15 @@ fn aggregates_with_uppercase_string_literals_plan_cleanly() {
         open_schema: false,
         text_indexes: None,
         vector_indexes: None,
-    }]);
+    }])
+}
 
+#[test]
+fn aggregates_with_uppercase_string_literals_plan_cleanly() {
+    use crate::types::SqlPlan;
+    use crate::valid_time::test_catalog::plan;
+
+    let cat = orders_catalog();
     for sql in [
         "SELECT sum(CASE WHEN st = 'ACTIVE' THEN n ELSE 0 END) FROM orders",
         "SELECT count(*) FILTER (WHERE st = 'ACTIVE') FROM orders",
@@ -237,5 +241,29 @@ fn aggregates_with_uppercase_string_literals_plan_cleanly() {
             ),
             "unexpected plan for `{sql}`: {planned:?}"
         );
+    }
+}
+
+/// A computed item over a qualified aggregate reads the aggregate the plan
+/// computes, in each clause and over each single relation.
+#[test]
+fn a_qualified_aggregate_over_one_table_matches_the_plan() {
+    use crate::valid_time::test_catalog::plan;
+
+    let cat = orders_catalog();
+    for sql in [
+        "SELECT round(avg(o.n)) FROM orders o",
+        "SELECT round(avg(orders.n)) FROM orders",
+        "SELECT max(O.N) + 1 AS m FROM orders O",
+        "SELECT round(sum(o.n * 2)) FROM orders o",
+        "SELECT upper(o.st), count(o.n) FILTER (WHERE o.n > 1) + 1 FROM orders o GROUP BY o.st",
+        "SELECT o.st, sum(o.n) / count(*) FROM orders o GROUP BY o.st ORDER BY max(o.n) + 1",
+        "SELECT o.st FROM orders o GROUP BY o.st HAVING max(o.n) + 1 > 5",
+        "SELECT DISTINCT max(o.n) + 1 FROM orders o GROUP BY o.st",
+        "SELECT q.st, sum(q.n) * 2 FROM (SELECT st, n FROM orders) q GROUP BY q.st",
+        "WITH q AS (SELECT st, n FROM orders) SELECT sum(q.n) * 2 FROM q",
+        "SELECT id FROM orders WHERE n > (SELECT round(avg(o.n)) FROM orders o)",
+    ] {
+        plan(sql, &cat).unwrap_or_else(|e| panic!("{sql} failed to plan: {e}"));
     }
 }
