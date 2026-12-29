@@ -18,6 +18,9 @@ on:
       is_full_release:
         description: "true when the version carries no prerelease suffix"
         value: ${{ jobs.validate.outputs.is_full_release }}
+      commit_sha:
+        description: "Exact commit SHA verified for the release tag"
+        value: ${{ jobs.validate.outputs.commit_sha }}
 
 permissions:
   contents: read
@@ -29,6 +32,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       is_full_release: ${{ steps.version.outputs.is_full_release }}
+      commit_sha: ${{ steps.version.outputs.commit_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -72,6 +76,13 @@ jobs:
             exit 1
           fi
 
+          # Refuse dirty working trees so the tag commit alone defines the release.
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "::error::Working tree is not clean; commit or remove stray files before releasing."
+            git status --short
+            exit 1
+          fi
+
           # Full release = no hyphen suffix (v0.0.1, not v0.0.1-beta.1)
           if [[ "$TAG_VERSION" == *-* ]]; then
             echo "is_full_release=false" >> "$GITHUB_OUTPUT"
@@ -79,4 +90,7 @@ jobs:
             echo "is_full_release=true" >> "$GITHUB_OUTPUT"
           fi
 
+          COMMIT_SHA=$(git rev-parse HEAD)
+          echo "Commit SHA:         $COMMIT_SHA"
+          echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
           echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
