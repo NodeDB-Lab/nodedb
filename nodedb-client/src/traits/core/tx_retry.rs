@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use nodedb_types::error::NodeDbResult;
 
@@ -15,13 +16,67 @@ use super::tx_def::NodeDbTransaction;
 pub struct RetryConfig {
     /// Maximum number of attempts (`0` is clamped to `1`).
     pub max_attempts: usize,
+    /// Initial backoff delay before the first retry (`Duration::ZERO` disables sleep).
+    pub base_delay: Duration,
+    /// Maximum backoff delay cap between retries.
+    pub max_delay: Duration,
 }
 
 impl Default for RetryConfig {
     fn default() -> Self {
-        Self { max_attempts: 4 }
+        Self {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(200),
+        }
     }
 }
+
+/// Compute equal-jitter exponential backoff for `retry_index` (0-based).
+#[cfg_attr(
+    not(all(
+        not(target_arch = "wasm32"),
+        any(feature = "native", feature = "remote")
+    )),
+    allow(dead_code)
+)]
+fn backoff_delay(config: &RetryConfig, retry_index: usize) -> Duration {
+    if config.base_delay.is_zero() || config.max_delay.is_zero() {
+        return Duration::ZERO;
+    }
+    let shift = (retry_index as u32).min(30);
+    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    let exp = config
+        .base_delay
+        .saturating_mul(factor)
+        .min(config.max_delay);
+    let exp_ns = exp.as_nanos().min(u64::MAX as u128) as u64;
+    if exp_ns == 0 {
+        return Duration::ZERO;
+    }
+    let half = exp_ns / 2;
+    let seed = nodedb_types::wall_now_ns()
+        .wrapping_add((retry_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let jitter = seed % (half + 1);
+    Duration::from_nanos(half + jitter)
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "native", feature = "remote")
+))]
+async fn sleep_backoff(config: &RetryConfig, retry_index: usize) {
+    let delay = backoff_delay(config, retry_index);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    any(feature = "native", feature = "remote")
+)))]
+async fn sleep_backoff(_config: &RetryConfig, _retry_index: usize) {}
 
 /// Boxed future returned by a [`retry_tx`] closure on native targets.
 #[cfg(not(target_arch = "wasm32"))]
@@ -50,6 +105,7 @@ where
             Ok(value) => match tx.commit().await {
                 Ok(()) => return Ok(value),
                 Err(err) if err.is_retryable_conflict() && attempt + 1 < max_attempts => {
+                    sleep_backoff(config, attempt).await;
                     attempt += 1;
                 }
                 Err(err) => return Err(err),
@@ -57,6 +113,7 @@ where
             Err(err) => {
                 drop(tx);
                 if err.is_retryable_conflict() && attempt + 1 < max_attempts {
+                    sleep_backoff(config, attempt).await;
                     attempt += 1;
                 } else {
                     return Err(err);
@@ -278,7 +335,12 @@ mod tests {
             fail_commits: 2,
             dropped: Arc::new(AtomicBool::new(false)),
         };
-        let out = retry_tx(&db, &RetryConfig { max_attempts: 4 }, |tx| {
+        let cfg = RetryConfig {
+            max_attempts: 4,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        let out = retry_tx(&db, &cfg, |tx| {
             Box::pin(async move {
                 let _ = tx.execute_sql("SELECT 1", &[]).await?;
                 Ok(42)
@@ -298,7 +360,12 @@ mod tests {
             fail_commits: 0,
             dropped: Arc::clone(&dropped),
         };
-        let err = retry_tx(&db, &RetryConfig { max_attempts: 4 }, |_tx| {
+        let cfg = RetryConfig {
+            max_attempts: 4,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        let err = retry_tx(&db, &cfg, |_tx| {
             Box::pin(async move { Err::<(), _>(NodeDbError::bad_request("invalid")) })
         })
         .await
@@ -306,5 +373,25 @@ mod tests {
         assert!(!err.is_retryable_conflict());
         assert_eq!(db.begins.load(Ordering::SeqCst), 1);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn backoff_delay_respects_zero_bounds_and_caps() {
+        let zero = RetryConfig {
+            max_attempts: 4,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::from_millis(50),
+        };
+        assert_eq!(backoff_delay(&zero, 0), Duration::ZERO);
+
+        let cfg = RetryConfig {
+            max_attempts: 8,
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(30),
+        };
+        let d0 = backoff_delay(&cfg, 0);
+        assert!(d0 >= Duration::from_millis(5) && d0 <= Duration::from_millis(10));
+        let d5 = backoff_delay(&cfg, 5);
+        assert!(d5 >= Duration::from_millis(15) && d5 <= Duration::from_millis(30));
     }
 }

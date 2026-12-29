@@ -113,7 +113,7 @@ async fn run_retry_conflict_check(db: &Arc<dyn NodeDb>, other: &Arc<dyn NodeDb>,
     let other_for_op = Arc::clone(other);
     let table_owned = table.to_owned();
 
-    let final_val = retry_tx(db.as_ref(), &RetryConfig { max_attempts: 4 }, move |tx| {
+    let final_val = retry_tx(db.as_ref(), &RetryConfig::default(), move |tx| {
         let attempts = Arc::clone(&attempts_for_op);
         let other = Arc::clone(&other_for_op);
         let table = table_owned.clone();
