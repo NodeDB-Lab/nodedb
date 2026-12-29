@@ -93,7 +93,7 @@ pub fn compute_output_order_by_item(
         if crate::aggregate_walk::contains_aggregate(expr, functions) {
             let alias = match item {
                 ast::SelectItem::ExprWithAlias { alias, .. } => normalize_ident(alias),
-                _ => format!("{expr}").to_lowercase(),
+                _ => crate::planner::select::helpers::unaliased_item_name(expr),
             };
             let produced =
                 crate::aggregate_walk::extract_aggregates(expr, &alias, functions, scope)?.len();

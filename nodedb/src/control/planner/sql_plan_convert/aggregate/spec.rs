@@ -300,7 +300,7 @@ pub(in crate::control::planner::sql_plan_convert) fn agg_expr_to_spec_over(
         })?;
         let field = idx.to_string();
         let canonical = format!("grouping({field})");
-        let user_alias = if a.alias.eq_ignore_ascii_case(&canonical) {
+        let user_alias = if a.alias == canonical {
             None
         } else {
             Some(a.alias.clone())
@@ -339,7 +339,7 @@ pub(in crate::control::planner::sql_plan_convert) fn agg_expr_to_spec_over(
     // The same key HAVING binds to, so a computed or filtered aggregate
     // lands under a key no other aggregate shares.
     let canonical = nodedb_sql::planner::agg_naming::aggregate_output_key(a);
-    let user_alias = if a.alias.eq_ignore_ascii_case(&canonical) {
+    let user_alias = if a.alias == canonical {
         None
     } else {
         Some(a.alias.clone())

@@ -511,6 +511,7 @@ mod spill_quota_and_metrics;
 mod sql_aggregate_computed_items;
 mod sql_aggregate_derived_limit_452;
 mod sql_aggregate_functions;
+mod sql_aggregate_literal_case;
 mod sql_alter_after_drop;
 mod sql_alter_column_dependents;
 mod sql_analyze_all;

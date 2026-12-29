@@ -384,7 +384,7 @@ fn unnamed_column(scope: &TableScope, expr: &Expr) -> ColumnInfo {
             },
             None => synthetic_column(&name),
         },
-        None => synthetic_column(&format!("{expr}").to_lowercase()),
+        None => synthetic_column(&crate::planner::select::helpers::unaliased_item_name(expr)),
     }
 }
 
