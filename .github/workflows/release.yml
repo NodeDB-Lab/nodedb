@@ -215,7 +215,17 @@ jobs:
           EOF
           mkdir -p "$CHECK_DIR/src"
           echo "fn main() {}" > "$CHECK_DIR/src/main.rs"
-          cargo check --manifest-path "$CHECK_DIR/Cargo.toml"
+          for attempt in 1 2 3 4 5; do
+            if cargo check --manifest-path "$CHECK_DIR/Cargo.toml"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::Post-publish crates.io build check failed after 5 attempts."
+              exit 1
+            fi
+            echo "Attempt $attempt failed (sparse index propagation lag?); retrying in 15s..."
+            sleep 15
+          done
 
   # ── Docker (full releases only) ──────────────────────────────────────────────
   # Native runner per arch (no QEMU). The image is assembled from the binary the
