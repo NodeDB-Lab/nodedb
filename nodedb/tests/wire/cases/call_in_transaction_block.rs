@@ -136,3 +136,38 @@ async fn a_body_that_ends_its_transaction_is_refused_inside_a_block() {
     run(&server, &["CALL ends_commit()"]).await;
     assert_eq!(values(&server, &table).await, ["55", "40"]);
 }
+
+/// A called body joins the caller's transaction, so its writes land and roll
+/// back with the caller, and only the outermost body ends the transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_call_joins_the_transaction_of_its_caller() {
+    let server = TestServer::start().await;
+    let table = fixture(&server, "document_strict").await;
+    run(
+        &server,
+        &[
+            &format!(
+                "CREATE PROCEDURE inner_write() AS BEGIN \
+                 UPDATE {table} SET n = n + 1 WHERE id = 1; END"
+            ),
+            &format!(
+                "CREATE PROCEDURE outer_rolls_back() AS BEGIN \
+                 UPDATE {table} SET n = 90 WHERE id = 1; CALL inner_write(); ROLLBACK; END"
+            ),
+            &format!(
+                "CREATE PROCEDURE outer_commits() AS BEGIN \
+                 UPDATE {table} SET n = 90 WHERE id = 1; CALL inner_write(); COMMIT; END"
+            ),
+            "CREATE PROCEDURE inner_commits() AS BEGIN COMMIT; END",
+            "CREATE PROCEDURE outer_of_commit() AS BEGIN CALL inner_commits(); END",
+            "CALL outer_rolls_back()",
+        ],
+    )
+    .await;
+    assert_eq!(values(&server, &table).await, ["30", "40"]);
+    run(&server, &["CALL outer_commits()"]).await;
+    assert_eq!(values(&server, &table).await, ["91", "40"]);
+    server
+        .expect_error("CALL outer_of_commit()", "in a procedure body")
+        .await;
+}

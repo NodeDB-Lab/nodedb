@@ -682,7 +682,7 @@ DROP PROCEDURE transfer_funds;
 SHOW PROCEDURES;
 ```
 
-Outside a transaction block, `CALL` runs the body in its own transaction. Inside a block, the body joins the block: its writes commit and roll back with the block. A body that runs `COMMIT` or `ROLLBACK` is refused inside a block with SQLSTATE `25001`.
+Outside a transaction block, `CALL` runs the body in its own transaction. Inside a block, the body joins the block: its writes commit and roll back with the block. A body that runs `COMMIT` or `ROLLBACK` is refused inside a block with SQLSTATE `25001`. A procedure called from another procedure joins the caller's transaction, so the same rule applies to it: only the outermost body can run `COMMIT` or `ROLLBACK`.
 
 ### User-Defined Functions
 
