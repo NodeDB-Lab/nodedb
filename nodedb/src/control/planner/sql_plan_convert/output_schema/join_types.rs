@@ -216,7 +216,7 @@ fn collect_sides(
             let overlay = CteTypesCatalog::build(catalog, definitions, database_id)?;
             collect_sides(outer, &overlay, database_id, out)?;
         }
-        // The three read shapes that carry a FROM-clause alias.
+        // The read shapes that carry a FROM-clause alias.
         SqlPlan::Scan {
             collection, alias, ..
         }
@@ -224,6 +224,9 @@ fn collect_sides(
             collection, alias, ..
         }
         | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+            collection, alias, ..
+        })
+        | SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection, alias, ..
         }) => out.push(JoinSide {
             collection: collection.clone(),
@@ -233,7 +236,6 @@ fn collect_sides(
         // Reads over one collection that carry no alias slot: the merged row
         // qualifies their columns by the collection name.
         SqlPlan::RangeScan(RangeScanPlan { collection, .. })
-        | SqlPlan::TimeseriesScan(TimeseriesScanPlan { collection, .. })
         | SqlPlan::SpatialScan { collection, .. }
         | SqlPlan::VectorSearch { collection, .. }
         | SqlPlan::MultiVectorSearch { collection, .. }

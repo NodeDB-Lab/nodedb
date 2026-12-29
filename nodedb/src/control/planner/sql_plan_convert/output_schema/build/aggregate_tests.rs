@@ -116,6 +116,7 @@ fn timeseries_scan(
 ) -> nodedb_sql::types::TimeseriesScanPlan {
     nodedb_sql::types::TimeseriesScanPlan {
         collection: "metrics".to_string(),
+        alias: None,
         time_range: (i64::MIN, i64::MAX),
         bucket_interval_ms: 3_600_000,
         group_by: vec!["region".to_string()],

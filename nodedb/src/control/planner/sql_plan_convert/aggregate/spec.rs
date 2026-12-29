@@ -3,7 +3,9 @@
 //! Aggregate-spec construction, collection/alias extraction, and join-side
 //! embedding helpers shared by `convert_aggregate` and the scan converters.
 
-use nodedb_sql::types::{AggregateExpr, SqlExpr, SqlPlan};
+use nodedb_sql::types::{
+    AggregateExpr, DocumentIndexLookupPlan, SqlExpr, SqlPlan, TimeseriesScanPlan,
+};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -159,14 +161,28 @@ pub(in crate::control::planner::sql_plan_convert) fn extract_collection_name(
     }
 }
 
-/// Scan alias for a scan-shaped input. `None` for an input-sourced body.
-pub(in crate::control::planner::sql_plan_convert) fn extract_scan_alias(
+/// The name that qualifies the columns of a scan-shaped join side: its alias,
+/// else its collection. `None` for an input-sourced body.
+///
+/// A side whose rows are embedded in the join has a qualifier too, though
+/// [`join_side_collection`] names no routing collection for it.
+pub(in crate::control::planner::sql_plan_convert) fn scan_qualifier(
     plan: &SqlPlan,
 ) -> Option<String> {
     match plan {
-        SqlPlan::Scan { alias, .. } => alias.clone(),
-        SqlPlan::PointGet { alias, .. } => alias.clone(),
-        SqlPlan::Join { left, .. } => extract_scan_alias(left),
+        SqlPlan::Scan {
+            collection, alias, ..
+        }
+        | SqlPlan::PointGet {
+            collection, alias, ..
+        }
+        | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+            collection, alias, ..
+        })
+        | SqlPlan::TimeseriesScan(TimeseriesScanPlan {
+            collection, alias, ..
+        }) => Some(alias.as_ref().unwrap_or(collection).clone()),
+        SqlPlan::Join { left, .. } => scan_qualifier(left),
         _ => None,
     }
 }

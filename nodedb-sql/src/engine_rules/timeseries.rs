@@ -59,6 +59,7 @@ impl EngineRules for TimeseriesRules {
         if p.offset != 0 || p.distinct || !p.window_functions.is_empty() {
             let leaf = SqlPlan::TimeseriesScan(TimeseriesScanPlan {
                 collection: p.collection,
+                alias: p.alias,
                 time_range: default_time_range(),
                 bucket_interval_ms: 0,
                 group_by: Vec::new(),
@@ -95,6 +96,7 @@ impl EngineRules for TimeseriesRules {
             crate::planner::cp_projection::star_beside_computed(p.projection, &p.window_functions);
         Ok(SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection: p.collection,
+            alias: p.alias,
             time_range,
             bucket_interval_ms: 0,
             group_by: Vec::new(),
@@ -178,6 +180,7 @@ impl EngineRules for TimeseriesRules {
             // only downsampled tiers hold, since those carry no raw rows.
             let input = SqlPlan::TimeseriesScan(TimeseriesScanPlan {
                 collection: p.collection,
+                alias: p.alias,
                 time_range: default_time_range(),
                 bucket_interval_ms: 0,
                 group_by: Vec::new(),
@@ -207,6 +210,7 @@ impl EngineRules for TimeseriesRules {
         };
         Ok(SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection: p.collection,
+            alias: p.alias,
             time_range: default_time_range(),
             bucket_interval_ms: shape.bucket_interval_ms,
             group_by: shape.group_columns,

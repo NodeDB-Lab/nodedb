@@ -289,6 +289,7 @@ mod insert_select_policy;
 mod insert_select_relation;
 mod insert_select_sources;
 mod join_provider_spill;
+mod join_side_qualifier;
 mod join_subquery_outer_key;
 mod key_returning_merge_alias;
 mod kv_bare_value_counters;
