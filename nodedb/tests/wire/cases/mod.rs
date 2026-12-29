@@ -567,6 +567,7 @@ mod sql_default_vector_primary;
 mod sql_default_volatility;
 mod sql_define_event_lifecycle;
 mod sql_derived_cte_column_types;
+mod sql_distinct_null_vs_missing;
 mod sql_division_by_zero;
 mod sql_division_by_zero_composite;
 mod sql_dml_affected_counts;

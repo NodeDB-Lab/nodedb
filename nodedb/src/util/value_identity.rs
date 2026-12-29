@@ -52,8 +52,9 @@ pub fn named_row_identity(row: &[u8]) -> crate::Result<Vec<String>> {
     for entry in view.fields() {
         let (key, bytes) = entry.map_err(|e| row_error(row, e))?;
         let value = view.decode_value(bytes).map_err(|e| row_error(row, e))?;
-        // A working key is no part of the row a client sees.
-        if nodedb_query::working_field::is_working_field(key) {
+        // A working key is no part of the row a client sees, and an omitted
+        // field equals a stored NULL in SQL row identity.
+        if nodedb_query::working_field::is_working_field(key) || value.is_null() {
             continue;
         }
         parts.push(canonical_text(&[
