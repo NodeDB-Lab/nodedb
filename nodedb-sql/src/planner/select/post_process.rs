@@ -223,22 +223,32 @@ fn collect_expr_columns<'a>(
 
 /// Whether `projection` already emits the column `table.name`, under either its
 /// own name or a computed alias.
+///
+/// A qualified column is emitted only by an entry that reads it. An entry of
+/// another relation can share its name: `SELECT x.name ... ORDER BY y.name`
+/// projects no `y.name`, and neither does `x.id AS name`.
 fn projects_column(projection: &[Projection], table: Option<&str>, name: &str) -> bool {
-    let qualified = qualified_name(table, name);
+    let reads = |other: Option<&str>, column: &str| {
+        column.eq_ignore_ascii_case(name)
+            && match (other, table) {
+                (Some(other), Some(table)) => other.eq_ignore_ascii_case(table),
+                _ => true,
+            }
+    };
     projection.iter().any(|p| match p {
-        Projection::Column(projected) => {
-            projected.eq_ignore_ascii_case(&qualified) || bare(projected).eq_ignore_ascii_case(name)
-        }
-        Projection::Computed { alias, .. } | Projection::CpComputed { alias, .. } => {
+        Projection::Column(projected) => match projected.rsplit_once('.') {
+            Some((other, column)) => reads(Some(other), column),
+            None => reads(None, projected),
+        },
+        Projection::Computed { alias, expr } => {
             alias.eq_ignore_ascii_case(name)
+                && (table.is_none()
+                    || matches!(expr, SqlExpr::Column { table: other, name: column }
+                        if reads(other.as_deref(), column)))
         }
+        Projection::CpComputed { alias, .. } => table.is_none() && alias.eq_ignore_ascii_case(name),
         Projection::Star | Projection::QualifiedStar(_) => true,
     })
-}
-
-/// The column name without its table qualifier.
-fn bare(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
 }
 
 /// The SELECT-list projection a plan narrows its rows with, when it has one.
@@ -292,6 +302,33 @@ mod tests {
             } if name == "a" && alias == "a"
         ));
         assert!(matches!(&rewritten[1], Projection::Column(c) if c == "keep"));
+    }
+
+    #[test]
+    fn a_column_of_another_relation_does_not_stand_for_a_sort_column() {
+        let column = |table: &str, name: &str| SqlExpr::Column {
+            table: Some(table.into()),
+            name: name.into(),
+        };
+        let renamed = |expr: SqlExpr| Projection::Computed {
+            expr,
+            alias: "k".into(),
+        };
+        let other = [Projection::Column("x.k".into())];
+        assert!(!projects_column(&other, Some("y"), "k"));
+        assert!(projects_column(&other, Some("x"), "k"));
+        assert!(projects_column(&other, None, "k"));
+        assert!(!projects_column(
+            &[renamed(column("x", "n"))],
+            Some("y"),
+            "k"
+        ));
+        assert!(projects_column(
+            &[renamed(column("y", "k"))],
+            Some("y"),
+            "k"
+        ));
+        assert!(projects_column(&[renamed(column("x", "n"))], None, "k"));
     }
 
     #[test]
