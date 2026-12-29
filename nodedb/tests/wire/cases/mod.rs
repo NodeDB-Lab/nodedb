@@ -762,6 +762,7 @@ mod timeseries_declared_time_key;
 mod timeseries_join_time_rendering;
 mod timeseries_null_cells;
 mod timeseries_null_text;
+mod timeseries_order_by_computed_list;
 mod timeseries_partitions;
 mod timeseries_read_row_level_security;
 mod timeseries_rejected_lines;
