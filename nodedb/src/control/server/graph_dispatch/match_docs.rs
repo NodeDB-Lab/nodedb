@@ -158,11 +158,13 @@ pub(crate) async fn finish_match_rows_with_docs(
     cut: DocCut,
     txn_id: Option<TxnId>,
 ) -> crate::Result<Vec<BindingRow>> {
-    if !query.reads_node_properties() {
+    if !query.defers_tail() {
         return finish_match_rows(query, rows);
     }
     let mut docs = PrefetchedDocs::new(query.collection.clone());
-    if let Some(collection) = query.collection.as_deref() {
+    if query.reads_node_properties()
+        && let Some(collection) = query.collection.as_deref()
+    {
         let names = deferred_node_names(query, &rows);
         fetch_docs(
             state,

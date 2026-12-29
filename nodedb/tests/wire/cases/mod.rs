@@ -256,6 +256,7 @@ mod graph_match_authorization;
 mod graph_match_describe;
 mod graph_match_multicore_properties;
 mod graph_match_property_projection;
+mod graph_match_return_aggregates;
 mod graph_match_return_duplicates;
 mod graph_match_unnamed_chain;
 mod graph_parallel_edges_517;

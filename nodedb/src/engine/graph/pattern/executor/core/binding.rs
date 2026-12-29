@@ -146,3 +146,27 @@ pub(in crate::engine::graph::pattern::executor) fn bind_unnamed_parts(
         bind_unnamed(row, triple_idx, Unnamed::EdgeId, eid);
     }
 }
+
+/// Record direction for undirected edges and collection for unscoped matches so
+/// distinct physical edges between the same endpoints never collapse during
+/// cross-shard deduplication.
+pub(in crate::engine::graph::pattern::executor) fn bind_edge_identity(
+    row: &mut BindingRow,
+    triple: &PatternTriple,
+    triple_idx: usize,
+    outgoing: bool,
+    collection: Option<&str>,
+    unscoped: bool,
+) {
+    if triple.edge.direction == crate::engine::graph::pattern::ast::EdgeDirection::Both {
+        bind_unnamed(
+            row,
+            triple_idx,
+            Unnamed::Direction,
+            if outgoing { "out" } else { "in" },
+        );
+    }
+    if unscoped && let Some(coll) = collection {
+        bind_unnamed(row, triple_idx, Unnamed::Collection, coll);
+    }
+}

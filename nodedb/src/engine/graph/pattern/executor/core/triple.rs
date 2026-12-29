@@ -21,7 +21,8 @@ use crate::engine::graph::pattern::executor::types::{
 use crate::engine::graph::pattern::executor::varlen_named::{self, NameOrId};
 
 use super::binding::{
-    bind_node, bind_unnamed_parts, bind_unnamed_source, binding_compatible, resolve_binding,
+    bind_edge_identity, bind_node, bind_unnamed_parts, bind_unnamed_source, binding_compatible,
+    resolve_binding,
 };
 
 /// Execute a single triple `(src)-[edge]->(dst)` against a binding row.
@@ -252,6 +253,14 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                     dst_name,
                     Some(label_name),
                     Some(edge_id),
+                );
+                bind_edge_identity(
+                    &mut row,
+                    triple,
+                    triple_idx,
+                    neighbor.outgoing,
+                    collection,
+                    state.collection_filter == expansion::CollectionFilter::All,
                 );
                 if let Some(ref edge_name) = triple.edge.name {
                     row.insert(

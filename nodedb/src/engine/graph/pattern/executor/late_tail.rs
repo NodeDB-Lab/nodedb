@@ -65,9 +65,9 @@ pub(super) fn finalize_rows(
         edge_vars: &edge_vars,
         docs: props,
     };
-    let defer = query.reads_node_properties();
+    let defer_node_props = query.reads_node_properties();
     for predicate in &query.where_predicates {
-        if defer && predicates::is_node_property_predicate(predicate, &edge_vars) {
+        if defer_node_props && predicates::is_node_property_predicate(predicate, &edge_vars) {
             continue;
         }
         rows = predicates::apply_predicate(
@@ -80,7 +80,7 @@ pub(super) fn finalize_rows(
             overlay,
         )?;
     }
-    if defer {
+    if query.defers_tail() {
         return Ok(rows);
     }
     let identities: Vec<BindingRow> = if query.distinct {
@@ -134,10 +134,17 @@ pub fn finish_deferred_rows(
         edge_vars: &edge_vars,
         docs,
     };
-    for predicate in &query.where_predicates {
-        if predicates::is_node_property_predicate(predicate, &edge_vars) {
-            rows = predicates::apply_property_predicate(&rows, predicate, &tail)?;
+    if query.reads_node_properties() {
+        for predicate in &query.where_predicates {
+            if predicates::is_node_property_predicate(predicate, &edge_vars) {
+                rows = predicates::apply_property_predicate(&rows, predicate, &tail)?;
+            }
         }
+    }
+
+    if query.has_return_aggregates() {
+        let aggregated = super::aggregate::aggregate_rows(query, &rows, &tail)?;
+        return order::finish_match_rows(query, aggregated);
     }
 
     // ORDER BY keys read the bindings, so they are evaluated before the
@@ -190,7 +197,7 @@ pub(in crate::engine::graph::pattern::executor) fn execute_and_finish(
 ) -> crate::Result<Vec<BindingRow>> {
     let props = ctx.props;
     let outcome = super::core::execute(query, ctx)?;
-    if query.reads_node_properties() {
+    if query.defers_tail() {
         finish_for_test(query, outcome.rows, props)
     } else {
         Ok(outcome.rows)

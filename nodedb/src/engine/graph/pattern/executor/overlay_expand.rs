@@ -28,7 +28,7 @@
 //! locally resolvable.
 
 use super::super::ast::{NodeBinding, PatternTriple};
-use super::core::bind_unnamed_parts;
+use super::core::{bind_edge_identity, bind_unnamed_parts};
 use super::edge_props::CrossedEdge;
 use super::row::{Bound, bind_edge_id, bind_text, lookup, record_trail_edge, trail_contains_edge};
 use super::types::{BindingRow, ExecutionState, UnresolvedExpansion};
@@ -146,6 +146,14 @@ pub(super) fn expand_triple_overlay(
                 dst_name,
                 Some(label),
                 Some(edge_id),
+            );
+            bind_edge_identity(
+                &mut row,
+                triple,
+                triple_idx,
+                neighbor.outgoing,
+                neighbor.collection.as_deref(),
+                collection_filter == super::expansion::CollectionFilter::All,
             );
             if let Some(ref edge_name) = triple.edge.name {
                 row.insert(

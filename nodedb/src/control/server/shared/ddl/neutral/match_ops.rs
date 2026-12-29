@@ -69,8 +69,10 @@ pub async fn match_query(
     read: graph_dispatch::GraphRead,
 ) -> Result<Vec<DdlResult>, DdlError> {
     // Parse the MATCH query.
-    let query = crate::engine::graph::pattern::compiler::parse(body)
-        .map_err(|e| DdlError::new("42601", format!("MATCH parse error: {e}")))?;
+    let query = crate::engine::graph::pattern::compiler::parse(body).map_err(|e| match e {
+        crate::Error::FeatureNotSupported { .. } => DdlError::from_error(&e),
+        other => DdlError::new("42601", format!("MATCH parse error: {other}")),
+    })?;
 
     // Both dispatch shapes below reach the Data Plane without a single plan for
     // the planner's authorization and RLS passes to inspect, so both are

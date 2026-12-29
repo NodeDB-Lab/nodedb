@@ -23,7 +23,7 @@ pub use entry::execute;
 pub use msgpack::rows_to_msgpack;
 
 pub(in crate::engine::graph::pattern::executor) use binding::{
-    bind_node, bind_unnamed_destination, bind_unnamed_parts, binding_compatible,
+    bind_edge_identity, bind_node, bind_unnamed_destination, bind_unnamed_parts, binding_compatible,
 };
 pub(super) use clause::execute_clause;
 pub(in crate::engine::graph::pattern::executor) use triple::execute_triple;
