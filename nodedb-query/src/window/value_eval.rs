@@ -19,7 +19,7 @@ use super::value_agg::apply_v_aggregate;
 use super::value_partition::build_value_partitions;
 use crate::expr::RowLookup;
 use crate::expr::types::SqlExpr;
-use crate::value_ops::compare_values;
+use crate::value_ops::compare_sort_values;
 
 /// Error type for Value-mode window evaluation.
 #[derive(Debug, thiserror::Error)]
@@ -117,7 +117,7 @@ pub(super) fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
         (Value::Null, _) => std::cmp::Ordering::Less,
         (_, Value::Null) => std::cmp::Ordering::Greater,
-        (va, vb) => compare_values(va, vb),
+        (va, vb) => compare_sort_values(va, vb),
     }
 }
 
