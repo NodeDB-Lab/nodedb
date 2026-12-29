@@ -600,6 +600,7 @@ mod sql_insert_default_477;
 mod sql_insert_multirow_kv;
 mod sql_insert_value_expressions;
 mod sql_integer_width_arithmetic;
+mod sql_interval_format;
 mod sql_join_correctness;
 mod sql_join_cte_side;
 mod sql_join_derived_table;

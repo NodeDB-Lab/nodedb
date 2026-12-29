@@ -32,4 +32,10 @@ fn scalars_render_through_the_shared_from() {
         serde_json::Value::from(7i64)
     );
     assert_eq!(value_to_wire_json(&Value::Null), serde_json::Value::Null);
+    assert_eq!(
+        value_to_wire_json(&Value::Duration(
+            nodedb_types::NdbDuration::from_days(9).expect("9 days")
+        )),
+        serde_json::Value::String("9 days".into())
+    );
 }
