@@ -91,21 +91,21 @@ fn serialize_csv(rows: &ShapedRows, delimiter: char, header: bool) -> Result<Vec
 
     // The header names the columns as the SELECT announces them.
     if header && !rows.columns.is_empty() {
-        let names: Vec<&str> = rows.columns.iter().map(String::as_str).collect();
+        let names: Vec<Option<&str>> = rows.columns.iter().map(|c| Some(c.as_str())).collect();
         out.extend_from_slice(csv_row(&names, delimiter).as_bytes());
         out.push(b'\n');
     }
 
     for row in &rows.rows {
-        let values: Vec<String> = keys
+        let values: Vec<Option<String>> = keys
             .iter()
             .map(|key| {
-                row.get(key).map_or(Ok(String::new()), |cell| {
+                row.get(key).map_or(Ok(None), |cell| {
                     json_value_to_csv_field(&value_to_wire_json(cell))
                 })
             })
             .collect::<Result<_, _>>()?;
-        let fields: Vec<&str> = values.iter().map(String::as_str).collect();
+        let fields: Vec<Option<&str>> = values.iter().map(|v| v.as_deref()).collect();
         out.extend_from_slice(csv_row(&fields, delimiter).as_bytes());
         out.push(b'\n');
     }
@@ -113,32 +113,48 @@ fn serialize_csv(rows: &ShapedRows, delimiter: char, header: bool) -> Result<Vec
     Ok(out)
 }
 
-/// Format one CSV row with RFC 4180 quoting.
-fn csv_row(fields: &[&str], delimiter: char) -> String {
-    let parts: Vec<String> = fields.iter().map(|f| csv_quote(f, delimiter)).collect();
+/// Format one CSV row with RFC 4180 quoting. `None` emits an unquoted empty
+/// field (NULL); `Some("")` emits `""` (the empty string).
+fn csv_row(fields: &[Option<&str>], delimiter: char) -> String {
+    let parts: Vec<String> = fields
+        .iter()
+        .map(|f| match f {
+            None => String::new(),
+            Some(s) => csv_quote(s, delimiter),
+        })
+        .collect();
     parts.join(&delimiter.to_string())
 }
 
-/// RFC 4180 CSV field quoting: quote if field contains delimiter, `"`, `\r`, or `\n`.
+/// RFC 4180 CSV field quoting: quote empty strings, leading/trailing
+/// whitespace, or strings containing delimiter, `"`, `\r`, or `\n`.
 fn csv_quote(s: &str, delimiter: char) -> String {
-    if s.contains(delimiter) || s.contains('"') || s.contains('\r') || s.contains('\n') {
+    if s.is_empty()
+        || s.trim() != s
+        || s.contains(delimiter)
+        || s.contains('"')
+        || s.contains('\r')
+        || s.contains('\n')
+    {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
     }
 }
 
-/// Convert a JSON value to a CSV field string (without quoting — handled by csv_quote).
-fn json_value_to_csv_field(val: &serde_json::Value) -> Result<String, DdlError> {
+/// Convert a JSON value to a CSV field string (`None` for NULL; quoting is
+/// handled by [`csv_quote`]).
+fn json_value_to_csv_field(val: &serde_json::Value) -> Result<Option<String>, DdlError> {
     Ok(match val {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => sonic_rs::to_string(val)
-            .map_err(|e| {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            Some(sonic_rs::to_string(val).map_err(|e| {
                 DdlError::internal(format!("COPY TO CSV: JSON serialization error: {e}"))
-            })?,
+            })?)
+        }
     })
 }
 

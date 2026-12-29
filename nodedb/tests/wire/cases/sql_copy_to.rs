@@ -319,3 +319,51 @@ async fn copy_from_quotes_special_collection_names() {
         assert_eq!(count_rows(&srv, ident).await, 3, "for collection {ident}");
     }
 }
+
+#[tokio::test]
+async fn copy_csv_roundtrips_newlines_empty_string_whitespace_and_null() {
+    let srv = TestServer::start().await;
+    srv.exec("CREATE COLLECTION csv_rt_src (id INT PRIMARY KEY, body TEXT)")
+        .await
+        .expect("create src");
+    srv.exec(
+        "INSERT INTO csv_rt_src (id, body) VALUES \
+         (1, E'a\\nb'), (2, ''), (3, NULL), (4, ' '), (5, 'NULL')",
+    )
+    .await
+    .expect("insert rows");
+
+    let (_dir, csv_path) = temp_output_path(".csv");
+    srv.exec(&format!(
+        "COPY csv_rt_src TO '{csv_path}' WITH (FORMAT csv, HEADER true)"
+    ))
+    .await
+    .expect("copy to csv");
+
+    srv.exec("CREATE COLLECTION csv_rt_dst (id INT PRIMARY KEY, body TEXT)")
+        .await
+        .expect("create dst");
+    srv.exec(&format!(
+        "COPY csv_rt_dst FROM '{csv_path}' WITH (FORMAT csv, HEADER true)"
+    ))
+    .await
+    .expect("copy from csv");
+
+    let rows = srv
+        .query_text_joined(
+            "SELECT id, body IS NULL, body = '', body = ' ', body = E'a\\nb', body = 'NULL' \
+             FROM csv_rt_dst ORDER BY id",
+        )
+        .await
+        .expect("select dst");
+    assert_eq!(
+        rows,
+        vec![
+            "1\tf\tf\tf\tt\tf",
+            "2\tf\tt\tf\tf\tf",
+            "3\tt\t\t\t\t",
+            "4\tf\tf\tt\tf\tf",
+            "5\tf\tf\tf\tf\tt",
+        ]
+    );
+}
