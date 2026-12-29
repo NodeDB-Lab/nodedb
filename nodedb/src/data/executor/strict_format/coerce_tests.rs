@@ -484,3 +484,26 @@ fn sparse_vector_rejects_invalid_literals_and_wrong_types() {
         .expect_err("integer must be rejected for SPARSEVECTOR");
     assert!(matches!(err, crate::Error::DatatypeMismatch { .. }));
 }
+
+#[test]
+fn uuid_canonicalizes_to_lowercase_and_refuses_invalid_values() {
+    let upper = "550E8400-E29B-41D4-A716-446655440000";
+    let lower = "550e8400-e29b-41d4-a716-446655440000";
+    assert_eq!(
+        coerce_typed(&Value::String(upper.into()), &ColumnType::Uuid, "u").unwrap(),
+        Value::Uuid(lower.into())
+    );
+    assert_eq!(
+        coerce_typed(&Value::Uuid(upper.into()), &ColumnType::Uuid, "u").unwrap(),
+        Value::Uuid(lower.into())
+    );
+    let bad = coerce_typed(&Value::String("not-a-uuid".into()), &ColumnType::Uuid, "u")
+        .expect_err("invalid uuid text must fail");
+    assert!(matches!(
+        bad,
+        crate::Error::InvalidTextRepresentation { .. }
+    ));
+    let wrong = coerce_typed(&Value::Integer(7), &ColumnType::Uuid, "u")
+        .expect_err("integer must be rejected for UUID");
+    assert!(matches!(wrong, crate::Error::DatatypeMismatch { .. }));
+}

@@ -59,14 +59,15 @@ impl DeclaredColumn {
     /// The typed schema column `column`, with its declared width.
     ///
     /// `Some` for a column type that fixes the stored numeric value, as
-    /// [`Self::from_declared`] decides, and for a timestamp. A typed schema
-    /// stores a timestamp as an instant, whichever route wrote its text.
+    /// [`Self::from_declared`] decides, and for a timestamp or UUID. A typed
+    /// schema stores a timestamp as an instant and a UUID in canonical lower
+    /// case, whichever route wrote its text.
     pub fn from_column_def(column: &ColumnDef) -> Option<Self> {
-        let instant = matches!(
+        let typed_scalar = matches!(
             column.column_type,
-            ColumnType::Timestamp | ColumnType::Timestamptz
+            ColumnType::Timestamp | ColumnType::Timestamptz | ColumnType::Uuid
         );
-        (instant || fixes_stored_value(&column.column_type)).then(|| Self {
+        (typed_scalar || fixes_stored_value(&column.column_type)).then(|| Self {
             name: column.name.clone(),
             column_type: column.column_type,
             int_width: column.int_width,
@@ -123,6 +124,9 @@ mod tests {
             DeclaredColumn::from_column_def(&ColumnDef::nullable("t", ColumnType::String))
                 .is_none()
         );
+        let uuid = DeclaredColumn::from_column_def(&ColumnDef::nullable("u", ColumnType::Uuid))
+            .expect("uuid column");
+        assert_eq!(uuid.column_type, ColumnType::Uuid);
     }
 
     #[test]

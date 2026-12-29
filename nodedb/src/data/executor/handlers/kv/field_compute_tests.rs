@@ -182,3 +182,42 @@ fn corrupt_map_body_is_an_error_not_an_empty_document() {
     .expect_err("a truncated body must not merge onto an empty map");
     assert!(matches!(err, ErrorCode::TypeMismatch { .. }), "{err:?}");
 }
+
+#[test]
+fn declared_uuid_column_canonicalizes_to_lowercase_native_uuid() {
+    let uuid_col = DeclaredColumn::from_column_def(&nodedb_types::columnar::ColumnDef::nullable(
+        "u",
+        ColumnType::Uuid,
+    ))
+    .expect("uuid declared column");
+    let upper = "550E8400-E29B-41D4-A716-446655440000";
+    let lower = "550e8400-e29b-41d4-a716-446655440000";
+    let result = merge_field_updates(
+        "c",
+        b"k",
+        None,
+        &[("u".to_string(), text(upper))],
+        &[uuid_col.clone()],
+        false,
+        &crs(),
+    )
+    .expect("valid uppercase uuid");
+    let (row, shape) = kv_body_to_row(&result.new_value).expect("decode stored kv row");
+    assert_eq!(shape, KvBodyShape::Native);
+    assert_eq!(row.get("u"), Some(&Value::Uuid(lower.into())));
+
+    let err = merge_field_updates(
+        "c",
+        b"k",
+        None,
+        &[("u".to_string(), text("not-a-uuid"))],
+        &[uuid_col],
+        false,
+        &crs(),
+    )
+    .expect_err("invalid uuid must be refused");
+    assert!(
+        matches!(err, ErrorCode::InvalidTextRepresentation { .. }),
+        "{err:?}"
+    );
+}

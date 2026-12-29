@@ -165,7 +165,13 @@ fn coerce_to_type(val: &Value, col_type: &ColumnType, col_name: &str) -> crate::
                 .map_err(|_| invalid_text(col_name, s, "FLOAT")),
             _ => Err(wrong_kind(col_name, val, "FLOAT")),
         },
-        ColumnType::String | ColumnType::Uuid | ColumnType::Ulid | ColumnType::Regex => match val {
+        ColumnType::Uuid => match val {
+            Value::Uuid(s) | Value::String(s) => nodedb_types::id_gen::canonical_uuid(s.trim())
+                .map(Value::Uuid)
+                .ok_or_else(|| invalid_text(col_name, s, "UUID")),
+            other => Err(wrong_kind(col_name, other, "UUID")),
+        },
+        ColumnType::String | ColumnType::Ulid | ColumnType::Regex => match val {
             Value::String(_) | Value::Uuid(_) | Value::Ulid(_) | Value::Regex(_) => Ok(val.clone()),
             Value::Integer(n) => Ok(Value::String(n.to_string())),
             Value::Float(f) => Ok(Value::String(f.to_string())),
