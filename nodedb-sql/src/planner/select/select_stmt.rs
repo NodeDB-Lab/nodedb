@@ -44,6 +44,7 @@ pub(super) fn plan_select(
     tail: &QueryTail<'_>,
     statement_output: bool,
 ) -> Result<PlannedSelect> {
+    super::select_into::refuse_select_into(select)?;
     // WHERE and GROUP BY run before the rows group, so every FROM shape
     // refuses an aggregate there.
     super::aggregate_placement::refuse_pre_group_aggregates(select, functions)?;

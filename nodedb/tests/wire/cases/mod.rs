@@ -644,6 +644,7 @@ mod sql_schedules;
 mod sql_search_sort_distinct_limit;
 mod sql_search_subquery_composition;
 mod sql_security_e2e;
+mod sql_select_into_refusal;
 mod sql_sequence_row_scope;
 mod sql_sequence_row_scope_refusals;
 mod sql_sequence_set_op;
