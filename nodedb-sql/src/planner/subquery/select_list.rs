@@ -7,6 +7,9 @@
 //! correlation columns. The item then reads the value the join attaches.
 //! The joins sit above the rows WHERE keeps, and above the groups of a
 //! grouped query. A SELECT-list scalar never makes its query an aggregate.
+//!
+//! A scalar inside an aggregate call, in its arguments or its FILTER, is read
+//! by each input row. Its join sits below the groups instead.
 
 use std::ops::ControlFlow;
 
@@ -27,12 +30,17 @@ pub(crate) struct SelectListScalars {
     /// The SELECT list, each scalar subquery replaced by the reference to its
     /// value. An item that held one carries an alias.
     pub items: Vec<ast::SelectItem>,
-    /// The SELECT list, each scalar subquery replaced by NULL. A grouped
-    /// query plans its groups from it, so no scalar value reaches them.
+    /// The SELECT list, each scalar subquery outside an aggregate call
+    /// replaced by NULL. A grouped query plans its groups from it, so no
+    /// value of `joins` reaches them.
     pub null_items: Vec<ast::SelectItem>,
-    /// One scalar join per subquery, in SELECT-list order.
+    /// One scalar join per subquery outside an aggregate call, in
+    /// SELECT-list order.
     pub joins: Vec<SubqueryJoin>,
-    /// The working qualifier each join keys its value under.
+    /// One scalar join per subquery inside an aggregate call. They attach
+    /// their values to the rows the aggregate reads.
+    pub input_joins: Vec<SubqueryJoin>,
+    /// The working qualifier each join of either list keys its value under.
     pub qualifiers: Vec<String>,
 }
 
@@ -46,8 +54,14 @@ impl SelectListScalars {
             null_items: owned.clone(),
             items: owned,
             joins: Vec::new(),
+            input_joins: Vec::new(),
             qualifiers: Vec::new(),
         }
+    }
+
+    /// How many scalar subqueries the SELECT list holds.
+    pub(crate) fn count(&self) -> usize {
+        self.joins.len() + self.input_joins.len()
     }
 
     /// `scope` with each scalar's working qualifier added. Only a qualified
@@ -82,8 +96,11 @@ pub(crate) fn extract_select_list_scalars(
     }
     let mut rewriter = ScalarRewriter {
         query: &query,
+        inside_aggregates: true,
+        aggregate_depth: 0,
         query_depth: 0,
         joins: Vec::new(),
+        input_joins: Vec::new(),
         qualifiers: Vec::new(),
         error: None,
     };
@@ -97,12 +114,10 @@ pub(crate) fn extract_select_list_scalars(
         };
         let alias = scalar_item_alias(expr, alias);
         let mut rewritten = expr.clone();
-        let _ = VisitMut::visit(&mut rewritten, &mut rewriter);
-        if let Some(error) = rewriter.error.take() {
-            return Err(error);
-        }
-        let mut nulled = expr.clone();
+        rewriter.rewrite(&mut rewritten, true)?;
+        let mut nulled = rewritten.clone();
         let _ = VisitMut::visit(&mut nulled, &mut NullScalars { query_depth: 0 });
+        rewriter.rewrite(&mut rewritten, false)?;
         items.push(ast::SelectItem::ExprWithAlias {
             expr: rewritten,
             alias: alias.clone(),
@@ -112,14 +127,17 @@ pub(crate) fn extract_select_list_scalars(
             alias,
         });
     }
+    let keyed = |joins: Vec<SubqueryJoin>| {
+        joins
+            .into_iter()
+            .map(|join| join.keyed_on_rows_of(query.outer))
+            .collect()
+    };
     Ok(Some(SelectListScalars {
         items,
         null_items,
-        joins: rewriter
-            .joins
-            .into_iter()
-            .map(|join| join.keyed_on_rows_of(query.outer))
-            .collect(),
+        joins: keyed(rewriter.joins),
+        input_joins: keyed(rewriter.input_joins),
         qualifiers: rewriter.qualifiers,
     }))
 }
@@ -284,15 +302,52 @@ impl Visitor for ScalarFinder {
 /// Replaces each scalar subquery outside a nested query by the reference
 /// to its value, and plans its join.
 ///
+/// One pass takes the subqueries inside aggregate calls, or the ones outside
+/// them. A window call is no aggregate here: it reads finished rows.
+///
 /// The walk visits the replacement's children, never the subquery's own
 /// body, so a subquery nested in it stays with its own query.
 struct ScalarRewriter<'q, 'a> {
     query: &'q SelectListQuery<'a>,
+    /// Whether this pass takes the subqueries inside aggregate calls.
+    inside_aggregates: bool,
+    /// How many aggregate calls enclose the expression.
+    aggregate_depth: usize,
     query_depth: usize,
     joins: Vec<SubqueryJoin>,
+    input_joins: Vec<SubqueryJoin>,
     qualifiers: Vec<String>,
     /// The first planning error. The walk stops at it.
     error: Option<SqlError>,
+}
+
+impl ScalarRewriter<'_, '_> {
+    /// Rewrite the subqueries of `expr` that are inside an aggregate call, or
+    /// those outside one.
+    fn rewrite(&mut self, expr: &mut Expr, inside_aggregates: bool) -> Result<()> {
+        self.inside_aggregates = inside_aggregates;
+        self.aggregate_depth = 0;
+        let _ = VisitMut::visit(expr, self);
+        self.error.take().map_or(Ok(()), Err)
+    }
+
+    fn is_aggregate_call(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Function(call) if call.over.is_none()
+            && self.query.functions.is_aggregate(&call.name.to_string().to_ascii_lowercase()))
+    }
+
+    fn next_index(&self) -> usize {
+        self.query.first_index + self.joins.len() + self.input_joins.len()
+    }
+
+    fn take(&mut self, join: SubqueryJoin, qualifier: String) {
+        if self.inside_aggregates {
+            self.input_joins.push(join);
+        } else {
+            self.joins.push(join);
+        }
+        self.qualifiers.push(qualifier);
+    }
 }
 
 impl VisitorMut for ScalarRewriter<'_, '_> {
@@ -308,22 +363,35 @@ impl VisitorMut for ScalarRewriter<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.query_depth == 0 && self.is_aggregate_call(expr) {
+            self.aggregate_depth = self.aggregate_depth.saturating_sub(1);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         if self.query_depth != 0 {
+            return ControlFlow::Continue(());
+        }
+        if self.is_aggregate_call(expr) {
+            self.aggregate_depth += 1;
+            return ControlFlow::Continue(());
+        }
+        if self.inside_aggregates != (self.aggregate_depth > 0) {
             return ControlFlow::Continue(());
         }
         let q = self.query;
         match super::quantified_scalar::rewrite_quantified_operand(
             expr,
-            q.first_index + self.joins.len(),
+            self.next_index(),
             q.outer,
             q.catalog,
             q.functions,
             q.temporal,
         ) {
             Ok(Some(planned)) => {
-                self.joins.push(planned.join);
-                self.qualifiers.push(planned.qualifier);
+                self.take(planned.join, planned.qualifier);
                 return ControlFlow::Continue(());
             }
             Ok(None) => {}
@@ -335,7 +403,7 @@ impl VisitorMut for ScalarRewriter<'_, '_> {
         let Expr::Subquery(subquery) = &*expr else {
             return ControlFlow::Continue(());
         };
-        let index = q.first_index + self.joins.len();
+        let index = self.next_index();
         let planned = match try_plan_scalar_subquery(
             subquery,
             index,
@@ -354,8 +422,7 @@ impl VisitorMut for ScalarRewriter<'_, '_> {
                 return ControlFlow::Break(());
             }
         };
-        self.joins.push(planned.join);
-        self.qualifiers.push(planned.qualifier);
+        self.take(planned.join, planned.qualifier);
         *expr = Expr::Nested(Box::new(planned.replacement_expr));
         ControlFlow::Continue(())
     }

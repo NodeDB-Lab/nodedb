@@ -62,7 +62,7 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
     };
     // A scalar subquery in the SELECT list joins above the rows WHERE keeps.
     // Each item reads its value by the working qualifier `item_scope` adds.
-    let select_scalars = extract_select_list_scalars(SelectListQuery {
+    let mut select_scalars = extract_select_list_scalars(SelectListQuery {
         items: &select.projection,
         outer: scope,
         first_index: where_scalars,
@@ -120,7 +120,18 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
         }
         // The WHERE predicates filter the joined rows before grouping. Pass
         // `order_by` so PK-dependent ORDER BY columns expand `group_by`.
-        let input = with_filters(plan, filters);
+        let first_having_index =
+            where_scalars + select_scalars.as_ref().map_or(0, SelectListScalars::count);
+        // The value a scalar inside an aggregate call holds joins to the rows
+        // the aggregate reads.
+        let argument_joins = select_scalars
+            .as_mut()
+            .map_or_else(Vec::new, |s| std::mem::take(&mut s.input_joins));
+        let input = crate::planner::select::wrap_subquery_joins_filtered(
+            with_filters(plan, filters),
+            argument_joins,
+            Vec::new(),
+        );
         // The groups plan with NULL in each scalar's place. The scalars join
         // above the groups.
         let grouped_select;
@@ -132,13 +143,11 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
             }
             None => select,
         };
-        let first_having_index =
-            where_scalars + select_scalars.as_ref().map_or(0, |s| s.joins.len());
         let clauses = crate::planner::aggregate_clauses::plan_aggregate_clauses_with_having(
             agg_select,
             order_by,
             &[],
-            scope,
+            &item_scope,
             catalog,
             &temporal,
             functions,

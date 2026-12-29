@@ -133,3 +133,75 @@ async fn filter_in_rollup_keeps_separate_keys() {
     assert_eq!(num(&total[1]), 15.0, "grand total, unfiltered");
     assert_eq!(num(&total[2]), 14.0, "grand total, filtered");
 }
+
+/// A subquery inside an aggregate call is read by each input row, so its value
+/// is there before the rows are grouped. Host `a` holds 1 and 2, `b` 3 and 4,
+/// `c` 5, and the other collection holds 2, 4 and 9.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subquery_inside_an_aggregate_reads_each_input_row() {
+    let server = TestServer::start().await;
+    for engine in ["document_strict", "document_schemaless", "columnar", "kv"] {
+        let (c, o) = (format!("agg_{engine}"), format!("ago_{engine}"));
+        for sql in [
+            format!(
+                "CREATE COLLECTION {c} (id INT PRIMARY KEY, host TEXT, v INT) \
+                 WITH (engine='{engine}')"
+            ),
+            format!("CREATE COLLECTION {o} (id INT PRIMARY KEY, v INT) WITH (engine='{engine}')"),
+            format!(
+                "INSERT INTO {c} (id, host, v) VALUES \
+                 (1, 'a', 1), (2, 'a', 2), (3, 'b', 3), (4, 'b', 4), (5, 'c', 5)"
+            ),
+            format!("INSERT INTO {o} (id, v) VALUES (1, 2), (2, 4), (3, 9)"),
+        ] {
+            server.exec(&sql).await.expect(&sql);
+        }
+        for (sql, expected) in [
+            (
+                format!(
+                    "SELECT host, count(*) FILTER (WHERE v > (SELECT min(v) FROM {o})) \
+                     FROM {c} GROUP BY host ORDER BY 1"
+                ),
+                vec![vec!["a", "0"], vec!["b", "2"], vec!["c", "1"]],
+            ),
+            (
+                format!(
+                    "SELECT host, count(*) FILTER (WHERE v IN (SELECT v FROM {o})) \
+                     FROM {c} GROUP BY host ORDER BY 1"
+                ),
+                vec![vec!["a", "1"], vec!["b", "1"], vec!["c", "0"]],
+            ),
+            (
+                format!(
+                    "SELECT host, sum(CASE WHEN v > (SELECT min(v) FROM {o}) THEN 1 ELSE 0 END), \
+                     (SELECT count(*) FROM {o}) FROM {c} GROUP BY host ORDER BY 1"
+                ),
+                vec![
+                    vec!["a", "0", "3"],
+                    vec!["b", "2", "3"],
+                    vec!["c", "1", "3"],
+                ],
+            ),
+            (
+                format!(
+                    "SELECT x.host, count(*) FILTER (WHERE EXISTS \
+                     (SELECT 1 FROM {o} y WHERE y.id = x.id)) FROM {c} x GROUP BY x.host ORDER BY 1"
+                ),
+                vec![vec!["a", "2"], vec!["b", "1"], vec!["c", "0"]],
+            ),
+            (
+                format!(
+                    "SELECT count(*) FILTER (WHERE v > (SELECT min(v) FROM {o})) FROM {c} \
+                     WHERE v < (SELECT max(v) FROM {o}) - 4"
+                ),
+                vec![vec!["2"]],
+            ),
+        ] {
+            assert_eq!(
+                server.query_rows(&sql).await.expect(&sql),
+                expected,
+                "{engine}: {sql}"
+            );
+        }
+    }
+}

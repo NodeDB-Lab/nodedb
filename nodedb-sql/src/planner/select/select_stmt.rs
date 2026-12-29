@@ -9,7 +9,7 @@ use super::derived_from::try_plan_derived_from;
 use super::grouped_scalars::{GroupedScalars, plan_grouped_scalars};
 use super::helpers::convert_where_to_filters_with_catalog;
 use super::query_tail::QueryTail;
-use super::subquery_wrap::{wrap_subquery_joins, wrap_where_and_select_joins};
+use super::subquery_wrap::wrap_where_and_select_joins;
 use super::where_search::{SearchBodyClauses, refuse_dropped_clauses, try_extract_where_search};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
@@ -154,7 +154,7 @@ pub(super) fn plan_select(
     // 4b. Scalar subqueries in the SELECT list join above the rows WHERE
     // keeps. Each item reads its scalar's value by the working qualifier,
     // which only `item_scope` resolves.
-    let select_scalars = extract_select_list_scalars(SelectListQuery {
+    let mut select_scalars = extract_select_list_scalars(SelectListQuery {
         items: &select.projection,
         outer: &scope,
         first_index: where_scalars,
@@ -218,7 +218,14 @@ pub(super) fn plan_select(
 
     // 6. Check for GROUP BY / aggregation.
     if has_aggregation(select, functions) {
-        let input_joins = !subquery_joins.is_empty();
+        // The value a scalar inside an aggregate call holds joins to the rows
+        // the aggregate reads.
+        let first_having_index =
+            where_scalars + select_scalars.as_ref().map_or(0, SelectListScalars::count);
+        let argument_joins = select_scalars
+            .as_mut()
+            .map_or_else(Vec::new, |s| std::mem::take(&mut s.input_joins));
+        let input_joins = !subquery_joins.is_empty() || !argument_joins.is_empty();
         let time_key = if matches!(table.info.engine, EngineType::Timeseries) {
             catalog.timeseries_time_key(nodedb_types::DatabaseId::DEFAULT, &table.name)?
         } else {
@@ -227,7 +234,7 @@ pub(super) fn plan_select(
         // A subquery join below the aggregate emits merged rows keyed
         // `qualifier.column`. The keys and arguments then read those keys.
         let input_scope = if input_joins {
-            scope.clone().with_column_naming(ColumnNaming::JoinRow)
+            item_scope.clone().with_column_naming(ColumnNaming::JoinRow)
         } else {
             scope.clone()
         };
@@ -241,8 +248,6 @@ pub(super) fn plan_select(
             }
             None => select,
         };
-        let first_having_index =
-            where_scalars + select_scalars.as_ref().map_or(0, |s| s.joins.len());
         let planned_agg = crate::planner::aggregate::plan_aggregate(
             crate::planner::aggregate::AggregateQuery {
                 select: agg_select,
@@ -275,7 +280,7 @@ pub(super) fn plan_select(
                     volatile: false,
                 }),
             );
-            **input = wrap_subquery_joins(*base_input, subquery_joins);
+            **input = wrap_where_and_select_joins(*base_input, subquery_joins, argument_joins);
         }
         let plan = if select_scalars.is_some() || !having_joins.is_empty() {
             let scalars = select_scalars
