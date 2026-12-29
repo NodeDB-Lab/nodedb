@@ -26,7 +26,7 @@ impl Visitor for TopFinder {
 
 /// Parse a SQL string into one or more statements.
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
-    let normalized = super::pg16_literals::normalize_pg16_literals(sql)?;
+    let normalized = super::pg16_literals::normalize_sql_for_parser(sql)?;
     let dialect = PostgreSqlDialect {};
     let mut statements = Parser::parse_sql(&dialect, &normalized)?;
     if statements.is_empty() {
@@ -142,6 +142,8 @@ mod tests {
         for (sql, text) in [
             (r"SELECT E'a\nb\\c'", "a\nb\\c"),
             (r"SELECT E'it\'s'", "it's"),
+            (r"SELECT E'\ud83d\ude00'", "😀"),
+            ("SELECT E'\\ud83d'\n'\\ude00'", "😀"),
             ("SELECT $$it's$$", "it's"),
             ("SELECT $tag$a$$b$tag$", "a$$b"),
             (r"SELECT U&'\0041'", "A"),

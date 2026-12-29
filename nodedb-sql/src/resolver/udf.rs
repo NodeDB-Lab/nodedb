@@ -98,7 +98,7 @@ pub fn resolve_udf_call(def: &UserFunctionDef, arg_exprs: Vec<SqlExpr>) -> Resul
     };
 
     let select_sql = format!("SELECT {expr_str}");
-    let normalized = crate::parser::pg16_literals::normalize_pg16_literals(&select_sql)?;
+    let normalized = crate::parser::pg16_literals::normalize_sql_for_parser(&select_sql)?;
     let stmts =
         Parser::parse_sql(&PostgreSqlDialect {}, &normalized).map_err(|e| SqlError::Parse {
             detail: format!("failed to parse body of function '{}': {e}", def.name),

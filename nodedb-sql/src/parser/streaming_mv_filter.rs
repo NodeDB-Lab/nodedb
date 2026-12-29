@@ -31,7 +31,7 @@ static FUNCTIONS: LazyLock<FunctionRegistry> = LazyLock::new(FunctionRegistry::n
 /// - an aggregate or window function;
 /// - a function with no row evaluator.
 pub fn compile_streaming_mv_filter(filter_sql: &str) -> Result<SqlExpr> {
-    let normalized = super::pg16_literals::normalize_pg16_literals(filter_sql)?;
+    let normalized = super::pg16_literals::normalize_sql_for_parser(filter_sql)?;
     let dialect = PostgreSqlDialect {};
     let mut parser = Parser::new(&dialect).try_with_sql(&normalized)?;
     let parsed = parser.parse_expr()?;

@@ -17,6 +17,17 @@ use std::borrow::Cow;
 
 use crate::error::{Result, SqlError};
 
+/// Rewrite PostgreSQL 16 literals and decode valid `E'...'` escape string
+/// constants (including UTF-16 surrogate pairs) before passing SQL to
+/// `sqlparser-rs`.
+pub(crate) fn normalize_sql_for_parser(sql: &str) -> Result<Cow<'_, str>> {
+    let normalized = normalize_pg16_literals(sql)?;
+    match nodedb_types::escape_string::plain_escape_strings(&normalized) {
+        Cow::Borrowed(_) => Ok(normalized),
+        Cow::Owned(plain) => Ok(Cow::Owned(plain)),
+    }
+}
+
 /// Rewrite PostgreSQL 16 radix integers, numeric underscores, and multiline
 /// string continuations into standard SQL tokens that `sqlparser-rs` parses.
 pub fn normalize_pg16_literals(sql: &str) -> Result<Cow<'_, str>> {

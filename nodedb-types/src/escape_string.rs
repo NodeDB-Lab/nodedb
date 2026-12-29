@@ -158,7 +158,25 @@ fn escaped_text(constant: &str) -> Option<String> {
                 if read != wanted {
                     return None;
                 }
-                push_char(&mut text, char::from_u32(code)?);
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if chars.next() != Some('\\') {
+                        return None;
+                    }
+                    let low_form = chars.next()?;
+                    let low_wanted = match low_form {
+                        'u' => 4,
+                        'U' => 8,
+                        _ => return None,
+                    };
+                    let (low, low_read) = digits(&mut chars, 16, low_wanted);
+                    if low_read != low_wanted || !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                    push_char(&mut text, char::from_u32(combined)?);
+                } else {
+                    push_char(&mut text, char::from_u32(code)?);
+                }
             }
             other => push_char(&mut text, other),
         }
@@ -186,6 +204,9 @@ mod tests {
             (r"E'\q'", "'q'"),
             (r"x = E'\'' || E'b'", "x = '''' || 'b'"),
             (r"E'\xc3\xa9'", "'é'"),
+            (r"E'\ud83d\ude00'", "'😀'"),
+            (r"E'hi \uD83D\uDE00!'", "'hi 😀!'"),
+            (r"E'\U0000D83D\U0000DE00'", "'😀'"),
         ] {
             assert_eq!(plain_escape_strings(sql), plain, "{sql}");
         }
@@ -203,6 +224,9 @@ mod tests {
             r"$body$ E'a\n' $body$",
             r"E'open",
             r"E'\ud800'",
+            r"E'\ude00'",
+            r"E'\ud83d\u0041'",
+            r"E'\ud83dx'",
             r"E'\0'",
             "$1 + 2",
         ] {

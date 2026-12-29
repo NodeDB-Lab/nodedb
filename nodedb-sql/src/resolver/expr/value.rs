@@ -189,6 +189,11 @@ mod tests {
         );
         assert_eq!(parse_interval_to_micros("1 week"), Some(604_800_000_000));
         assert_eq!(parse_interval_to_micros("100 milliseconds"), Some(100_000));
+        assert_eq!(parse_interval_to_micros("+01:00:00"), Some(3_600_000_000));
+        assert_eq!(
+            parse_interval_to_micros("1 DAY 01:00:00"),
+            Some(90_000_000_000)
+        );
     }
 
     #[test]

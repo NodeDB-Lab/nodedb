@@ -261,22 +261,27 @@ impl NdbDuration {
     }
 }
 
-/// Parse the form [`NdbDuration::to_pg_interval`] prints: `[-]N day[s]`, then
-/// `[-]HH:MM:SS[.ffffff]`. The day part can be absent, the clock part not.
+/// Parse the form [`NdbDuration::to_pg_interval`] prints: `[±]N day[s]`, then
+/// `[±]HH:MM:SS[.ffffff]`. The day part can be absent, the clock part not.
 fn parse_clock(s: &str) -> Option<NdbDuration> {
     let (days, clock) = match s.rsplit_once(char::is_whitespace) {
         None => (0, s),
         Some((days, clock)) => {
             let (count, unit) = days.trim_end().split_once(char::is_whitespace)?;
-            if !matches!(unit.trim(), "day" | "days") {
+            let unit = unit.trim();
+            if !(unit.eq_ignore_ascii_case("day") || unit.eq_ignore_ascii_case("days")) {
                 return None;
             }
             (count.parse::<i64>().ok()?, clock)
         }
     };
-    let (sign, clock) = clock
-        .strip_prefix('-')
-        .map_or((1, clock), |rest| (-1, rest));
+    let (sign, clock) = if let Some(rest) = clock.strip_prefix('-') {
+        (-1, rest)
+    } else if let Some(rest) = clock.strip_prefix('+') {
+        (1, rest)
+    } else {
+        (1, clock)
+    };
     let mut parts = clock.split(':');
     let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
     let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
@@ -532,5 +537,31 @@ mod tests {
                 .to_pg_interval(),
             "-1 days -02:30:00"
         );
+    }
+
+    #[test]
+    fn duration_parse_pg_clock_accepts_plus_and_case_insensitive_day() {
+        assert_eq!(
+            NdbDuration::parse("+01:00:00"),
+            Some(NdbDuration::from_micros(3_600_000_000))
+        );
+        assert_eq!(
+            NdbDuration::parse("1 DAY 01:00:00"),
+            Some(NdbDuration::from_micros(90_000_000_000))
+        );
+        assert_eq!(
+            NdbDuration::parse("+2 DAYS +00:30:00.5"),
+            Some(NdbDuration::from_micros(2 * 86_400_000_000 + 1_800_500_000))
+        );
+        assert_eq!(
+            NdbDuration::parse("-1 DAYS -01:00:00"),
+            Some(NdbDuration::from_micros(-90_000_000_000))
+        );
+        for bad in ["++01:00:00", "+-01:00:00", "1 DAY 01:60:00"] {
+            assert!(
+                NdbDuration::parse(bad).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
     }
 }

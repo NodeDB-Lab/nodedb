@@ -73,7 +73,7 @@ pub fn parse_expr_string(expr_text: &str) -> Result<SqlExpr> {
     use sqlparser::dialect::GenericDialect;
     use sqlparser::parser::Parser;
 
-    let normalized = parser::pg16_literals::normalize_pg16_literals(expr_text)?;
+    let normalized = parser::pg16_literals::normalize_sql_for_parser(expr_text)?;
     let dialect = GenericDialect {};
     let mut parser = Parser::new(&dialect)
         .try_with_sql(&normalized)
