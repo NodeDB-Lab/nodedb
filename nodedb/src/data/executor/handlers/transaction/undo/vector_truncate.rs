@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Undo of a vector-primary `TRUNCATE` a committed redo record installs.
+//! Undo of a vector-primary `TRUNCATE`: a live one, or one a committed redo
+//! record installs.
 //!
 //! A truncate removes the mmap files of the collection's sealed segments, so
-//! it cannot be reversed after the fact. Before the truncate runs, the
-//! install detaches the collection whole and puts an empty collection with
+//! it cannot be reversed after the fact. Before the truncate runs, its
+//! caller detaches the collection whole and puts an empty collection with
 //! the same configuration in its place; the truncate then empties that one.
-//! The install also records the version floor of every sidecar row. The
-//! undo puts the detached collection back and removes the tombstone the
-//! truncate appended to each sidecar row ([`super::row_version`]). Once the
-//! record installed, the detached collection is truncated for good, which
+//! The caller also records the version floor and the full-text footprint of
+//! every sidecar row. The undo puts the detached collection and the text back
+//! and removes the tombstone the truncate appended to each sidecar row
+//! ([`super::row_version`]). Once the
+//! truncate finished, the detached collection is truncated for good, which
 //! removes its segment files.
 
-use nodedb_types::StorageKey;
+use nodedb_types::{StorageKey, Surrogate};
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::vector_direct_row::VectorIndexKey;
 use crate::engine::vector::collection::VectorCollection;
 
+use super::fts_doc::FtsDocUndo;
 use super::row_version::{RowVersionFloor, WrittenRows};
 use super::{UndoEntry, UndoError};
 
@@ -30,6 +33,9 @@ pub(in crate::data::executor) struct VectorTruncateUndo {
     pub prior: Option<VectorCollection>,
     /// Every live sidecar row and its newest version before the truncate.
     pub sidecars: Vec<RowVersionFloor>,
+    /// The full-text footprint of every live row. Empty for a collection
+    /// with no text.
+    pub texts: Vec<FtsDocUndo>,
 }
 
 impl CoreLoop {
@@ -42,15 +48,29 @@ impl CoreLoop {
         tid: u64,
         collection: &str,
     ) -> crate::Result<UndoEntry> {
-        let database_id = index_key.0.as_u64();
         let surrogates = self
-            .scan_vector_sidecar_matches(database_id, tid, collection, &[])
+            .scan_vector_sidecar_matches(index_key.0.as_u64(), tid, collection, &[])
             .map_err(crate::Error::DataPlane)?;
+        self.detach_vector_rows_for_truncate(index_key, tid, collection, &surrogates)
+    }
+
+    /// [`Self::detach_vector_collection_for_truncate`] for a caller that
+    /// already read `surrogates`, every live sidecar row of `collection`.
+    /// Nothing changed when it fails.
+    pub(in crate::data::executor) fn detach_vector_rows_for_truncate(
+        &mut self,
+        index_key: &VectorIndexKey,
+        tid: u64,
+        collection: &str,
+        surrogates: &[Surrogate],
+    ) -> crate::Result<UndoEntry> {
+        let database_id = index_key.0.as_u64();
         let mut sidecars = Vec::with_capacity(surrogates.len());
-        for surrogate in surrogates {
+        for &surrogate in surrogates {
             let key = StorageKey::for_surrogate(surrogate);
             sidecars.push(self.row_version_floor(database_id, tid, collection, key)?);
         }
+        let texts = self.capture_vector_rows_text(database_id, tid, collection, surrogates)?;
         let prior = match self.vector_collections.get(index_key) {
             Some(coll) => {
                 let empty = coll.detached_empty();
@@ -64,6 +84,7 @@ impl CoreLoop {
             collection: collection.to_string(),
             prior,
             sidecars,
+            texts,
         })))
     }
 
@@ -80,6 +101,7 @@ impl CoreLoop {
             collection,
             prior,
             sidecars,
+            texts,
         } = undo;
         let database_id = index_key.0.as_u64();
         match prior {
@@ -98,10 +120,11 @@ impl CoreLoop {
                 collection: &collection,
             },
             &sidecars,
-        )
+        )?;
+        self.apply_undo_vector_rows_text(entry_index, texts)
     }
 
-    /// Truncate for good every collection a committed install detached,
+    /// Truncate for good every collection a finished truncate detached,
     /// removing the mmap files of its sealed segments.
     pub(in crate::data::executor) fn finalize_vector_truncates<'a>(
         &mut self,

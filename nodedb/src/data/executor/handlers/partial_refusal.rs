@@ -57,6 +57,21 @@ pub(in crate::data::executor) fn refusal_after_rows(
     }
 }
 
+/// `code` from a handler that put back every change its write made.
+///
+/// Nothing of the write stays, so the answer is a code that cancels the
+/// request's records. A code that keeps them brings the refused write back at
+/// the next restart. `RetryableRefusal` is not final: a replicated entry is
+/// delivered again. `RollbackFailed` says the state is unknown, so it stays.
+pub(in crate::data::executor) fn refusal_after_undo(code: ErrorCode) -> ErrorCode {
+    if write_definitely_not_applied(&code) || matches!(code, ErrorCode::RollbackFailed { .. }) {
+        return code;
+    }
+    ErrorCode::RetryableRefusal {
+        reason: format!("the write failed and every change of it was put back: {code:?}"),
+    }
+}
+
 #[cfg(test)]
 #[path = "partial_refusal_tests.rs"]
 mod tests;

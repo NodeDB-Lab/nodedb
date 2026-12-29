@@ -24,6 +24,7 @@ use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::task::ExecutionTask;
 
 use super::returning_rows::VectorRowColumns;
@@ -317,6 +318,22 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
+        // A name with no vShard here is refused before the first row changes.
+        if let Err(e) = collection_vshard(task.request.database_id, collection) {
+            return self.response_error(task, e);
+        }
+        // The text entries are written after the row, so a failure there needs
+        // the row's pre-image. Without text the write reverses itself.
+        let mut undo = Vec::new();
+        if !self
+            .declared_text_fields(database_id, tid, collection)
+            .is_empty()
+        {
+            match self.capture_vector_rows_removal(&index_key, tid, collection, &[surrogate]) {
+                Ok(entry) => undo.push(entry),
+                Err(e) => return self.response_error(task, e),
+            }
+        }
         if let Err(e) = self.write_vector_direct_row(VectorDirectRowWrite {
             index_key: &index_key,
             tid,
@@ -326,10 +343,13 @@ impl CoreLoop {
             fields: &fields,
             sidecar: &sidecar,
         }) {
-            return self.response_error(task, e);
+            if undo.is_empty() {
+                return self.response_error(task, e);
+            }
+            return self.undo_vector_direct_write(task, tid, undo, e);
         }
         if let Err(e) =
-            self.finish_vector_direct_write(task, &index_key, tid, collection, &[surrogate])
+            self.settle_vector_direct_write(task, &index_key, tid, collection, &[surrogate])
         {
             return self.response_error(task, e);
         }

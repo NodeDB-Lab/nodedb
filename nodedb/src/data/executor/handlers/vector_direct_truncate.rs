@@ -3,18 +3,18 @@
 //! `VectorOp::DirectTruncate`: remove every row of a vector-primary
 //! collection.
 //!
-//! Each live surrogate of the primary index is removed through the same
-//! per-row path `DirectDelete` takes, so its HNSW node, payload bitmap
-//! entries, sidecar row, and cached sidecar all go. A sidecar row with no
-//! node behind it is removed too. The index is then reset, which drops the
-//! tombstoned nodes and every sealed segment while keeping the collection's
-//! configuration and registered payload indexes.
+//! The index is detached whole, and an empty index with the same
+//! configuration and registered payload indexes takes its place. Then every
+//! sidecar row ends, whether or not a node is bound to it. The detached index
+//! goes once every row ended. A row that fails puts it back, with the undo a
+//! rolled-back transaction uses.
 
-use nodedb_types::{StorageKey, Surrogate};
+use nodedb_types::Surrogate;
 use tracing::debug;
 
-use crate::bridge::envelope::{ErrorCode, Response};
+use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::task::ExecutionTask;
 
 impl CoreLoop {
@@ -41,49 +41,32 @@ impl CoreLoop {
                 Err(e) => return self.response_error(task, e),
             };
 
+        // A name with no vShard here is refused before the first row changes.
+        if let Err(e) = collection_vshard(task.request.database_id, collection) {
+            return self.response_error(task, e);
+        }
+        // The index is detached whole and an empty one takes its place. A row
+        // that fails puts the index and every removed row back, so the
+        // statement leaves no effect.
+        let mut undo =
+            match self.detach_vector_rows_for_truncate(&index_key, tid, collection, &surrogates) {
+                Ok(undo) => vec![undo],
+                Err(e) => return self.undo_vector_direct_write(task, tid, Vec::new(), e.into()),
+            };
         for (at, surrogate) in surrogates.iter().enumerate() {
-            let outcome =
-                match self.remove_vector_direct_row(&index_key, tid, collection, *surrogate) {
-                    Ok(Some(_)) => Ok(()),
-                    // A sidecar row with no node bound to it: drop the row so the
-                    // collection reads back empty.
-                    Ok(None) => {
-                        let key = StorageKey::for_surrogate(*surrogate);
-                        let deleted = self
-                            .row_version_ordinal(database_id, tid, collection, &key)
-                            .and_then(|sys_from| {
-                                self.sparse
-                                    .delete(database_id, tid, collection, &key, sys_from)
-                            })
-                            .map(|_| ())
-                            .map_err(ErrorCode::from);
-                        if deleted.is_ok() {
-                            self.doc_cache
-                                .invalidate(database_id, tid, collection, &key);
-                        }
-                        deleted
-                    }
-                    Err(e) => Err(e),
-                };
-            if let Err(e) = outcome {
-                // The failed row stays whole. The rows before it are removed.
-                let removed = &surrogates[..at];
-                if let Err(note_error) =
-                    self.finish_vector_direct_write(task, &index_key, tid, collection, removed)
-                {
-                    return self.response_error(task, note_error);
-                }
-                return self.response_error(task, e);
+            let gone = self.check_later_removal(at).and_then(|()| {
+                self.delete_vector_sidecar(database_id, tid, collection, *surrogate)
+            });
+            if let Err(e) = gone {
+                return self.undo_vector_direct_write(task, tid, undo, e);
             }
         }
 
-        // Every row is gone; reset the index so the tombstones, sealed
-        // segments, and payload bitmaps go with them.
-        if let Some(coll) = self.vector_collections.get_mut(&index_key) {
-            coll.truncate();
-        }
+        // Every row is gone. Dropping the detached index removes its nodes,
+        // its sealed segments with their files, and its payload bitmaps.
+        self.finalize_vector_truncates(&mut undo);
         if let Err(e) =
-            self.finish_vector_direct_write(task, &index_key, tid, collection, &surrogates)
+            self.settle_vector_direct_write(task, &index_key, tid, collection, &surrogates)
         {
             return self.response_error(task, e);
         }

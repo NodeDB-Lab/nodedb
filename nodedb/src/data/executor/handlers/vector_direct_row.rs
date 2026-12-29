@@ -14,6 +14,7 @@ use nodedb_types::{StorageKey, Surrogate, Value};
 
 use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::fail_stop::FailStopCause;
 use crate::data::executor::task::ExecutionTask;
 
 use super::vector_upsert::decode_payload_lowercased;
@@ -201,9 +202,10 @@ impl CoreLoop {
     /// sidecar row, and the cached sidecar. Returns the sidecar that was
     /// stored, or `None` when no node was bound to the surrogate.
     ///
-    /// The sidecar delete is the only fallible step, so it runs first. A
-    /// failure leaves the row fully present. A crash after it leaves a node
-    /// with no sidecar, which replay of the delete record removes.
+    /// The fallible steps end the sidecar and remove its text, so they run
+    /// first. The caller's undo reverses a failure between them. A crash after
+    /// them leaves a node with no sidecar, which replay of the delete record
+    /// removes.
     pub(in crate::data::executor) fn remove_vector_direct_row(
         &mut self,
         index_key: &VectorIndexKey,
@@ -216,35 +218,7 @@ impl CoreLoop {
             return Ok(None);
         };
         let sidecar = self.vector_sidecar_row(database_id, tid, collection, surrogate)?;
-        let key = StorageKey::for_surrogate(surrogate);
-        crate::fail_point_err!(
-            self.fail_scope,
-            "vector_direct::sidecar_delete",
-            |detail: String| ErrorCode::Internal { detail }
-        );
-        let sys_from = self
-            .row_version_ordinal(database_id, tid, collection, &key)
-            .map_err(ErrorCode::from)?;
-        self.sparse
-            .delete(database_id, tid, collection, &key, sys_from)
-            .map_err(ErrorCode::from)?;
-        self.doc_cache
-            .invalidate(database_id, tid, collection, &key);
-        self.invalidate_aggregate_cache_for_collection(database_id, tid, collection);
-        if !self
-            .declared_text_fields(database_id, tid, collection)
-            .is_empty()
-        {
-            self.inverted
-                .remove_document_at(
-                    database_id,
-                    crate::types::TenantId::new(tid),
-                    collection,
-                    surrogate,
-                    sys_from,
-                )
-                .map_err(ErrorCode::from)?;
-        }
+        let sys_from = self.delete_vector_sidecar(database_id, tid, collection, surrogate)?;
         if let Some(coll) = self.vector_collections.get_mut(index_key) {
             if let Some(row) = &sidecar {
                 coll.payload.delete_row(node_id, &row.fields);
@@ -257,6 +231,35 @@ impl CoreLoop {
             bytes: Vec::new(),
             fields: HashMap::new(),
         })))
+    }
+
+    /// End `surrogate`'s sidecar row, drop it from the cache and remove its
+    /// declared text from the full-text index. Returns the system time the
+    /// row ends at.
+    pub(in crate::data::executor) fn delete_vector_sidecar(
+        &mut self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        surrogate: Surrogate,
+    ) -> Result<i64, ErrorCode> {
+        crate::fail_point_err!(
+            self.fail_scope,
+            "vector_direct::sidecar_delete",
+            |detail: String| ErrorCode::Internal { detail }
+        );
+        let key = StorageKey::for_surrogate(surrogate);
+        let sys_from = self
+            .row_version_ordinal(database_id, tid, collection, &key)
+            .map_err(ErrorCode::from)?;
+        self.sparse
+            .delete(database_id, tid, collection, &key, sys_from)
+            .map_err(ErrorCode::from)?;
+        self.doc_cache
+            .invalidate(database_id, tid, collection, &key);
+        self.invalidate_aggregate_cache_for_collection(database_id, tid, collection);
+        self.remove_vector_direct_fts(database_id, tid, collection, surrogate, sys_from)?;
+        Ok(sys_from)
     }
 
     /// Store one row: HNSW node bound to `surrogate`, bitmap entries for
@@ -279,6 +282,11 @@ impl CoreLoop {
             fields,
             sidecar,
         } = row;
+        crate::fail_point_err!(
+            self.fail_scope,
+            "vector_direct::row_write",
+            |detail: String| ErrorCode::Internal { detail }
+        );
         let database_id = index_key.0.as_u64();
         let key = StorageKey::for_surrogate(surrogate);
         let Some(coll) = self.vector_collections.get(index_key) else {
@@ -338,42 +346,6 @@ impl CoreLoop {
         Ok(())
     }
 
-    /// Re-index `surrogate`'s declared full-text fields from its tagged
-    /// `sidecar` bytes at `sys_from`. No-op when the collection declares no
-    /// text fields.
-    pub(in crate::data::executor) fn sync_vector_direct_fts(
-        &self,
-        database_id: u64,
-        tid: u64,
-        collection: &str,
-        surrogate: Surrogate,
-        sidecar: &[u8],
-        sys_from: i64,
-    ) -> Result<(), ErrorCode> {
-        let text_fields = self.declared_text_fields(database_id, tid, collection);
-        if text_fields.is_empty() {
-            return Ok(());
-        }
-        let normalized = crate::data::executor::scan_normalize::sparse_body_to_msgpack(
-            sidecar,
-            crate::data::executor::sparse_body_format::SparseBodyFormatRef::VectorSidecar,
-        )
-        .map_err(ErrorCode::from)?;
-        let doc = crate::data::executor::response_codec::decode_body_plain_json(&normalized)
-            .map_err(ErrorCode::from)?;
-        let text = crate::data::executor::fts_text::extract_fts_fields(&doc, text_fields);
-        self.inverted
-            .index_document_at(
-                database_id,
-                crate::types::TenantId::new(tid),
-                collection,
-                surrogate,
-                &text,
-                sys_from,
-            )
-            .map_err(ErrorCode::from)
-    }
-
     /// Bookkeeping every completed direct write runs once: seal a full growing
     /// segment or train an IVF-PQ collection at its threshold, mark the checkpoint dirty, and record each
     /// touched surrogate's write.
@@ -397,6 +369,30 @@ impl CoreLoop {
                 .map_err(ErrorCode::from)?;
         }
         Ok(())
+    }
+
+    /// [`Self::finish_vector_direct_write`] for a handler whose rows are
+    /// written. A failure stops the core: the rows cannot be put back once a
+    /// segment sealed. Inside a committed-redo install the record's own
+    /// rollback puts them back, so the core goes on.
+    pub(in crate::data::executor) fn settle_vector_direct_write(
+        &mut self,
+        task: &ExecutionTask,
+        index_key: &VectorIndexKey,
+        tid: u64,
+        collection: &str,
+        surrogates: &[Surrogate],
+    ) -> Result<(), ErrorCode> {
+        let settled = self.finish_vector_direct_write(task, index_key, tid, collection, surrogates);
+        if let Err(e) = &settled
+            && !self.recording_redo_undo()
+        {
+            self.fail_stop_core(
+                FailStopCause::PostInstallFailed,
+                &format!("a vector write of '{collection}' failed after its rows landed: {e:?}"),
+            );
+        }
+        settled
     }
 }
 

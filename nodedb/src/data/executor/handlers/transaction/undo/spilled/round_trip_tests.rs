@@ -279,6 +279,14 @@ fn plain_entries(frames: crate::engine::sparse::inverted::SyncedTextMark) -> Vec
                 floor: Some(3),
             }],
             payload_rows: vec![(0, fields())],
+            texts: vec![FtsDocUndo {
+                database_id: 0,
+                tid: 1,
+                collection: "docs".into(),
+                surrogate: Surrogate::new(5),
+                prior: None,
+                frames: frames.clone(),
+            }],
         })),
         UndoEntry::VectorPayloadRows(Box::new(VectorPayloadRowsUndo {
             index_key: collection_key(),

@@ -12,6 +12,8 @@ use crate::bridge::envelope::{
     Admission, ErrorCode, ExemptReason, PhysicalPlan, Priority, Request, Response, Status,
 };
 use crate::bridge::scan_filter::{FilterOp, ScanFilter};
+#[cfg(feature = "failpoints")]
+use crate::control::server::dispatch_utils::write_definitely_not_applied;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::vector_upsert::VectorDirectUpsertParams;
 use crate::data::executor::task::ExecutionTask;
@@ -413,4 +415,77 @@ fn a_width_mismatch_late_in_the_write_applies_no_mutation() {
         resp.error_code
     );
     assert_eq!(stored_owner(&h, Surrogate::new(1)), None);
+}
+
+/// A resolved write whose later mutation fails leaves the earlier rows as they
+/// were: the client is told that the write failed.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_later_mutation_puts_the_earlier_rows_back() {
+    let mut h = make_core();
+    let rows = [Surrogate::new(1), Surrogate::new(2)];
+    seed(&mut h, rows[0], &[1.0, 0.0], "alice");
+    seed(&mut h, rows[1], &[0.0, 1.0], "alice");
+    let op = delete_everything(RlsWriteCheck::decided_earlier_in_request());
+    let outcome = decode(&resolve(&h, &op));
+    assert_eq!(outcome.mutations.len(), 2);
+
+    {
+        let _fail = nodedb_types::fail_point::FailGuard::fail(
+            "vector_direct::resolved_later_row",
+            "disk full",
+        );
+        let refused = apply(&mut h, &outcome);
+        assert_ne!(refused.status, Status::Ok);
+        assert!(
+            refused
+                .error_code
+                .as_deref()
+                .is_some_and(write_definitely_not_applied),
+            "a write that was put back cancels its records: {:?}",
+            refused.error_code
+        );
+    }
+    for row in rows {
+        assert_eq!(stored_owner(&h, row).as_deref(), Some("alice"));
+    }
+
+    assert_eq!(apply(&mut h, &outcome).status, Status::Ok);
+    for row in rows {
+        assert_eq!(stored_owner(&h, row), None);
+    }
+}
+
+/// The first row of a new collection creates the index. When that row fails,
+/// the index goes with it.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_failed_first_row_leaves_no_index_behind() {
+    let mut h = make_core();
+    let outcome = VectorResolveOutcome {
+        mutations: vec![VectorResolvedMutation::Upsert {
+            surrogate: Surrogate::new(1),
+            pk_bytes: Vec::new(),
+            vector: vec![1.0, 0.0],
+            payload: payload("alice"),
+            old_payload: None,
+        }],
+        response_payload: Vec::new(),
+    };
+    let index_key =
+        CoreLoop::vector_index_key(DatabaseId::DEFAULT.as_u64(), TID, COLLECTION, FIELD);
+
+    {
+        let _fail =
+            nodedb_types::fail_point::FailGuard::fail("vector_direct::row_write", "disk full");
+        assert_ne!(apply(&mut h, &outcome).status, Status::Ok);
+    }
+    assert!(!h.core.vector_collections.contains_key(&index_key));
+    assert!(!h.core.vector_params.contains_key(&index_key));
+
+    assert_eq!(apply(&mut h, &outcome).status, Status::Ok);
+    assert_eq!(
+        stored_owner(&h, Surrogate::new(1)).as_deref(),
+        Some("alice")
+    );
 }

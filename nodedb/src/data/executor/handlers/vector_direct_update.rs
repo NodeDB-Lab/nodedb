@@ -15,9 +15,10 @@ use tracing::debug;
 
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::task::ExecutionTask;
 
-use super::returning_rows::VectorRowColumns;
+use super::returning_rows::{VectorRowColumns, vector_stored_rows_payload};
 use super::rls_write_gate;
 use super::upsert::apply_on_conflict_updates;
 use super::vector_direct_row::{
@@ -53,6 +54,15 @@ pub(in crate::data::executor) struct VectorPayloadPatch<'a> {
     pub field: &'a str,
     pub payload_patch: &'a [(String, UpdateValue)],
     pub rls_write_check: &'a RlsWriteCheck,
+}
+
+/// The rows an update wrote, with the sidecar bytes each one now holds.
+struct VectorUpdatedRows<'a> {
+    database_id: u64,
+    tid: u64,
+    collection: &'a str,
+    field: &'a str,
+    written: &'a [(StorageKey, Vec<u8>)],
 }
 
 /// One row's planned rewrite: the surrogate, the merged payload, the sidecar
@@ -236,50 +246,95 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
 
+        // A name with no vShard here is refused before the first row changes.
+        if let Err(e) = collection_vshard(task.request.database_id, collection) {
+            return self.response_error(task, e);
+        }
+        // A write error puts every row back, so the statement leaves no effect
+        // then either.
         let mut written: Vec<(StorageKey, Vec<u8>)> = Vec::with_capacity(planned.len());
+        let mut undo_log = Vec::with_capacity(planned.len());
         for row in planned {
-            if let Err(e) =
-                self.apply_vector_direct_update_row(&index_key, tid, collection, &row, new_vector)
-            {
-                return self.response_error(task, e);
+            if let Err(e) = self.rewrite_vector_direct_row(
+                &index_key,
+                tid,
+                collection,
+                &row,
+                new_vector,
+                &mut undo_log,
+            ) {
+                return self.undo_vector_direct_write(task, tid, undo_log, e);
             }
             written.push((StorageKey::for_surrogate(row.surrogate), row.sidecar));
         }
+        // The answer is built while the rows can still be put back.
+        let returned = match returning {
+            Some(spec) => {
+                let rows = VectorUpdatedRows {
+                    database_id,
+                    tid,
+                    collection,
+                    field,
+                    written: &written,
+                };
+                match self.vector_updated_rows_payload(spec, rls_filters, columns, rows) {
+                    Ok(payload) => Some(payload),
+                    Err(e) => return self.undo_vector_direct_write(task, tid, undo_log, e),
+                }
+            }
+            None => None,
+        };
         if !written.is_empty() {
             let touched: Vec<Surrogate> = written.iter().map(|(k, _)| k.surrogate()).collect();
             if let Err(e) =
-                self.finish_vector_direct_write(task, &index_key, tid, collection, &touched)
+                self.settle_vector_direct_write(task, &index_key, tid, collection, &touched)
             {
                 return self.response_error(task, e);
             }
         }
 
-        if let Some(spec) = returning {
-            // The post-image vector: the one the node now carries.
-            let vectors = match written
-                .iter()
-                .map(|(key, _)| {
-                    self.committed_primary_vector(
-                        database_id,
-                        tid,
-                        collection,
-                        field,
-                        key.surrogate(),
-                    )
-                })
-                .collect::<crate::Result<Vec<Vec<f32>>>>()
-            {
-                Ok(vectors) => vectors,
-                Err(e) => return self.response_error(task, e),
-            };
-            let rows: Vec<(&StorageKey, &[u8], &[f32])> = written
-                .iter()
-                .zip(vectors.iter())
-                .map(|((k, b), v)| (k, b.as_slice(), v.as_slice()))
-                .collect();
-            return self.vector_stored_returning_response(task, spec, rls_filters, columns, &rows);
+        if let Some(payload) = returned {
+            return self.response_with_payload(task, payload);
         }
         self.response_affected(task, written.len() as u64)
+    }
+
+    /// The `RETURNING` payload of the rows an update wrote. Each row's vector
+    /// is the one its node now carries.
+    fn vector_updated_rows_payload(
+        &self,
+        spec: &ReturningSpec,
+        rls_filters: &[u8],
+        columns: VectorRowColumns<'_>,
+        rows: VectorUpdatedRows<'_>,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        crate::fail_point_err!(
+            self.fail_scope,
+            "vector_direct::update_returning",
+            |detail: String| ErrorCode::Internal { detail }
+        );
+        let vectors = rows
+            .written
+            .iter()
+            .map(|(key, _)| {
+                self.committed_primary_vector(
+                    rows.database_id,
+                    rows.tid,
+                    rows.collection,
+                    rows.field,
+                    key.surrogate(),
+                )
+            })
+            .collect::<crate::Result<Vec<Vec<f32>>>>()
+            .map_err(ErrorCode::from)?;
+        let stored: Vec<(&StorageKey, &[u8], &[f32])> = rows
+            .written
+            .iter()
+            .zip(&vectors)
+            .map(|((key, bytes), vector)| (key, bytes.as_slice(), vector.as_slice()))
+            .collect();
+        vector_stored_rows_payload(spec, rls_filters, columns, &stored, &self.crs_context())
+            .map_err(ErrorCode::from)
     }
 
     /// Merge the patch into `surrogate`'s stored sidecar: read the base row,
@@ -395,3 +450,6 @@ impl CoreLoop {
         Ok(())
     }
 }
+
+#[path = "vector_direct_update_undo.rs"]
+mod undo;

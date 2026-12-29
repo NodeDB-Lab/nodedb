@@ -33,7 +33,76 @@ pub(in crate::data::executor) struct FtsDocUndo {
     pub frames: SyncedTextMark,
 }
 
+impl FtsDocUndo {
+    /// The bytes this pre-image holds, its own size included.
+    pub(in crate::data::executor) fn held_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.collection.len()
+            + self.prior.as_ref().map_or(0, FtsDocImage::heap_bytes)
+            + self.frames.heap_bytes()
+    }
+}
+
 impl CoreLoop {
+    /// The full-text pre-images of the rows `surrogates` of a vector-primary
+    /// collection. Empty when the collection holds no text.
+    pub(super) fn capture_vector_rows_text(
+        &self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        surrogates: &[Surrogate],
+    ) -> crate::Result<Vec<FtsDocUndo>> {
+        if !self.removal_touches_text(database_id, tid, collection) {
+            return Ok(Vec::new());
+        }
+        surrogates
+            .iter()
+            .map(|&surrogate| {
+                self.capture_fts_doc_image(database_id, tid, collection, surrogate, None)
+            })
+            .collect()
+    }
+
+    /// Put the text pre-images `texts` back.
+    pub(super) fn apply_undo_vector_rows_text(
+        &mut self,
+        entry_index: usize,
+        texts: Vec<FtsDocUndo>,
+    ) -> Result<(), UndoError> {
+        texts
+            .into_iter()
+            .try_for_each(|text| self.apply_undo_fts_doc(entry_index, text))
+    }
+
+    /// The pre-image of one document's stored frames and index footprint.
+    fn capture_fts_doc_image(
+        &self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        surrogate: Surrogate,
+        sys_from: Option<i64>,
+    ) -> crate::Result<FtsDocUndo> {
+        let tenant = TenantId::new(tid);
+        Ok(FtsDocUndo {
+            database_id,
+            tid,
+            collection: collection.to_string(),
+            surrogate,
+            prior: self
+                .inverted
+                .document_image(database_id, tenant, collection, surrogate)?,
+            frames: self.inverted.synced_text_mark(
+                database_id,
+                tenant,
+                collection,
+                surrogate,
+                sys_from,
+            )?,
+        })
+    }
+
     /// The undo entries of one full-text write: the document's footprint and
     /// the sync high-water mark its provenance advances. `sys_from` is the
     /// source ordinal a re-issued frame version writes.
@@ -46,27 +115,9 @@ impl CoreLoop {
         sys_from: Option<i64>,
         provenance: Option<&SyncProvenance>,
     ) -> crate::Result<Vec<UndoEntry>> {
-        let prior = self.inverted.document_image(
-            database_id.as_u64(),
-            TenantId::new(tid),
-            collection,
-            surrogate,
-        )?;
-        let frames = self.inverted.synced_text_mark(
-            database_id.as_u64(),
-            TenantId::new(tid),
-            collection,
-            surrogate,
-            sys_from,
-        )?;
-        let mut undo = vec![UndoEntry::FtsDocument(Box::new(FtsDocUndo {
-            database_id: database_id.as_u64(),
-            tid,
-            collection: collection.to_string(),
-            surrogate,
-            prior,
-            frames,
-        }))];
+        let image =
+            self.capture_fts_doc_image(database_id.as_u64(), tid, collection, surrogate, sys_from)?;
+        let mut undo = vec![UndoEntry::FtsDocument(Box::new(image))];
         undo.extend(self.capture_sync_hwm_undo(provenance));
         Ok(undo)
     }

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use nodedb_physical::physical_plan::VectorDirectWriteIntent;
 use nodedb_types::{RlsWriteCheck, Surrogate, Value};
 
-use crate::bridge::envelope::Status;
+use crate::bridge::envelope::{Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::tests::make_default_task;
 use crate::data::executor::handlers::vector_upsert::VectorDirectUpsertParams;
@@ -19,11 +19,22 @@ pub const FIELD: &str = "emb";
 
 /// Store one row under `surrogate`.
 pub fn seed(core: &mut CoreLoop, surrogate: Surrogate) {
+    seed_owner(core, surrogate, "a");
+}
+
+/// Store one row under `surrogate` with `owner` as its payload.
+pub fn seed_owner(core: &mut CoreLoop, surrogate: Surrogate, owner: &str) {
+    let resp = insert_owner(core, surrogate, owner);
+    assert_eq!(resp.status, Status::Ok, "seed: {:?}", resp.error_code);
+}
+
+/// The answer to an insert of one row with `owner` as its payload.
+pub fn insert_owner(core: &mut CoreLoop, surrogate: Surrogate, owner: &str) -> Response {
     let mut fields: HashMap<String, Value> = HashMap::new();
-    fields.insert("owner".into(), Value::String("a".into()));
+    fields.insert("owner".into(), Value::String(owner.into()));
     let payload = zerompk::to_msgpack_vec(&fields).expect("encode payload");
     let task = make_default_task();
-    let resp = core.execute_vector_direct_upsert(VectorDirectUpsertParams {
+    core.execute_vector_direct_upsert(VectorDirectUpsertParams {
         task: &task,
         tid: TID,
         collection: COLLECTION,
@@ -39,8 +50,7 @@ pub fn seed(core: &mut CoreLoop, surrogate: Surrogate) {
         rls_write_check: &RlsWriteCheck::decided_earlier_in_request(),
         returning: None,
         rls_filters: &[],
-    });
-    assert_eq!(resp.status, Status::Ok, "seed: {:?}", resp.error_code);
+    })
 }
 
 /// Whether the index holds a node for `surrogate`.

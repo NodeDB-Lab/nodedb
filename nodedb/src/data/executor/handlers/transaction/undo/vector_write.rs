@@ -7,10 +7,12 @@
 //! The pre-image is taken before the write: the collection's write mark
 //! (`VectorCollection::write_mark`, which covers a trained IVF-PQ index too),
 //! and for a vector-primary collection the version floor of every named
-//! sidecar row and the payload bitmap entries of every named row. The undo
+//! sidecar row, the payload bitmap entries and the full-text footprint of
+//! every named row. The undo
 //! withdraws every node the write inserted, puts every binding and tombstone
 //! back, removes the sidecar version the write appended
-//! ([`super::row_version`]) and restores the bitmap entries. A collection
+//! ([`super::row_version`]) and restores the bitmap entries and the text.
+//! A collection
 //! the write created is removed again.
 
 use std::collections::HashMap;
@@ -21,6 +23,7 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::vector_direct_row::VectorIndexKey;
 use crate::engine::vector::collection::VectorWriteMark;
 
+use super::fts_doc::FtsDocUndo;
 use super::row_version::{RowVersionFloor, WrittenRows};
 use super::{UndoEntry, UndoError};
 
@@ -40,6 +43,9 @@ pub(in crate::data::executor) struct VectorWriteUndo {
     pub sidecars: Vec<RowVersionFloor>,
     /// Payload bitmap rows of the named nodes that were live.
     pub payload_rows: Vec<(u32, HashMap<String, Value>)>,
+    /// The full-text footprint of every named surrogate. Empty for a write
+    /// that stores no sidecar, or a collection with no text.
+    pub texts: Vec<FtsDocUndo>,
 }
 
 /// What one vector write names.
@@ -76,6 +82,11 @@ impl CoreLoop {
                 sidecar_rows.push(self.row_version_floor(database_id, tid, collection, key)?);
             }
         }
+        let texts = if sidecars {
+            self.capture_vector_rows_text(database_id, tid, collection, surrogates)?
+        } else {
+            Vec::new()
+        };
         let mut payload_rows = Vec::new();
         if let Some(coll) = coll.filter(|coll| !coll.payload.is_empty()) {
             let named = surrogates
@@ -110,6 +121,7 @@ impl CoreLoop {
             params_absent: !self.vector_params.contains_key(index_key),
             sidecars: sidecar_rows,
             payload_rows,
+            texts,
         })))
     }
 
@@ -127,6 +139,7 @@ impl CoreLoop {
             params_absent,
             sidecars,
             payload_rows,
+            texts,
         } = undo;
         let database_id = index_key.0.as_u64();
 
@@ -201,7 +214,8 @@ impl CoreLoop {
                 collection: &collection,
             },
             &sidecars,
-        )
+        )?;
+        self.apply_undo_vector_rows_text(entry_index, texts)
     }
 }
 
