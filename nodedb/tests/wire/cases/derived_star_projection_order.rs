@@ -36,7 +36,7 @@ async fn derived_star_follows_inner_select_list_without_leaking_unprojected_colu
         )
         .await
         .expect("vector subquery t.*");
-    assert_eq!(vec_cols, vec!["id", "g", "n", "s", "b", "upper"]);
+    assert_eq!(vec_cols, vec!["id", "g", "n", "s", "b", "upper(s)"]);
 
     let vec_ordered_cols = srv
         .query_column_names(
@@ -47,7 +47,7 @@ async fn derived_star_follows_inner_select_list_without_leaking_unprojected_colu
         )
         .await
         .expect("ordered vector subquery t.*");
-    assert_eq!(vec_ordered_cols, vec!["id", "g", "n", "s", "b", "upper"]);
+    assert_eq!(vec_ordered_cols, vec!["id", "g", "n", "s", "b", "upper(s)"]);
 
     // Schemaless derived table with an explicit non-alphabetical SELECT list
     // and an extra unprojected field keeps the inner SELECT order and hides
@@ -69,7 +69,7 @@ async fn derived_star_follows_inner_select_list_without_leaking_unprojected_colu
         )
         .await
         .expect("schemaless subquery t.*");
-    assert_eq!(sl_cols, vec!["id", "g", "n", "s", "b", "upper"]);
+    assert_eq!(sl_cols, vec!["id", "g", "n", "s", "b", "upper(s)"]);
 
     // Joining a vector subquery must not leak `embedding` under `t.*`.
     srv.exec(
