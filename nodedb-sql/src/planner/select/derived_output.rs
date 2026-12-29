@@ -221,8 +221,141 @@ pub(crate) fn rekey_join_output(body: SqlPlan) -> SqlPlan {
             let projection = bare_named(std::mem::take(&mut plan.projection));
             tail(SqlPlan::LateralLoop(plan), projection)
         }
+        // The outer query reads a set operation by the row keys of its
+        // branches, so a join branch takes its output names too.
+        SqlPlan::Union { inputs, distinct } => SqlPlan::Union {
+            inputs: inputs.into_iter().map(rekey_branch).collect(),
+            distinct,
+        },
+        SqlPlan::Intersect { left, right, all } => SqlPlan::Intersect {
+            left: Box::new(rekey_branch(*left)),
+            right: Box::new(rekey_branch(*right)),
+            all,
+        },
+        SqlPlan::Except { left, right, all } => SqlPlan::Except {
+            left: Box::new(rekey_branch(*left)),
+            right: Box::new(rekey_branch(*right)),
+            all,
+        },
         other => other,
     }
+}
+
+/// [`rekey_join_output`] for one branch of a set operation. A branch pairs
+/// its columns by position, so a join that emits two columns of one name
+/// keeps its qualified keys: one bare key holds one of the two values.
+fn rekey_branch(branch: SqlPlan) -> SqlPlan {
+    let projection = match &branch {
+        SqlPlan::Join { projection, .. } => projection,
+        SqlPlan::Subquery {
+            input, projection, ..
+        } => match input.as_ref() {
+            SqlPlan::Join {
+                projection: joined, ..
+            } if projection.is_empty() => joined,
+            _ => projection,
+        },
+        SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })
+        | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. }) => projection,
+        _ => return rekey_join_output(branch),
+    };
+    let mut names = std::collections::HashSet::with_capacity(projection.len());
+    if projection
+        .iter()
+        .filter_map(output_name)
+        .all(|name| names.insert(name))
+    {
+        rekey_join_output(branch)
+    } else {
+        branch
+    }
+}
+
+/// The bare name `item` emits. `None` for a star.
+fn output_name(item: &Projection) -> Option<&str> {
+    match item {
+        Projection::Column(qualified) => Some(
+            qualified
+                .rsplit_once('.')
+                .map_or(qualified, |(_, name)| name),
+        ),
+        Projection::Computed { alias, .. } | Projection::CpComputed { alias, .. } => Some(alias),
+        Projection::Star | Projection::QualifiedStar(_) => None,
+    }
+}
+
+/// The body of a CTE or derived table with a star of one join side emitted
+/// under the side's bare column names.
+///
+/// `SELECT y.* FROM x JOIN y ...` keeps each field under `y.column`, while
+/// the outer query reads `column`. The join projects [`bare_side_star`] in
+/// place of the star. A body with a second star, a `*`, or an entry beside
+/// the star that is no plain column keeps its projection.
+pub fn side_star_body(body: &SqlPlan) -> Option<SqlPlan> {
+    let SqlPlan::Join { projection, .. } = body else {
+        return None;
+    };
+    let mut stars = 0;
+    for item in projection {
+        match item {
+            Projection::QualifiedStar(_) => stars += 1,
+            Projection::Column(_)
+            | Projection::Computed {
+                expr: SqlExpr::Column { .. },
+                ..
+            } => {}
+            Projection::Star | Projection::Computed { .. } | Projection::CpComputed { .. } => {
+                return None;
+            }
+        }
+    }
+    if stars != 1 {
+        return None;
+    }
+    let mut body = body.clone();
+    if let SqlPlan::Join { projection, .. } = &mut body {
+        for item in projection {
+            if let Projection::QualifiedStar(side) = item {
+                *item = bare_side_star(side);
+            }
+        }
+    }
+    Some(body)
+}
+
+/// Every field of the join side `side`, under its bare name: the renamed
+/// column `side.* AS *`, which no SELECT list spells.
+fn bare_side_star(side: &str) -> Projection {
+    Projection::Computed {
+        expr: SqlExpr::Column {
+            table: Some(side.to_string()),
+            name: "*".to_string(),
+        },
+        alias: "*".to_string(),
+    }
+}
+
+/// `projection` with each star [`side_star_body`] renamed written back as
+/// the star it stands for, for a reader that expands stars.
+pub fn with_side_stars(projection: &[Projection]) -> std::borrow::Cow<'_, [Projection]> {
+    let side_of = |item: &Projection| match item {
+        Projection::Computed {
+            expr:
+                SqlExpr::Column {
+                    table: Some(side),
+                    name,
+                },
+            alias,
+        } if name == "*" && alias == "*" => Some(side.clone()),
+        _ => None,
+    };
+    if !projection.iter().any(|item| side_of(item).is_some()) {
+        return std::borrow::Cow::Borrowed(projection);
+    }
+    projection
+        .iter()
+        .map(|item| side_of(item).map_or_else(|| item.clone(), Projection::QualifiedStar))
+        .collect()
 }
 
 /// Whether `projection` names an output column beside its stars.

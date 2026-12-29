@@ -244,6 +244,8 @@ pub(super) fn convert_cte(
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<Vec<PhysicalTask>> {
+    let runnable = definitions_by_output_name(definitions, tenant_id, ctx)?;
+    let definitions = runnable.as_deref().unwrap_or(definitions);
     // Inline CTE definitions: replace scans on CTE names with the
     // CTE's actual subquery plan. A definition can read the ones before it,
     // so the last one inlines first: each body brought in can still name an
@@ -253,6 +255,29 @@ pub(super) fn convert_cte(
         resolved = nodedb_sql::planner::cte::inline_cte(&resolved, name, cte_plan);
     }
     convert_one(&resolved, tenant_id, ctx)
+}
+
+/// `definitions` with each star of one join side emitted under bare column
+/// names. `None` when no definition selects such a star.
+fn definitions_by_output_name(
+    definitions: &[(String, SqlPlan)],
+    tenant_id: TenantId,
+    ctx: &ConvertContext,
+) -> crate::Result<Option<Vec<(String, SqlPlan)>>> {
+    if !definitions
+        .iter()
+        .any(|(_, body)| nodedb_sql::planner::select::side_star_body(body).is_some())
+    {
+        return Ok(None);
+    }
+    let stored = super::body::stored_catalog(ctx);
+    let catalog: &dyn nodedb_sql::catalog::SqlCatalog = match &stored {
+        Some(catalog) => catalog,
+        None => &super::output_schema::NoCollectionCatalog,
+    };
+    super::output_schema::cte_types::runnable_definitions(catalog, definitions, ctx.database_id)
+        .map(Some)
+        .map_err(|error| crate::control::planner::plan_error_map::map_plan_error(error, tenant_id))
 }
 
 /// Lower `SqlPlan::Subquery` — relational post-processing over a subquery body

@@ -416,6 +416,7 @@ pub(super) fn schema_from_star_sides(
     sides: &[StarSide],
     emits_computed_aliases: bool,
 ) -> OutputSchema {
+    let projection = &*nodedb_sql::planner::select::with_side_stars(projection);
     let mut columns = Vec::with_capacity(projection.len());
     let mut cp_computed = Vec::new();
     let mut star = StarLayout::default();

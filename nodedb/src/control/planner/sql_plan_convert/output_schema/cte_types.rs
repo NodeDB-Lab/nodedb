@@ -17,6 +17,7 @@ use nodedb_sql::types_expr::SqlDataType;
 use nodedb_types::columnar::{FloatWidth, IntWidth};
 
 use crate::control::server::response_shape::schema::OutputSchema;
+use crate::control::server::response_shape::star_layout::StarReach;
 use crate::control::server::response_shape::types::DdlColType;
 
 use super::build::build_output_schema;
@@ -76,6 +77,8 @@ pub(super) struct CteTypesCatalog<'a> {
     relations: Vec<(String, CollectionInfo)>,
     /// Each definition's body output schema, by definition name.
     bodies: Vec<(String, OutputSchema)>,
+    /// Each definition's body as it runs, by definition name.
+    plans: Vec<(String, SqlPlan)>,
 }
 
 impl<'a> CteTypesCatalog<'a> {
@@ -93,11 +96,17 @@ impl<'a> CteTypesCatalog<'a> {
             inner,
             relations: Vec::with_capacity(definitions.len()),
             bodies: Vec::with_capacity(definitions.len()),
+            plans: Vec::with_capacity(definitions.len()),
         };
         for (name, body) in definitions {
             let schema =
                 build_output_schema(std::slice::from_ref(body), &overlay, database_id, None)?;
             let schema = overlay.read_through(body, schema);
+            let (plan, schema) = match bare_side_star(body, &schema) {
+                Some((plan, schema)) => (plan, schema),
+                None => (body.clone(), schema),
+            };
+            overlay.plans.push((name.clone(), plan));
             overlay
                 .relations
                 .push((name.clone(), relation_from_schema(name, &schema)));
@@ -155,6 +164,40 @@ impl<'a> CteTypesCatalog<'a> {
         }
         schema
     }
+}
+
+/// The definitions of a `WITH` or derived table as they run, by name. A body
+/// that selects a star of one join side runs with the side's columns under
+/// their bare names, the names the outer query reads.
+pub(in crate::control::planner::sql_plan_convert) fn runnable_definitions(
+    catalog: &dyn SqlCatalog,
+    definitions: &[(String, SqlPlan)],
+    database_id: nodedb_types::DatabaseId,
+) -> Result<Vec<(String, SqlPlan)>, SqlError> {
+    Ok(CteTypesCatalog::build(catalog, definitions, database_id)?.plans)
+}
+
+/// `body` and its `schema` with the star of one join side read by bare
+/// column names. `None` when `body` holds no such star, or when two of its
+/// output columns share a name and one bare key cannot hold both.
+fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, OutputSchema)> {
+    let plan = nodedb_sql::planner::select::side_star_body(body)?;
+    let mut names = std::collections::HashSet::with_capacity(schema.columns.len());
+    if !schema
+        .columns
+        .iter()
+        .all(|column| names.insert(column.display_name.as_str()))
+    {
+        return None;
+    }
+    let mut schema = schema.clone();
+    for column in &mut schema.columns {
+        column.lookup_key = column.display_name.clone();
+    }
+    for span in &mut schema.star.spans {
+        span.reach = StarReach::WholeRow;
+    }
+    Some((plan, schema))
 }
 
 impl SqlCatalog for CteTypesCatalog<'_> {

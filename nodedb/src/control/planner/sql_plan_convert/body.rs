@@ -162,6 +162,23 @@ struct BranchShapes {
     computed: Vec<Vec<u8>>,
 }
 
+/// The stored catalog, read through the converter's credentials. `None` for a
+/// converter that holds none.
+pub(super) fn stored_catalog(
+    ctx: &ConvertContext,
+) -> Option<crate::control::planner::catalog_adapter::OriginCatalog> {
+    ctx.credentials.as_ref().map(|credentials| {
+        crate::control::planner::catalog_adapter::OriginCatalog::new(
+            std::sync::Arc::clone(credentials),
+            ctx.array_catalog.clone().unwrap_or_default(),
+            ctx.tenant_id.as_u64(),
+            ctx.database_id,
+            ctx.retention_registry.clone(),
+        )
+        .describing()
+    })
+}
+
 /// Each branch's column positions and Control-Plane computed columns, in
 /// branch order. Branches whose declared column counts differ are refused
 /// with SQL's arity error.
@@ -180,16 +197,7 @@ fn branch_shapes<'a>(
     ctx: &ConvertContext,
 ) -> crate::Result<BranchShapes> {
     let map = |error| crate::control::planner::plan_error_map::map_plan_error(error, tenant_id);
-    let stored = ctx.credentials.as_ref().map(|credentials| {
-        crate::control::planner::catalog_adapter::OriginCatalog::new(
-            std::sync::Arc::clone(credentials),
-            ctx.array_catalog.clone().unwrap_or_default(),
-            ctx.tenant_id.as_u64(),
-            ctx.database_id,
-            ctx.retention_registry.clone(),
-        )
-        .describing()
-    });
+    let stored = stored_catalog(ctx);
     let catalog: &dyn nodedb_sql::catalog::SqlCatalog = match &stored {
         Some(catalog) => catalog,
         None => &NoCollectionCatalog,
