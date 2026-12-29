@@ -335,6 +335,12 @@ fn value_refusals_carry_their_postgres_sqlstate() {
             "42804",
             "Array",
         ),
+        (
+            Value::Array(vec![text("a")]),
+            ColumnType::String,
+            "42804",
+            "Array",
+        ),
         (Value::Integer(1), ColumnType::Bytes, "42804", "Integer(1)"),
         (text("1.2.3"), ColumnType::Decimal(None), "22P02", "'1.2.3'"),
         (

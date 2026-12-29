@@ -75,6 +75,7 @@ pub fn build_collection_type(
         }
         Some("columnar") => {
             reject_reserved_columns(columns)?;
+            reject_unsupported_columnar_array_columns(columns)?;
             Ok((nodedb_types::CollectionType::columnar(), columns.to_vec()))
         }
         Some("timeseries") => {
@@ -215,6 +216,22 @@ fn validate_collection_options(
     Ok(())
 }
 
+/// Reject `<T>[]` array column declarations on columnar collections, where
+/// typed SQL arrays are not supported and would otherwise downgrade to text.
+fn reject_unsupported_columnar_array_columns(columns: &[(String, String)]) -> Result<(), SqlError> {
+    for (name, type_str) in columns {
+        let (bare, _, _, _) = super::type_str::parse_column_type_str_full(type_str);
+        if bare.trim().ends_with("[]") {
+            return Err(SqlError::FeatureNotSupported {
+                detail: format!(
+                    "column '{name}': array column type '{bare}' is not supported on columnar collections"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Reject duplicate column names in a `CREATE COLLECTION` / `CREATE TABLE`
 /// column list regardless of engine. Unquoted names are already folded by the
 /// parser, so exact comparison distinguishes `"A"` from `a`.
@@ -314,6 +331,17 @@ mod tests {
             build_collection_type(Some("columnar"), &input_cols, &[], false, false).unwrap();
         assert!(matches!(ct, nodedb_types::CollectionType::Columnar(_)));
         assert_eq!(schema_cols, input_cols);
+    }
+
+    #[test]
+    fn columnar_rejects_sql_array_column_types() {
+        let array_cols = cols(&[("id", "INT PRIMARY KEY"), ("l", "TEXT[]")]);
+        let err = build_collection_type(Some("columnar"), &array_cols, &[], false, false)
+            .expect_err("TEXT[] on columnar must fail");
+        assert!(
+            matches!(err, SqlError::FeatureNotSupported { ref detail } if detail.contains("TEXT[]")),
+            "expected FeatureNotSupported for TEXT[], got {err:?}"
+        );
     }
 
     #[test]

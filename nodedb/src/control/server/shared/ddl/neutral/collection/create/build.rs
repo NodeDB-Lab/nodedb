@@ -212,7 +212,8 @@ pub async fn build_and_persist(
             variant.default_strict,
         )
         .map_err(|e| match e {
-            nodedb_sql::SqlError::Unsupported { .. } => err("0A000", e.to_string()),
+            nodedb_sql::SqlError::Unsupported { .. }
+            | nodedb_sql::SqlError::FeatureNotSupported { .. } => err("0A000", e.to_string()),
             nodedb_sql::SqlError::DuplicateColumn { .. } => err(
                 nodedb_types::error::sqlstate::DUPLICATE_COLUMN,
                 e.to_string(),

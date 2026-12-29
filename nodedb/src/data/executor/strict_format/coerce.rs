@@ -171,7 +171,10 @@ fn coerce_to_type(val: &Value, col_type: &ColumnType, col_name: &str) -> crate::
             Value::Float(f) => Ok(Value::String(f.to_string())),
             Value::Decimal(d) => Ok(Value::String(d.to_string())),
             Value::Bool(b) => Ok(Value::String(b.to_string())),
-            other => Ok(Value::String(format!("{other:?}"))),
+            Value::DateTime(dt) | Value::NaiveDateTime(dt) => Ok(Value::String(dt.to_iso8601())),
+            Value::Duration(d) => Ok(Value::String(d.to_string())),
+            Value::Geometry(g) => Ok(Value::String(g.to_string())),
+            other => Err(wrong_kind(col_name, other, "STRING")),
         },
         ColumnType::Bytes => match val {
             Value::Bytes(_) => Ok(val.clone()),

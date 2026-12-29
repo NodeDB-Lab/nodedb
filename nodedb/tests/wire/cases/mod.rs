@@ -560,6 +560,7 @@ mod sql_bitemporal_document_visibility;
 mod sql_check_constraints;
 mod sql_check_update_post_image;
 mod sql_collection_drop_index_cleanup;
+mod sql_columnar_array_refusal;
 mod sql_compare_type_errors;
 mod sql_computed_projection_columns;
 mod sql_computed_projection_search_hits;
