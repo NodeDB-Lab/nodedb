@@ -328,7 +328,7 @@ async fn copy_csv_roundtrips_newlines_empty_string_whitespace_and_null() {
         .expect("create src");
     srv.exec(
         "INSERT INTO csv_rt_src (id, body) VALUES \
-         (1, E'a\\nb'), (2, ''), (3, NULL), (4, ' '), (5, 'NULL')",
+         (1, 'a\nb'), (2, ''), (3, NULL), (4, ' '), (5, 'NULL')",
     )
     .await
     .expect("insert rows");
@@ -351,7 +351,7 @@ async fn copy_csv_roundtrips_newlines_empty_string_whitespace_and_null() {
 
     let rows = srv
         .query_text_joined(
-            "SELECT id, body IS NULL, body = '', body = ' ', body = E'a\\nb', body = 'NULL' \
+            "SELECT id, body IS NULL, body = '', body = ' ', body = 'a\nb', body = 'NULL' \
              FROM csv_rt_dst ORDER BY id",
         )
         .await
