@@ -194,8 +194,14 @@ fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, Out
     for column in &mut schema.columns {
         column.lookup_key = column.display_name.clone();
     }
+    // A closed side lists every column, so its star reaches no other row key.
+    let reach = if schema.star.expanded {
+        StarReach::Sides(Vec::new())
+    } else {
+        StarReach::WholeRow
+    };
     for span in &mut schema.star.spans {
-        span.reach = StarReach::WholeRow;
+        span.reach = reach.clone();
     }
     Some((plan, schema))
 }

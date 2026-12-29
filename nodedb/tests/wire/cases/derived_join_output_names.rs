@@ -66,6 +66,10 @@ async fn a_side_star_is_read_by_the_columns_of_that_side() {
                     vec![vec!["8", "1", "pen", "50"]],
                 ),
                 (
+                    format!("SELECT count(*) FROM (SELECT * FROM {inner}) z"),
+                    vec![vec!["2"]],
+                ),
+                (
                     format!(
                         "SELECT q.name, q.m FROM (SELECT y.*, x.name AS m FROM {p} x \
                          JOIN {b} y ON x.id = y.tid) q ORDER BY q.id"
@@ -84,6 +88,27 @@ async fn a_side_star_is_read_by_the_columns_of_that_side() {
                     vec![vec!["ali"]],
                 ),
             ],
+        )
+        .await;
+    }
+}
+
+/// A closed side lists its declared columns and no stored key beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_star_over_a_side_star_lists_the_declared_columns() {
+    let server = TestServer::start().await;
+    for engine in ["document_strict", "columnar", "kv"] {
+        let (p, b) = people_and_books(&server, engine).await;
+        let sql = format!(
+            "SELECT * FROM (SELECT y.* FROM {p} x JOIN {b} y ON x.id = y.tid) q ORDER BY q.id"
+        );
+        check(
+            &server,
+            engine,
+            vec![(
+                sql,
+                vec![vec!["7", "1", "buku", "10"], vec!["8", "1", "pen", "50"]],
+            )],
         )
         .await;
     }
