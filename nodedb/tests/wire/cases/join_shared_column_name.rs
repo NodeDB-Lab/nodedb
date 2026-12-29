@@ -83,6 +83,10 @@ async fn aggregates_and_sort_keys_read_their_own_relation() {
                 vec![vec!["2"], vec!["1"], vec!["3"]],
             ),
             (
+                format!("SELECT x.k AS k, x.id {left} ORDER BY x.k DESC, x.id"),
+                vec![vec!["b", "2"], vec!["b", "3"], vec!["a", "1"]],
+            ),
+            (
                 format!("SELECT x.k AS k {left} ORDER BY x.k DESC, y.n LIMIT 1"),
                 vec![vec!["b"]],
             ),

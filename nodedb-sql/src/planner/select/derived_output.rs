@@ -195,7 +195,13 @@ pub(crate) fn rekey_join_output(body: SqlPlan) -> SqlPlan {
                     SqlPlan::Join { projection, .. }
                     | SqlPlan::LateralTopK(LateralTopKPlan { projection, .. })
                     | SqlPlan::LateralLoop(LateralLoopPlan { projection, .. }) => {
-                        super::post_process::read_evaluated_values(bare_named(projection.clone()))
+                        let named = bare_named(projection.clone());
+                        // A join with a star evaluates none of its entries.
+                        if projection.iter().any(is_star) {
+                            named
+                        } else {
+                            super::post_process::read_evaluated_values(named)
+                        }
                     }
                     _ => Vec::new(),
                 }
@@ -383,11 +389,13 @@ pub fn with_side_stars(projection: &[Projection]) -> std::borrow::Cow<'_, [Proje
         .collect()
 }
 
+fn is_star(item: &Projection) -> bool {
+    matches!(item, Projection::Star | Projection::QualifiedStar(_))
+}
+
 /// Whether `projection` names an output column beside its stars.
 fn holds_named_entry(projection: &[Projection]) -> bool {
-    projection
-        .iter()
-        .any(|p| !matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+    projection.iter().any(|p| !is_star(p))
 }
 
 /// `projection` over the rows of `input`.
