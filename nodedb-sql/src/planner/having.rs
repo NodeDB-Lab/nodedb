@@ -36,9 +36,7 @@ use crate::planner::group_key_bind::{
 use crate::planner::lateral::predicate_walk::holds_subquery;
 use crate::planner::select::select_output_aliases;
 use crate::planner::subquery::{
-    SubqueryJoin,
-    extract::scalar_value_scope,
-    quantified_scalar::{ScalarSubqueries, rewrite_quantified_exprs},
+    SubqueryJoin, extract::scalar_value_scope, quantified_scalar::rewrite_quantified_exprs,
 };
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ColumnNaming, TableScope};
@@ -137,10 +135,11 @@ pub(crate) struct HavingSubqueryInput<'a> {
     pub first_scalar_index: usize,
 }
 
-/// Plan a `HAVING` clause that may hold quantified subqueries (`ANY`/`SOME`/`ALL`).
+/// Plan a `HAVING` clause that may hold quantified (`ANY`/`SOME`/`ALL`) or
+/// scalar subqueries.
 ///
 /// Top-level `AND` conjuncts free of subqueries stay on `Aggregate.having`.
-/// Conjuncts holding quantified subqueries rewrite via
+/// Conjuncts holding a subquery rewrite via
 /// [`crate::planner::subquery::quantified_scalar::rewrite_quantified_exprs`],
 /// validate against group keys/aggregates (`42803`), and return as post-aggregate
 /// joins + filters evaluated over finalized group rows.
@@ -208,7 +207,6 @@ pub(crate) fn plan_having_with_subqueries(
     let (post_joins, qualifiers) = rewrite_quantified_exprs(
         &mut rewritten,
         first_scalar_index,
-        ScalarSubqueries::Leave,
         scope,
         catalog,
         functions,
@@ -216,8 +214,8 @@ pub(crate) fn plan_having_with_subqueries(
     )?;
     if holds_subquery(&rewritten) {
         return Err(SqlError::FeatureNotSupported {
-            detail: "unsupported subquery shape in HAVING clause; quantified subqueries \
-                     (ANY/SOME/ALL) are supported"
+            detail: "unsupported subquery shape in HAVING clause; quantified (ANY/SOME/ALL) and \
+                     scalar subqueries are supported"
                 .into(),
         });
     }
