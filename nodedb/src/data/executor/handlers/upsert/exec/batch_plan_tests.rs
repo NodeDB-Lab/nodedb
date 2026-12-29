@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 use super::*;
 use crate::data::executor::core_loop::tests::make_core_with_dir;
 use nodedb_query::expr::{BinaryOp, SqlExpr};
