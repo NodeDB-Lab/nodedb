@@ -583,15 +583,29 @@ fn a_fold_onto_a_target_over_the_row_limit_aborts_at_its_stage() {
 
 /// The folded target body of the fold fixture: account `a1` at balance 125,
 /// with a note of `note_len` bytes.
-fn folded_target(note_len: usize) -> serde_json::Value {
-    serde_json::json!({"id": "a1", "balance": "125", "note": "x".repeat(note_len)})
+fn folded_target(note_len: usize) -> nodedb_types::Value {
+    target_row(rust_decimal::Decimal::from(125), note_len)
+}
+
+/// The fold fixture's target row. A balance is stored as a decimal.
+fn target_row(balance: rust_decimal::Decimal, note_len: usize) -> nodedb_types::Value {
+    use nodedb_types::Value;
+    Value::Object(
+        [
+            ("id".to_string(), Value::String("a1".into())),
+            ("balance".to_string(), Value::Decimal(balance)),
+            ("note".to_string(), Value::String("x".repeat(note_len))),
+        ]
+        .into(),
+    )
 }
 
 /// The largest image of `doc` as the stage encoder builds it, and as the
 /// install's `apply_point_put` builds it, on the fold fixture's target.
-fn encoder_sizes(core: &CoreLoop, doc: &serde_json::Value) -> (usize, usize) {
+fn encoder_sizes(core: &CoreLoop, doc: &nodedb_types::Value) -> (usize, usize) {
     use crate::data::executor::handlers::transaction::redo_apply::calvin_fold_tests::TARGET;
-    let submitted = crate::data::executor::doc_format::encode_to_msgpack(doc);
+    let submitted =
+        crate::data::executor::doc_format::encode_typed_resolved_body(doc).expect("encode row");
     let canonical =
         crate::data::executor::doc_format::canonicalize_document_for_storage(&submitted);
     let staged = core
@@ -679,15 +693,15 @@ fn a_fold_at_the_row_limit_is_judged_on_the_installs_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
         configure_sum(&mut core);
-        let mut seeded = folded_target(note);
-        seeded["balance"] = serde_json::Value::String("100".into());
+        let seeded = target_row(rust_decimal::Decimal::from(100), note);
         core.sparse
             .put(
                 DatabaseId::DEFAULT.as_u64(),
                 TID,
                 TARGET,
                 &nodedb_types::StorageKey::for_surrogate(Surrogate::new(4242)),
-                &crate::data::executor::doc_format::encode_to_msgpack(&seeded),
+                &crate::data::executor::doc_format::encode_typed_resolved_body(&seeded)
+                    .expect("encode row"),
                 1_000,
             )
             .expect("seed target row");
