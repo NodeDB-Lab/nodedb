@@ -580,9 +580,15 @@ impl TableScope {
             return Ok(());
         }
         if let sqlparser::ast::TableFactor::NestedJoin {
-            table_with_joins, ..
+            table_with_joins,
+            alias,
         } = factor
         {
+            if alias.is_some() {
+                return Err(SqlError::FeatureNotSupported {
+                    detail: "table alias on a parenthesised join is not supported".into(),
+                });
+            }
             self.resolve_table_with_joins(catalog, functions, temporal, table_with_joins, &[])?;
             return Ok(());
         }
@@ -1138,6 +1144,16 @@ mod tests {
         assert!(
             matches!(unaliased, SqlError::Unsupported { ref detail } if detail.contains("alias")),
             "expected Unsupported mentioning alias for unaliased derived table, got {unaliased:?}"
+        );
+
+        let aliased_nested = crate::plan_sql(
+            "SELECT * FROM (a JOIN b ON a.id = b.id) AS j",
+            &EmptyCatalog,
+        )
+        .expect_err("aliased nested join must be refused");
+        assert!(
+            matches!(aliased_nested, SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported for aliased nested join, got {aliased_nested:?}"
         );
     }
 }
