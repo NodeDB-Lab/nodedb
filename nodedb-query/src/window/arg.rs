@@ -54,20 +54,39 @@ pub(super) fn arg_at(values: &ArgValues, pos: usize) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Resolve a constant integer argument — the `LAG`/`LEAD` offset and `NTILE`
-/// bucket count.
+/// Resolve a constant integer argument: the `LAG`/`LEAD` offset and the `NTILE`
+/// bucket count. `None` for a NULL constant, whose result is NULL on every row.
 ///
 /// The planner rejects a non-constant in these positions before the spec ever
-/// reaches the evaluator, so the only way to observe `default` here is an
-/// argument the caller omitted (`LAG(x)` → offset 1).
-pub(super) fn const_usize_arg(spec: &WindowFuncSpec, idx: usize, default: usize) -> usize {
-    spec.args
-        .get(idx)
-        .and_then(|e| match e {
-            SqlExpr::Literal(v) => v.as_f64().map(|n| n as usize),
-            _ => None,
-        })
-        .unwrap_or(default)
+/// reaches the evaluator, so `default` stands for an argument the caller
+/// omitted (`LAG(x)` is offset 1).
+pub(super) fn const_int_arg(spec: &WindowFuncSpec, idx: usize, default: i64) -> Option<i64> {
+    match spec.args.get(idx) {
+        Some(SqlExpr::Literal(Value::Null)) => None,
+        Some(SqlExpr::Literal(Value::Integer(n))) => Some(*n),
+        Some(SqlExpr::Literal(value)) => Some(value.as_f64().map_or(default, |n| n as i64)),
+        _ => Some(default),
+    }
+}
+
+/// The partition position `delta` rows after `pos`, or `None` outside the
+/// partition of `len` rows. A negative `delta` counts back.
+pub(super) fn position_at(pos: usize, delta: i64, len: usize) -> Option<usize> {
+    let target = i64::try_from(pos).ok()?.checked_add(delta)?;
+    usize::try_from(target).ok().filter(|target| *target < len)
+}
+
+/// The `NTILE` bucket count. `None` for NULL. A count below 1 is refused.
+pub(super) fn ntile_count(spec: &WindowFuncSpec) -> Result<Option<usize>, EvalError> {
+    match const_int_arg(spec, 0, 1) {
+        None => Ok(None),
+        Some(n) if n > 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+        Some(_) => Err(EvalError::ArgumentValue {
+            function: "ntile",
+            position: 1,
+            reason: "argument of ntile must be greater than zero".into(),
+        }),
+    }
 }
 
 /// Parse the 1-based position argument of `nth_value(expr, n)`.

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
-use super::arg::parse_nth_position;
+use super::arg::{const_int_arg, ntile_count, parse_nth_position, position_at};
 use super::ranking::ntile_bucket;
 use super::spec::WindowFuncSpec;
 use super::value_agg::apply_v_aggregate;
@@ -189,16 +189,6 @@ fn row_to_obj(row: &[Value], column_index: &HashMap<String, usize>) -> Value {
     Value::Object(map)
 }
 
-fn usize_arg(spec: &WindowFuncSpec, idx: usize, default: usize) -> usize {
-    spec.args
-        .get(idx)
-        .and_then(|e| match e {
-            SqlExpr::Literal(v) => v.as_f64().map(|n| n as usize),
-            _ => None,
-        })
-        .unwrap_or(default)
-}
-
 fn default_arg_value(spec: &WindowFuncSpec, idx: usize) -> Value {
     spec.args
         .get(idx)
@@ -301,14 +291,12 @@ fn apply_v_ntile(
     spec: &WindowFuncSpec,
     write_col: usize,
 ) -> Result<(), WindowError> {
-    let n = usize_arg(spec, 0, 1).max(1);
-    let total = indices.len();
-    if total == 0 {
-        return Ok(());
-    }
+    let count = ntile_count(spec)?;
     for (pos, &i) in indices.iter().enumerate() {
-        let bucket = ntile_bucket(pos, total, n);
-        set_cell(rows, i, write_col, Value::Integer(bucket as i64));
+        let bucket = count.map_or(Value::Null, |n| {
+            Value::Integer(ntile_bucket(pos, indices.len(), n) as i64)
+        });
+        set_cell(rows, i, write_col, bucket);
     }
     Ok(())
 }
@@ -412,17 +400,9 @@ fn apply_v_lag(
     spec: &WindowFuncSpec,
     write_col: usize,
 ) -> Result<(), WindowError> {
-    let offset = usize_arg(spec, 1, 1);
-    let default = default_arg_value(spec, 2);
     let values = collect_arg_values(rows, indices, column_index, crs, spec)?;
-    for (pos, &i) in indices.iter().enumerate() {
-        let val = if pos >= offset {
-            values[pos - offset].clone()
-        } else {
-            default.clone()
-        };
-        set_cell(rows, i, write_col, val);
-    }
+    let back = const_int_arg(spec, 1, 1).map(i64::saturating_neg);
+    write_v_offset_rows(rows, indices, spec, &values, back, write_col);
     Ok(())
 }
 
@@ -434,18 +414,33 @@ fn apply_v_lead(
     spec: &WindowFuncSpec,
     write_col: usize,
 ) -> Result<(), WindowError> {
-    let offset = usize_arg(spec, 1, 1);
-    let default = default_arg_value(spec, 2);
     let values = collect_arg_values(rows, indices, column_index, crs, spec)?;
-    for (pos, &i) in indices.iter().enumerate() {
-        let val = if pos + offset < indices.len() {
-            values[pos + offset].clone()
-        } else {
-            default.clone()
-        };
-        set_cell(rows, i, write_col, val);
-    }
+    let ahead = const_int_arg(spec, 1, 1);
+    write_v_offset_rows(rows, indices, spec, &values, ahead, write_col);
     Ok(())
+}
+
+/// Give each row the argument value `delta` rows after it, or the default
+/// outside the partition. A NULL `delta` gives NULL.
+fn write_v_offset_rows(
+    rows: &mut [Vec<Value>],
+    indices: &[usize],
+    spec: &WindowFuncSpec,
+    values: &[Value],
+    delta: Option<i64>,
+    write_col: usize,
+) {
+    let default = default_arg_value(spec, 2);
+    for (pos, &i) in indices.iter().enumerate() {
+        let value = match delta {
+            None => Value::Null,
+            Some(delta) => position_at(pos, delta, indices.len())
+                .and_then(|target| values.get(target))
+                .unwrap_or(&default)
+                .clone(),
+        };
+        set_cell(rows, i, write_col, value);
+    }
 }
 
 #[cfg(test)]

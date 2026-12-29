@@ -40,13 +40,18 @@ pub(super) fn eval_catalog_constant(
     if super::session_substitute::resolve_session_expr(&mut resolved, &session, &crs) {
         catalog.mark_session_dependent();
     }
-    Ok(crate::planner::const_fold::fold_constant_scoped(
+    if let Some(value) = crate::planner::const_fold::fold_constant_scoped(
         &resolved,
         functions,
         FoldScope::Once,
         &crs,
-    )?
-    .unwrap_or(SqlValue::Null))
+    )? {
+        return Ok(value);
+    }
+    // No row evaluates the rest later. A form the row evaluator does not hold
+    // is refused here, never answered as NULL.
+    crate::query_expr::convert_sql_expr(&resolved)?;
+    Ok(SqlValue::Null)
 }
 
 /// Route `nextval` / `currval` / `setval` to the catalog's sequence state.

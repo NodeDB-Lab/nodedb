@@ -6,8 +6,7 @@
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
-use crate::expr::SqlExpr;
-
+use super::arg::ntile_count;
 use super::helpers::{order_keys_equal, set_window_col};
 use super::spec::WindowFuncSpec;
 
@@ -66,27 +65,19 @@ pub(super) fn apply_dense_rank(
     Ok(())
 }
 
-pub(super) fn apply_ntile(rows: &mut [(String, Value)], indices: &[usize], spec: &WindowFuncSpec) {
-    let n = spec
-        .args
-        .first()
-        .and_then(|e| {
-            if let SqlExpr::Literal(v) = e {
-                v.as_f64().map(|x| x as usize)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(1)
-        .max(1);
-    let total = indices.len();
-    if total == 0 {
-        return;
+pub(super) fn apply_ntile(
+    rows: &mut [(String, Value)],
+    indices: &[usize],
+    spec: &WindowFuncSpec,
+) -> Result<(), crate::expr::EvalError> {
+    let count = ntile_count(spec)?;
+    for (pos, &i) in indices.iter().enumerate() {
+        let bucket = count.map_or(Value::Null, |n| {
+            count_value(ntile_bucket(pos, indices.len(), n))
+        });
+        set_window_col(&mut rows[i].1, &spec.alias, bucket);
     }
-    for pos in 0..total {
-        let bucket = ntile_bucket(pos, total, n);
-        set_window_col(&mut rows[indices[pos]].1, &spec.alias, count_value(bucket));
-    }
+    Ok(())
 }
 
 /// The 1-based bucket of the row at `pos` among `total` rows split into `n`
