@@ -54,6 +54,7 @@ pub(super) fn add_kv_column(
     coll: StoredCollection,
     mut config: nodedb_types::KvConfig,
     column: ColumnDef,
+    declared_type: &str,
 ) -> Result<StoredCollection, DdlError> {
     // The primary key column is the hash key every stored entry is filed
     // under. A second key column leaves no entry addressable by it.
@@ -67,6 +68,7 @@ pub(super) fn add_kv_column(
             ),
         ));
     }
+    let column_name = column.name.clone();
     append_versioned(&mut config.schema, column)?;
     // CREATE records the whole config in `timeseries_config`.
     let config_json = sonic_rs::to_string(&config).map_err(|e| {
@@ -78,6 +80,7 @@ pub(super) fn add_kv_column(
     let mut updated = coll;
     updated.collection_type = nodedb_types::CollectionType::KeyValue(config);
     updated.timeseries_config = Some(config_json);
+    add_field(&mut updated, &column_name, declared_type);
     Ok(updated)
 }
 

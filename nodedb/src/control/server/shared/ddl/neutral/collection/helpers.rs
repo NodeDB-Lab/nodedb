@@ -9,16 +9,44 @@ use nodedb_sql::ddl_ast::collection_type::{
     parse_generated_clause,
 };
 
+/// Split a leading column identifier (bare word or `"..."` with doubled `""`
+/// escapes) from the remainder of a column definition.
+pub(crate) fn split_leading_identifier(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'"' {
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                let raw_name = &trimmed[..=i];
+                let rest = trimmed[i + 1..].trim_start();
+                return Some((raw_name, rest));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    Some((&trimmed[..end], trimmed[end..].trim_start()))
+}
+
 /// Parse a single column definition: `name TYPE [NOT NULL] [PRIMARY KEY] [DEFAULT expr]`
 pub(crate) fn parse_origin_column_def(s: &str) -> crate::Result<nodedb_types::columnar::ColumnDef> {
     use nodedb_types::columnar::{ColumnDef, ColumnModifier, ColumnType};
 
     let s = s.trim();
-    let mut parts = s.split_whitespace();
-    let first = parts.next().ok_or_else(|| crate::Error::BadRequest {
-        detail: format!("column definition requires name and type, got: '{s}'"),
-    })?;
-    if parts.next().is_none() {
+    let (first, after_name) =
+        split_leading_identifier(s).ok_or_else(|| crate::Error::BadRequest {
+            detail: format!("column definition requires name and type, got: '{s}'"),
+        })?;
+    if after_name.is_empty() {
         return Err(crate::Error::BadRequest {
             detail: format!("column definition requires name and type, got: '{s}'"),
         });
@@ -29,8 +57,6 @@ pub(crate) fn parse_origin_column_def(s: &str) -> crate::Result<nodedb_types::co
             detail: error.to_string(),
         }
     })?;
-
-    let after_name = s[first.len()..].trim_start();
 
     // Find the type string (may span tokens for VECTOR(dim) or TIMESTAMP WITH TIME ZONE).
     let type_end = [

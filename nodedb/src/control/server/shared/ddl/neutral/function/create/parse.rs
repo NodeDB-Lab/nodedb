@@ -37,9 +37,8 @@ pub fn parse_create_function(sql: &str) -> Result<ParsedCreateFunction, DdlError
 
     let (volatility, body_part) = extract_volatility_and_body(&header.rest)?;
 
-    let trimmed = body_part.trim().trim_end_matches(';').trim();
-    let unwrapped = strip_dollar_quotes(trimmed).trim();
-    let body_sql = unwrapped.to_string();
+    let trimmed = strip_trailing_language_sql(body_part.trim().trim_end_matches(';').trim());
+    let body_sql = unwrap_function_body(trimmed);
     if body_sql.is_empty() {
         return Err(DdlError::new("42601", "function body is empty"));
     }
@@ -132,6 +131,84 @@ fn extract_volatility_and_body(s: &str) -> Result<(FunctionVolatility, &str), Dd
     }
 
     Err(DdlError::new("42601", "expected AS <body>"))
+}
+
+/// Strip optional trailing `LANGUAGE SQL` after a quoted or dollar-quoted
+/// function body (PostgreSQL allows `AS $$...$$ LANGUAGE SQL`).
+fn strip_trailing_language_sql(s: &str) -> &str {
+    let trimmed = s.trim_end();
+    let Some(sql_start) = trimmed.len().checked_sub(3) else {
+        return trimmed;
+    };
+    if !trimmed
+        .get(sql_start..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case("SQL"))
+    {
+        return trimmed;
+    }
+    let Some(before_sql) = trimmed.get(..sql_start).map(str::trim_end) else {
+        return trimmed;
+    };
+    let Some(lang_start) = before_sql.len().checked_sub(8) else {
+        return trimmed;
+    };
+    if !before_sql
+        .get(lang_start..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case("LANGUAGE"))
+    {
+        return trimmed;
+    }
+    let Some(before_lang) = before_sql.get(..lang_start).map(str::trim_end) else {
+        return trimmed;
+    };
+    if before_lang.ends_with('$') || before_lang.ends_with('\'') {
+        before_lang
+    } else {
+        trimmed
+    }
+}
+
+/// Unwrap outer dollar quotes (`$$...$$` / `$tag$...$tag$`) or a single
+/// balanced single-quoted SQL body (`'...'` with `''` unescape). Dollar-quoted
+/// inner literals like `$$'hello'$$` keep their inner single quotes intact.
+fn unwrap_function_body(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.starts_with('$') {
+        return strip_dollar_quotes(trimmed).trim().to_string();
+    }
+    if let Some(unquoted) = strip_single_quotes(trimmed) {
+        return unquoted.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// If `s` is a single balanced `'...'` string literal spanning the full slice,
+/// return its unescaped content (`''` -> `'`).
+fn strip_single_quotes(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes.first() != Some(&b'\'') || bytes.last() != Some(&b'\'') {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes.len() - 2);
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                out.push('\'');
+                i += 2;
+                continue;
+            }
+            return if i + 1 == bytes.len() {
+                Some(out)
+            } else {
+                None
+            };
+        }
+        let ch = s[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
 }
 
 /// Strip matching outer PostgreSQL dollar quotes (`$$...$$` or `$tag$...$tag$`).

@@ -149,3 +149,31 @@ fn parses_language_sql_dollar_quotes_begin_without_as_and_decimal() {
     assert_eq!(parsed_no_as.return_type, "INT");
     assert_eq!(parsed_no_as.body_sql, "BEGIN RETURN x * 2; END");
 }
+
+#[test]
+fn parses_single_quoted_body_and_trailing_language_sql() {
+    let single =
+        parse_create_function("CREATE FUNCTION f1(x BIGINT) RETURNS BIGINT AS 'SELECT x + 1'")
+            .unwrap();
+    assert_eq!(single.body_sql, "SELECT x + 1");
+
+    let with_lang = parse_create_function(
+        "CREATE FUNCTION f2(x BIGINT) RETURNS BIGINT LANGUAGE SQL AS 'SELECT x + 1'",
+    )
+    .unwrap();
+    assert_eq!(with_lang.body_sql, "SELECT x + 1");
+
+    let trailing = parse_create_function(
+        "CREATE FUNCTION f6(x BIGINT) RETURNS BIGINT AS $$SELECT x + 1$$ LANGUAGE SQL",
+    )
+    .unwrap();
+    assert_eq!(trailing.body_sql, "SELECT x + 1");
+
+    let dollar_text =
+        parse_create_function("CREATE FUNCTION greet() RETURNS TEXT AS $$'hello'$$").unwrap();
+    assert_eq!(dollar_text.body_sql, "'hello'");
+
+    let escaped =
+        parse_create_function("CREATE FUNCTION esc() RETURNS TEXT AS 'SELECT ''hi'''").unwrap();
+    assert_eq!(escaped.body_sql, "SELECT 'hi'");
+}

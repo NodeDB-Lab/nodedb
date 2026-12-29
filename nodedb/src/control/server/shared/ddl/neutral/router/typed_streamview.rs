@@ -128,8 +128,16 @@ pub(super) async fn try_typed(
                     rows_affected: None,
                 }]));
             }
-            let parts: Vec<&str> = sql.split_whitespace().collect();
-            Some(consumer_group::drop_consumer_group(state, identity, database_id, &parts).await)
+            Some(
+                consumer_group::drop_consumer_group(
+                    state,
+                    identity,
+                    database_id,
+                    &group,
+                    &requested_stream,
+                )
+                .await,
+            )
         }
 
         NodedbStatement::StreamView(StreamViewStmt::CreateMaterializedView {
