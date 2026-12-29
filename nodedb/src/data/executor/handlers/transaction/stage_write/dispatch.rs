@@ -180,15 +180,6 @@ impl CoreLoop {
                 expected_version,
                 ..
             } => {
-                if expected_version.is_some() {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Unsupported {
-                            detail: "PointPutIfVersion is not supported inside an explicit transaction block"
-                                .into(),
-                        },
-                    );
-                }
                 let ctx = StageCtx::new(
                     task,
                     tid,
@@ -201,7 +192,26 @@ impl CoreLoop {
                     &ctx,
                     StageReturning::of(returning, rls_filters),
                     StagedImage::After,
-                    |core, ctx| core.stage_point_put(ctx, value, rls_write_check, *valid_time),
+                    |core, ctx| {
+                        if let Some(expected_version) = expected_version {
+                            core.stage_point_put_if_version(
+                                crate::data::executor::handlers::control::calvin_overlay_cas::PointPutIfVersionParams {
+                                    task,
+                                    tid,
+                                    txn_id,
+                                    collection: collection.as_str(),
+                                    document_id: document_id.as_str(),
+                                    value,
+                                    surrogate: *surrogate,
+                                    rls_write_check,
+                                    valid_time: *valid_time,
+                                    expected_version: *expected_version,
+                                },
+                            )
+                        } else {
+                            core.stage_point_put(ctx, value, rls_write_check, *valid_time)
+                        }
+                    },
                 )
             }
             DocumentOp::PointDelete {

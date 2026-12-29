@@ -39,14 +39,16 @@ pub(crate) fn read_key_of(plan: &PhysicalPlan, found: bool) -> ReadKey {
 
 fn document_read_key(op: &DocumentOp, found: bool) -> ReadKey {
     match op {
-        DocumentOp::PointGet { surrogate, .. } => match surrogate {
-            Some(surrogate) if found => ReadKey::Point {
-                repr: ReadPoint::Surrogate(surrogate.as_u32()),
-            },
-            // A miss, or a read with no bound surrogate, observes the
-            // predicate: a later insert of the key must still conflict.
-            Some(_) | None => ReadKey::Predicate,
-        },
+        DocumentOp::PointGet { surrogate, .. } | DocumentOp::PointUpdate { surrogate, .. } => {
+            match surrogate {
+                Some(surrogate) if found => ReadKey::Point {
+                    repr: ReadPoint::Surrogate(surrogate.as_u32()),
+                },
+                // A miss, or a read with no bound surrogate, observes the
+                // predicate: a later insert of the key must still conflict.
+                Some(_) | None => ReadKey::Predicate,
+            }
+        }
         // A secondary-index read returns rows whose unindexed columns are not
         // reflected in the versioned index entry, so validating only the
         // indexed value or range misses concurrent updates to other columns
@@ -58,7 +60,6 @@ fn document_read_key(op: &DocumentOp, found: bool) -> ReadKey {
         | DocumentOp::PointPut { .. }
         | DocumentOp::PointInsert { .. }
         | DocumentOp::PointDelete { .. }
-        | DocumentOp::PointUpdate { .. }
         | DocumentOp::Scan { .. }
         | DocumentOp::BatchInsert { .. }
         | DocumentOp::Register { .. }

@@ -21,11 +21,10 @@ use crate::data::executor::handlers::transaction::resolve::check_calvin_resolvab
 use crate::data::executor::handlers::transaction::stage_write::{
     StageBalanceDeltaParams, StageBatchInsertParams, StageCtx, StageTimeseriesInsertParams,
 };
-use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
 
-use super::calvin_txn_id::calvin_synthetic_txn_id;
+use super::calvin_overlay_cas::{affected_reply, staged_affected};
 
 impl CoreLoop {
     /// Stage one Calvin write plan into the transaction overlay under the
@@ -98,24 +97,32 @@ impl CoreLoop {
                 expected_version,
                 ..
             }) => {
-                if expected_version.is_some() {
-                    return Self::stage_result(&self.response_error(
-                        task,
-                        ErrorCode::Unsupported {
-                            detail: "PointPutIfVersion is not supported inside Calvin overlay staging"
-                                .into(),
+                let resp = if let Some(expected_version) = expected_version {
+                    self.stage_point_put_if_version(
+                        super::calvin_overlay_cas::PointPutIfVersionParams {
+                            task,
+                            tid,
+                            txn_id,
+                            collection: collection.as_str(),
+                            document_id: document_id.as_str(),
+                            value,
+                            surrogate: *surrogate,
+                            rls_write_check,
+                            valid_time: *valid_time,
+                            expected_version: *expected_version,
                         },
-                    ));
-                }
-                let ctx = StageCtx::new(
-                    task,
-                    tid,
-                    txn_id,
-                    collection.as_str(),
-                    RowIdentity::from_user_key(document_id.as_str()),
-                    *surrogate,
-                );
-                let resp = self.stage_point_put(&ctx, value, rls_write_check, *valid_time);
+                    )
+                } else {
+                    let ctx = StageCtx::new(
+                        task,
+                        tid,
+                        txn_id,
+                        collection.as_str(),
+                        RowIdentity::from_user_key(document_id.as_str()),
+                        *surrogate,
+                    );
+                    self.stage_point_put(&ctx, value, rls_write_check, *valid_time)
+                };
                 Self::stage_result(&resp)
             }
 
@@ -465,48 +472,4 @@ impl CoreLoop {
         }
         Ok(resp.payload.as_bytes().to_vec())
     }
-
-    /// Discard the synthetic-`TxnId` overlay entries staged for
-    /// `(epoch, position, vshard)`, if any -- `txn_overlays` (Document /
-    /// KV), `graph_txn_overlays` (GRAPH edge/label ops route into their
-    /// own parallel overlay, same as a session transaction's
-    /// `execute_stage_graph`), and `array_txn_overlays` (ARRAY cell ops,
-    /// same as `execute_stage_array`). Called from both
-    /// [`CoreLoop::install_calvin_redo`] and [`CoreLoop::execute_calvin_drop`]
-    /// so neither overlay outlives the `commit_pending` entry it shadows.
-    /// Idempotent: a missing key (already removed, or the id derivation
-    /// itself failing) is a no-op — the same shape as the `commit_pending`
-    /// removal it accompanies.
-    ///
-    /// Runs the same teardown as `MetaOp::DropTxnOverlay`
-    /// (`drop_overlay_entry`), so the `active_txn_overlays` gauge stays exact.
-    /// A spill directory the teardown cannot remove is returned.
-    pub(in crate::data::executor) fn drop_calvin_synthetic_overlay(
-        &mut self,
-        epoch: u64,
-        position: u32,
-        vshard: u32,
-    ) -> crate::Result<()> {
-        if let Ok(synthetic_txn_id) = calvin_synthetic_txn_id(epoch, position, vshard) {
-            // The shared teardown also drops a columnar engine staging
-            // auto-created that the install left empty.
-            self.drop_overlay_entry(synthetic_txn_id)?;
-        }
-        Ok(())
-    }
-}
-
-/// The `{"affected": n}` reply of a Calvin bulk stage.
-fn affected_reply(affected: usize) -> crate::Result<Vec<u8>> {
-    response_codec::encode_count("affected", affected)
-}
-
-/// The row count a staged point write replied with.
-fn staged_affected(payload: &[u8]) -> Result<usize, ErrorCode> {
-    nodedb_query::msgpack_scan::extract_field(payload, 0, "affected")
-        .and_then(|(start, _)| nodedb_query::msgpack_scan::reader::read_i64(payload, start))
-        .and_then(|count| usize::try_from(count).ok())
-        .ok_or_else(|| ErrorCode::Internal {
-            detail: "a staged vector row replied without an affected count".into(),
-        })
 }
