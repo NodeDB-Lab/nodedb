@@ -516,6 +516,7 @@ mod sql_alter_after_drop;
 mod sql_alter_column_dependents;
 mod sql_analyze_all;
 mod sql_arithmetic_overflow;
+mod sql_array_concat_null_scalar;
 mod sql_backup_calvin_cut;
 mod sql_backup_consistent_cut;
 mod sql_backup_database_cut;
