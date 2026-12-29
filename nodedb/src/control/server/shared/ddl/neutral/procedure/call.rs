@@ -19,17 +19,22 @@ use crate::control::server::shared::ddl::sql_parse::{
     parse_constant_sql_value_with_session, parse_ident_token,
 };
 use crate::control::server::shared::ddl::sql_split::split_values;
+use crate::control::server::shared::session::{DmlTxnCtx, TransactionState};
 use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::parens::find_matching_paren;
 
-/// Handle `CALL <procedure>(arg1, arg2, ...)`
+/// Handle `CALL <procedure>(arg1, arg2, ...)`.
+///
+/// Inside a transaction block the body joins the block: its writes commit and
+/// roll back with it. Outside one the body runs in its own transaction.
 pub async fn call_procedure(
     state: &SharedState,
     identity: &AuthenticatedIdentity,
     database_id: crate::types::DatabaseId,
     sql: &str,
+    txn_ctx: &DmlTxnCtx<'_>,
     read_only: bool,
 ) -> Result<Vec<DdlResult>, DdlError> {
     let (name, args) = parse_call(sql)?;
@@ -108,10 +113,11 @@ pub async fn call_procedure(
         .map_err(|e| DdlError::new("42601", format!("procedure body parse error: {e}")))?;
 
     // Execute with fuel metering and timeout. Every statement stages into a
-    // transaction that COMMIT, ROLLBACK and the block's end resolve.
+    // transaction: the client's open block, or one of its own that COMMIT,
+    // ROLLBACK and the body's end resolve.
     let mut budget = ExecutionBudget::new(proc.max_iterations, proc.timeout_secs)
         .map_err(|e| DdlError::from_error(&e))?;
-    let executor = StatementExecutor::with_source_in_database(
+    let mut executor = StatementExecutor::with_source_in_database(
         state,
         identity.clone(),
         tenant_id,
@@ -120,6 +126,9 @@ pub async fn call_procedure(
         crate::event::EventSource::User,
     )
     .with_read_only(read_only);
+    if txn_ctx.sessions.transaction_state(txn_ctx.session_id) == TransactionState::InBlock {
+        executor = executor.joined_into(txn_ctx);
+    }
 
     // Every error keeps its own SQLSTATE and code. A `RAISE EXCEPTION`
     // carries `P0001` from its statement.
@@ -128,7 +137,7 @@ pub async fn call_procedure(
         .await
         .map_err(|e| DdlError::from_error(&e))?;
     // A procedure runs with no cross-shard origin, so it holds no cross-node
-    // write, and its `PUBLISH TO` messages committed in its redo record.
+    // write. Its `PUBLISH TO` messages commit in its transaction's redo record.
 
     // Check for OUT parameter values.
     let out_params: Vec<_> = proc

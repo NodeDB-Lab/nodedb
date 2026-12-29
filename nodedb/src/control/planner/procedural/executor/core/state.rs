@@ -70,9 +70,9 @@ pub struct StatementExecutor<'a> {
     /// addresses. Its commit records the key in the same redo record as that
     /// vShard's writes.
     pub(super) applied_key: Option<(CrossShardAppliedKey, u32)>,
-    /// The triggering statement's transaction, for a BEFORE, INSTEAD OF or
-    /// SYNC AFTER body. The body's writes stage into it and commit with the
-    /// statement.
+    /// The transaction this body joins: the triggering statement's for a
+    /// BEFORE, INSTEAD OF or SYNC AFTER body, the open block's for a procedure
+    /// called inside one. The body's writes stage into it and commit with it.
     pub(super) joined: Option<&'a DmlTxnCtx<'a>>,
     /// Enforce read-only transaction checks (`25006`) on statements executed
     /// inside this procedural executor.
@@ -183,8 +183,8 @@ impl<'a> StatementExecutor<'a> {
         self
     }
 
-    /// Join the triggering statement's transaction `ctx`: the body's writes
-    /// stage into it, and the statement's COMMIT commits them.
+    /// Join the open transaction `ctx`: the body's writes stage into it, and
+    /// its COMMIT commits them.
     pub fn joined_into(mut self, ctx: &'a DmlTxnCtx<'a>) -> Self {
         self.joined = Some(ctx);
         self

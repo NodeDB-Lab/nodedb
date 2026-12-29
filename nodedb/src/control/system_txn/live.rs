@@ -56,7 +56,7 @@ pub struct OpenSystemTxn<'s> {
 pub(super) enum TxnSession<'s> {
     /// A private session the transaction owns. COMMIT commits it.
     Owned(SystemTxnScope),
-    /// The triggering statement's session. The body stages into its
+    /// The session of the statement or block a body joins. The body stages into its
     /// transaction behind `savepoint`: success releases the savepoint, failure
     /// rolls back to it. The statement's COMMIT commits the body's writes.
     Joined {
@@ -252,7 +252,7 @@ impl<'s> OpenSystemTxn<'s> {
             Err(error) => return Err(staging_error(error)),
         }
 
-        retain_buffered_leases(scope, buffered_before, lease_scope)
+        retain_buffered_leases(scope, buffered_before, lease_scope, event_source)
     }
 
     /// Hold `publishes` for the transaction's COMMIT, which writes them into
@@ -372,11 +372,13 @@ impl<'s> OpenSystemTxn<'s> {
 }
 
 /// Retain `lease_scope` on tasks buffered since `buffered_before`, and mark
-/// joined-body tasks so they commit under `Trigger` on the Calvin path.
+/// the tasks of a joined trigger body so they commit under `Trigger` on the
+/// Calvin path.
 fn retain_buffered_leases(
     scope: &TxnSession<'_>,
     buffered_before: usize,
     lease_scope: &Arc<QueryLeaseScope>,
+    event_source: EventSource,
 ) -> crate::Result<()> {
     let sessions = scope.sessions();
     let session_id = scope.session_id();
@@ -391,7 +393,7 @@ fn retain_buffered_leases(
             detail: "retaining descriptor leases for a system transaction failed".into(),
         });
     }
-    if matches!(scope, TxnSession::Joined { .. }) {
+    if event_source == EventSource::Trigger && matches!(scope, TxnSession::Joined { .. }) {
         sessions.mark_body_tasks_since(session_id, buffered_before);
     }
     Ok(())

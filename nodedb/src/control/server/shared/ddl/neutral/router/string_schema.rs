@@ -4,6 +4,7 @@
 //! permission trees, period locks, and typeguards.
 
 use crate::control::security::identity::AuthenticatedIdentity;
+use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::state::SharedState;
 use crate::types::DatabaseId;
 
@@ -131,6 +132,7 @@ pub(super) async fn try_string(
     sql: &str,
     upper: &str,
     database_id: DatabaseId,
+    txn_ctx: &DmlTxnCtx<'_>,
     read_only: bool,
 ) -> Option<Result<Vec<DdlResult>, DdlError>> {
     let arm = classify(sql, upper)?;
@@ -147,11 +149,12 @@ pub(super) async fn try_string(
         }
         Arm::ShowProcedures => procedure::show_procedures(state, identity, database_id),
         Arm::CallProcedure => {
-            // A body commits in its own system transaction; wait because the catalog
-            // does not track whether a body writes.
+            // The catalog does not track whether a body writes, so every CALL
+            // that commits waits. Inside a block the COMMIT waits instead.
             let result =
-                procedure::call_procedure(state, identity, database_id, sql, read_only).await;
-            sync_wait::confirmed(state, database_id, result).await
+                procedure::call_procedure(state, identity, database_id, sql, txn_ctx, read_only)
+                    .await;
+            sync_wait::confirmed_unless_staged(state, database_id, txn_ctx, result).await
         }
         Arm::CreateAggregateFunction => {
             function::create_wasm_aggregate(state, identity, database_id, sql).await

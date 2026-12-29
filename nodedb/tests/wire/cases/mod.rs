@@ -57,6 +57,7 @@ mod bulk_dml_event_emission;
 mod bytea_hex_literals;
 mod cagg_create_permission;
 mod call_and_event_admin_guard;
+mod call_in_transaction_block;
 mod calvin_bulk_update_state_transition;
 mod calvin_concurrent_commit_wedge_612;
 mod calvin_dependent_read_refusal;
