@@ -83,14 +83,23 @@ fn eval_substr(function: &'static str, args: &[Value]) -> Result<Value, EvalErro
                 reason: "negative substring length not allowed".into(),
             });
         }
-        Some(l as usize)
+        Some(l)
     } else {
         None
     };
-    let start_idx = usize::try_from(start).unwrap_or(0).saturating_sub(1);
+    // The window is `start .. start + len` in 1-based positions. The part of
+    // it before the first character holds nothing, and still counts.
+    let first = start.max(1);
+    let skipped = usize::try_from(first - 1).unwrap_or(usize::MAX);
     let result: String = match len {
-        Some(l) => s.chars().skip(start_idx).take(l).collect(),
-        None => s.chars().skip(start_idx).collect(),
+        Some(l) => {
+            let taken = start.saturating_add(l).saturating_sub(first).max(0);
+            s.chars()
+                .skip(skipped)
+                .take(usize::try_from(taken).unwrap_or(usize::MAX))
+                .collect()
+        }
+        None => s.chars().skip(skipped).collect(),
     };
     Ok(Value::String(result))
 }

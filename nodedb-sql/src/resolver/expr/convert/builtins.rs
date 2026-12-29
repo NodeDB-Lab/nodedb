@@ -88,6 +88,9 @@ pub(super) fn convert_substring(
     let mut args = vec![convert_expr_depth(expr, depth, scope)?];
     if let Some(from) = substring_from {
         args.push(convert_expr_depth(from, depth, scope)?);
+    } else if substring_for.is_some() {
+        // `SUBSTRING(s FOR n)` starts at the first character.
+        args.push(SqlExpr::Literal(SqlValue::Int(1)));
     }
     if let Some(len) = substring_for {
         args.push(convert_expr_depth(len, depth, scope)?);

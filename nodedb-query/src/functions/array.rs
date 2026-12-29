@@ -16,23 +16,18 @@ fn eval_inner(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
             .map(|opt| opt.map_or(Value::Null, |a| Value::Integer(a.len() as i64))),
         "cardinality" => req_array_arg(args, 0, "cardinality")
             .map(|opt| opt.map_or(Value::Null, |a| Value::Integer(a.len() as i64))),
+        // A NULL array takes the element as its first one.
         "array_append" => req_array_arg(args, 0, "array_append").map(|opt| {
-            opt.map_or(Value::Null, |a| {
-                let mut arr = a.to_vec();
-                if let Some(val) = args.get(1) {
-                    arr.push(val.clone());
-                }
-                Value::Array(arr)
-            })
+            let mut arr = opt.unwrap_or_default().to_vec();
+            arr.extend(args.get(1).cloned());
+            Value::Array(arr)
         }),
         "array_prepend" => req_array_arg(args, 1, "array_prepend").map(|opt| {
-            opt.map_or(Value::Null, |a| {
-                let val = args.first().cloned().unwrap_or(Value::Null);
-                let mut arr = Vec::with_capacity(a.len() + 1);
-                arr.push(val);
-                arr.extend_from_slice(a);
-                Value::Array(arr)
-            })
+            let a = opt.unwrap_or_default();
+            let mut arr = Vec::with_capacity(a.len() + 1);
+            arr.push(args.first().cloned().unwrap_or(Value::Null));
+            arr.extend_from_slice(a);
+            Value::Array(arr)
         }),
         "array_remove" => req_array_arg(args, 0, "array_remove").map(|opt| {
             opt.map_or(Value::Null, |a| {
@@ -85,14 +80,13 @@ fn eval_inner(name: &str, args: &[Value]) -> Option<Result<Value, EvalError>> {
 }
 
 fn eval_array_concat(function: &'static str, args: &[Value]) -> Result<Value, EvalError> {
-    let Some(left) = req_array_arg(args, 0, function)? else {
-        return Ok(Value::Null);
-    };
-    if args.len() < 2 {
-        return Ok(Value::Array(left.to_vec()));
-    }
-    let Some(right) = req_array_arg(args, 1, function)? else {
-        return Ok(Value::Null);
+    // A NULL array adds nothing. Two of them are NULL.
+    let (left, right) = match (
+        req_array_arg(args, 0, function)?,
+        req_array_arg(args, 1, function)?,
+    ) {
+        (None, None) => return Ok(Value::Null),
+        (left, right) => (left.unwrap_or_default(), right.unwrap_or_default()),
     };
     let mut result = Vec::with_capacity(left.len() + right.len());
     result.extend_from_slice(left);
