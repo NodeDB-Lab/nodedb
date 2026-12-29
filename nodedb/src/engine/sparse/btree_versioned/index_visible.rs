@@ -161,6 +161,9 @@ where
     T: ReadableTable<&'static str, &'static [u8]>,
     F: FnMut(StorageKey) -> crate::Result<ControlFlow<()>>,
 {
+    if query.start >= query.end {
+        return Ok(());
+    }
     let cutoff_key = query.cutoff.map(format_sys_from);
     let in_bounds = |value: &str| -> bool {
         let lower_ok = match query.lower {

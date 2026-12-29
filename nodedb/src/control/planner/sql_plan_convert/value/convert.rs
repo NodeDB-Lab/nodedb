@@ -60,24 +60,30 @@ pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
 /// normalized text, the key a stored decimal files under. Every other value
 /// is [`sql_value_to_string`], which already matches the stored JSON text.
 pub(crate) fn sql_value_to_index_text(v: &SqlValue) -> String {
+    sql_value_to_index_text_opt(v).unwrap_or_default()
+}
+
+/// Like [`sql_value_to_index_text`], returning `None` for non-indexable values
+/// such as `NaN` so range/equality probes never collapse them to `""`.
+pub(crate) fn sql_value_to_index_text_opt(v: &SqlValue) -> Option<String> {
     use crate::engine::sparse::btree_versioned::value_codec;
     match v {
-        SqlValue::Bool(b) => value_codec::encode_bool(*b),
-        SqlValue::Int(i) => value_codec::encode_i64(*i),
-        SqlValue::Float(f) => value_codec::encode_f64(*f).unwrap_or_default(),
-        SqlValue::String(s) => value_codec::encode_text(s),
-        SqlValue::Decimal(d) => value_codec::encode_text(&d.normalize().to_string()),
+        SqlValue::Bool(b) => Some(value_codec::encode_bool(*b)),
+        SqlValue::Int(i) => Some(value_codec::encode_i64(*i)),
+        SqlValue::Float(f) => value_codec::encode_f64(*f),
+        SqlValue::String(s) => Some(value_codec::encode_text(s)),
+        SqlValue::Decimal(d) => value_codec::encode_decimal(d),
         SqlValue::Bytes(bytes) => {
             if let Ok(encoded) =
                 nodedb_types::value_to_msgpack(&nodedb_types::Value::Bytes(bytes.clone()))
                 && let Ok(serde_json::Value::String(text)) =
                     nodedb_types::json_from_msgpack(&encoded)
             {
-                return value_codec::encode_text(&text);
+                return Some(value_codec::encode_text(&text));
             }
-            value_codec::encode_text(&sql_value_to_string(v))
+            Some(value_codec::encode_text(&sql_value_to_string(v)))
         }
-        other => value_codec::encode_text(&sql_value_to_string(other)),
+        other => Some(value_codec::encode_text(&sql_value_to_string(other))),
     }
 }
 

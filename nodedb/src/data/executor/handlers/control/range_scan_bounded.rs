@@ -98,14 +98,36 @@ impl CoreLoop {
         let budget = self.effective_scan_budget_bytes();
         let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
 
+        // If this transaction has uncommitted overlay writes for this collection,
+        // fall back to an overlay-merged scan so inserts, updates moving in/out
+        // of range, and deletes are 100% visible (Finding #8).
+        if sys_cutoff.is_none()
+            && let Some(txn_id) = task.request.txn_id
+            && self.doc_overlay_view(txn_id, &config_key, None).is_some()
+        {
+            return self.execute_range_scan_with_overlay(
+                task,
+                txn_id,
+                &config_key,
+                strict_schema.as_ref(),
+                &identity_column,
+                &rls,
+                &residual,
+                field,
+                lower,
+                upper,
+                ascending,
+                offset,
+                limit,
+                projection,
+                budget,
+                &deadline,
+            );
+        }
+
         let mut rows: Vec<(String, Vec<u8>)> = Vec::new();
         let mut skipped: usize = 0;
         let mut row_budget = RowBudget::new(budget);
-        let overlay_txn = if sys_cutoff.is_none() {
-            task.request.txn_id
-        } else {
-            None
-        };
         let mut fatal: Option<ErrorCode> = None;
 
         let walk = self.sparse.versioned_index_range_bounded(
@@ -123,23 +145,17 @@ impl CoreLoop {
                 if deadline.expired() {
                     return Ok(ControlFlow::Break(()));
                 }
-                let fetched =
-                    self.overlay_or_base_body(
-                        overlay_txn,
-                        &config_key,
+                let fetched = match sys_cutoff {
+                    Some(cut) => self.sparse.versioned_get_as_of(
+                        database_id,
+                        tid,
+                        collection,
                         &doc_id,
-                        || match sys_cutoff {
-                            Some(cut) => self.sparse.versioned_get_as_of(
-                                database_id,
-                                tid,
-                                collection,
-                                &doc_id,
-                                Some(cut),
-                                None,
-                            ),
-                            None => self.current_row_body(database_id, tid, collection, &doc_id),
-                        },
-                    );
+                        Some(cut),
+                        None,
+                    ),
+                    None => self.current_row_body(database_id, tid, collection, &doc_id),
+                };
                 let bytes = match fetched {
                     Ok(Some(b)) => b,
                     Ok(None) => return Ok(ControlFlow::Continue(())),
@@ -216,12 +232,226 @@ impl CoreLoop {
         }
     }
 
+    /// Overlay-aware fallback when the active transaction holds uncommitted
+    /// writes for `config_key`. Reads `BASE ∪ OVERLAY`, checks the encoded
+    /// field bound, applies RLS + residual filters, sorts by `field`, and
+    /// applies `offset` + `limit`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_range_scan_with_overlay(
+        &self,
+        task: &ExecutionTask,
+        txn_id: crate::types::TxnId,
+        config_key: &(crate::types::DatabaseId, TenantId, String),
+        strict_schema: Option<&nodedb_types::columnar::StrictSchema>,
+        identity_column: &str,
+        rls: &[crate::bridge::scan_filter::ScanFilter],
+        residual: &[crate::bridge::scan_filter::ScanFilter],
+        field: &str,
+        lower: Option<(&str, bool)>,
+        upper: Option<(&str, bool)>,
+        ascending: bool,
+        offset: usize,
+        limit: usize,
+        projection: &[String],
+        budget: usize,
+        deadline: &crate::data::executor::deadline::DeadlineCheck,
+    ) -> Response {
+        use crate::data::executor::handlers::transaction::overlay::{DocBaseRow, DocOverlayView};
+        use crate::engine::sparse::btree_versioned::VersionedScanParams;
+
+        let crs = self.crs_context();
+        let database_id = config_key.0.as_u64();
+        let tid = config_key.1.as_u64();
+        let collection = config_key.2.as_str();
+        let mut view: Option<DocOverlayView<'_>> = self.doc_overlay_view(txn_id, config_key, None);
+        let mut matched: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut row_budget = RowBudget::new(budget);
+        let mut fatal: Option<ErrorCode> = None;
+
+        let mut consider =
+            |doc_id: &nodedb_types::StorageKey, body: &[u8]| -> crate::Result<bool> {
+                let Ok(doc) = crate::data::executor::doc_format::decode_document_or_binary_tuple(
+                    body,
+                    strict_schema,
+                    "overlay range scan",
+                ) else {
+                    return Ok(true);
+                };
+                let vals = crate::engine::document::store::extract_index_values(&doc, field, false);
+                let Some(encoded_key) = vals.into_iter().find(|v| {
+                    let lower_ok = match lower {
+                        Some((l, true)) => v.as_str() >= l,
+                        Some((l, false)) => v.as_str() > l,
+                        None => true,
+                    };
+                    let upper_ok = match upper {
+                        Some((u, true)) => v.as_str() <= u,
+                        Some((u, false)) => v.as_str() < u,
+                        None => true,
+                    };
+                    lower_ok && upper_ok
+                }) else {
+                    return Ok(true);
+                };
+                match rls_then_where_with_resolved_schema(
+                    strict_schema,
+                    rls,
+                    residual,
+                    doc_id,
+                    body,
+                    identity_column,
+                    &crs,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(true),
+                    Err(e) => {
+                        fatal = Some(ErrorCode::from(e));
+                        return Ok(false);
+                    }
+                }
+                let mp = match strict_schema {
+                    Some(schema) => match strict_format::binary_tuple_to_msgpack(body, schema) {
+                        Some(mp) => mp,
+                        None => return Ok(true),
+                    },
+                    None => body.to_vec(),
+                };
+                let projected = if projection.is_empty() {
+                    mp
+                } else {
+                    project_msgpack_fields(&mp, projection)
+                };
+                if let Err(code) = row_budget.charge(projected.len().saturating_add(KEY_BYTES)) {
+                    fatal = Some(code);
+                    return Ok(false);
+                }
+                matched.push((encoded_key, doc_id.to_string(), projected));
+                Ok(true)
+            };
+
+        let visit = self.sparse.versioned_visit_as_of(
+            VersionedScanParams {
+                database_id,
+                tenant: tid,
+                coll: collection,
+                sys_cutoff: None,
+                valid_at_ms: None,
+                limit: usize::MAX,
+            },
+            None,
+            &|| deadline.expired(),
+            |doc_id, body| {
+                let Some(ref mut v) = view else {
+                    return consider(doc_id, body);
+                };
+                match v.resolve_base(doc_id)? {
+                    DocBaseRow::Hidden => Ok(true),
+                    DocBaseRow::Base => consider(doc_id, body),
+                    DocBaseRow::Staged(staged) => consider(doc_id, &staged),
+                }
+            },
+        );
+        if let Err(e) = visit {
+            return self.response_error(task, ErrorCode::from(e));
+        }
+        if !deadline.expired()
+            && let Some(ref mut v) = view
+            && let Err(e) = v.for_each_addition(|key, staged| consider(&key, staged))
+        {
+            return self.response_error(task, ErrorCode::from(e));
+        }
+        if let Some(code) = fatal {
+            return self.response_error(task, code);
+        }
+        if deadline.tripped() {
+            return self.response_error(task, ErrorCode::DeadlineExceeded);
+        }
+        if ascending {
+            matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        } else {
+            matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        }
+        let rows: Vec<(String, Vec<u8>)> = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, id, mp)| (id, mp))
+            .collect();
+        match response_codec::encode_raw_document_rows(&rows) {
+            Ok(payload) => self.response_with_payload(task, payload),
+            Err(e) => self.response_error(task, ErrorCode::from(e)),
+        }
+    }
+
     /// Upgrade pre-v2 `INDEXES_VERSIONED` entries on startup in place into the
     /// v2 order-preserving value encoding (`#759`), preserving every entry's
-    /// exact `(doc_id, sys_from)` and `TAG_LIVE`/`TAG_TOMBSTONE` byte. Empty
-    /// stores stamp `b"2"` immediately.
+    /// exact `(doc_id, sys_from)` and `TAG_LIVE`/`TAG_TOMBSTONE` byte. Uses
+    /// strict column declarations (or stored document field types on
+    /// schemaless collections) instead of guessing from string contents.
     pub(in crate::data) fn migrate_secondary_index_format(&mut self) -> crate::Result<()> {
-        self.sparse.migrate_indexes_in_place_to_v2()
+        use crate::engine::sparse::btree_versioned::index_bounded::LegacyIndexScalarKind;
+        use nodedb_types::columnar::ColumnType;
+
+        let configs = &self.doc_configs;
+        let sparse = &self.sparse;
+        self.sparse
+            .migrate_indexes_in_place_to_v2(|db, tid, coll, field, doc_id| {
+                let key = (
+                    crate::types::DatabaseId::new(db),
+                    TenantId::new(tid),
+                    coll.to_string(),
+                );
+                let normalized = field
+                    .strip_prefix("$.")
+                    .or_else(|| field.strip_prefix('$'))
+                    .unwrap_or(field);
+                let strict_schema = configs.get(&key).and_then(|c| match &c.storage_mode {
+                    StorageMode::Strict { schema } => Some(schema),
+                    StorageMode::Schemaless => None,
+                });
+                if let Some(schema) = strict_schema
+                    && let Some(col) = schema.columns.iter().find(|c| c.name == normalized)
+                {
+                    return match col.column_type {
+                        ColumnType::Bool => LegacyIndexScalarKind::Bool,
+                        ColumnType::Int64 => LegacyIndexScalarKind::Int,
+                        ColumnType::Float64 | ColumnType::Decimal(_) => {
+                            LegacyIndexScalarKind::Float
+                        }
+                        _ => LegacyIndexScalarKind::Text,
+                    };
+                }
+                // Schemaless: inspect the stored document's actual JSON value
+                // type when available, defaulting to Text.
+                if let Ok(Some(body)) = sparse.get(db, tid, coll, &doc_id)
+                    && let Ok(doc) =
+                        crate::data::executor::doc_format::decode_document_or_binary_tuple(
+                            &body,
+                            strict_schema,
+                            "index migration type check",
+                        )
+                {
+                    let mut cur = &doc;
+                    for seg in normalized.split('.') {
+                        match cur.get(seg) {
+                            Some(next) => cur = next,
+                            None => return LegacyIndexScalarKind::Text,
+                        }
+                    }
+                    return match cur {
+                        serde_json::Value::Bool(_) => LegacyIndexScalarKind::Bool,
+                        serde_json::Value::Number(n) => {
+                            if n.is_i64() || n.is_u64() {
+                                LegacyIndexScalarKind::Int
+                            } else {
+                                LegacyIndexScalarKind::Float
+                            }
+                        }
+                        _ => LegacyIndexScalarKind::Text,
+                    };
+                }
+                LegacyIndexScalarKind::Text
+            })
     }
 }
 

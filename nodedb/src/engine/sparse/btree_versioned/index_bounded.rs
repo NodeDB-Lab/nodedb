@@ -30,6 +30,27 @@ pub struct VersionedIndexBounded<'a> {
     pub sys_cutoff: Option<i64>,
 }
 
+/// Declared or inspected scalar type of a legacy index entry during v2
+/// migration so raw strings like `"123"`, `"true"`, or `"s:foo"` stay text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyIndexScalarKind {
+    Bool,
+    Int,
+    Float,
+    Text,
+}
+
+/// Extract the 2-char domain prefix (`"b:"`, `"n:"`, `"s:"`) if present.
+#[inline]
+fn domain_prefix(encoded: &str) -> Option<&str> {
+    let bytes = encoded.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && matches!(bytes[0], b'b' | b'n' | b's') {
+        Some(&encoded[..2])
+    } else {
+        None
+    }
+}
+
 impl SparseEngine {
     /// Stream `(doc_id)` entries for `field` matching `query`, in exact
     /// ascending or descending encoded-value order, stopping immediately when
@@ -42,22 +63,44 @@ impl SparseEngine {
     where
         F: FnMut(StorageKey) -> crate::Result<ControlFlow<()>>,
     {
+        // Guard reversed or empty intervals before opening a read transaction.
+        if let (Some((l, li)), Some((u, ui))) = (query.lower, query.upper)
+            && (l > u || (l == u && !(li && ui)))
+        {
+            return Ok(());
+        }
         let field_prefix = format!(
             "{}:{}:{}:{}:",
             query.database_id, query.tenant, query.coll, query.field
         );
-        let lo = match query.lower {
-            Some((lower, _)) => format!("{field_prefix}{lower}"),
-            None => field_prefix.clone(),
+        // Clamp single-sided scans to the bound's type domain (`b:`, `n:`, `s:`)
+        // so e.g. `x < 10` never leaks booleans and `x > 10` never leaks strings.
+        let lo = match (query.lower, query.upper) {
+            (Some((lower, _)), _) => format!("{field_prefix}{lower}"),
+            (None, Some((upper, _))) => match domain_prefix(upper) {
+                Some(dom) => format!("{field_prefix}{dom}"),
+                None => field_prefix.clone(),
+            },
+            (None, None) => field_prefix.clone(),
         };
-        let hi = match query.upper {
-            Some((upper, true)) => format!("{field_prefix}{upper}~"),
-            Some((upper, false)) => upper_value_bound(&field_prefix, upper),
-            None => format!(
+        let hi = match (query.lower, query.upper) {
+            (_, Some((upper, true))) => format!("{field_prefix}{upper}~"),
+            (_, Some((upper, false))) => upper_value_bound(&field_prefix, upper),
+            (Some((lower, _)), None) => match domain_prefix(lower) {
+                Some(dom) => format!("{field_prefix}{};", &dom[..1]),
+                None => format!(
+                    "{}:{}:{}:{};",
+                    query.database_id, query.tenant, query.coll, query.field
+                ),
+            },
+            (None, None) => format!(
                 "{}:{}:{}:{};",
                 query.database_id, query.tenant, query.coll, query.field
             ),
         };
+        if lo >= hi {
+            return Ok(());
+        }
         let txn = self.db.begin_read().map_err(|e| redb_err("read txn", e))?;
         let t = txn
             .open_table(INDEXES_VERSIONED)
@@ -86,10 +129,17 @@ impl SparseEngine {
         let t = txn
             .open_table(INDEXES_VERSIONED)
             .map_err(|e| redb_err("open table", e))?;
+        let target_ver = std::str::from_utf8(INDEX_FORMAT_VERSION_VALUE)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(2);
         if let Some(v) = t
             .get(INDEX_FORMAT_VERSION_KEY)
             .map_err(|e| redb_err("get index format version", e))?
-            && v.value() >= INDEX_FORMAT_VERSION_VALUE
+            && std::str::from_utf8(v.value())
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|cur| cur >= target_ver)
         {
             return Ok(false);
         }
@@ -113,8 +163,12 @@ impl SparseEngine {
     /// Migrate any pre-v2 `INDEXES_VERSIONED` entries in place inside a single
     /// write transaction, preserving every entry's exact `(doc_id, sys_from)`
     /// and `TAG_LIVE` / `TAG_TOMBSTONE` byte so bitemporal `AS OF` history is
-    /// never lost. Stamps `__meta:index_format_version = b"2"` atomically.
-    pub fn migrate_indexes_in_place_to_v2(&self) -> crate::Result<()> {
+    /// never lost. Uses `resolve_kind` to determine each entry's real type
+    /// instead of guessing from string contents.
+    pub fn migrate_indexes_in_place_to_v2<F>(&self, resolve_kind: F) -> crate::Result<()>
+    where
+        F: Fn(u64, u64, &str, &str, StorageKey) -> LegacyIndexScalarKind,
+    {
         if !self.index_format_needs_rebuild()? {
             return Ok(());
         }
@@ -133,7 +187,7 @@ impl SparseEngine {
                 if key == INDEX_FORMAT_VERSION_KEY {
                     continue;
                 }
-                if let Some(new_key) = rewrite_legacy_index_key(key) {
+                if let Some(new_key) = rewrite_legacy_index_key(key, &resolve_kind) {
                     rewrites.push((key.to_string(), new_key, v.value().to_vec()));
                 }
             }
@@ -169,195 +223,62 @@ impl SparseEngine {
 }
 
 /// Re-encode a pre-v2 index key `"{db}:{tenant}:{coll}:{field}:{value}:{doc_id}\x00{sys_from:020}"`
-/// into v2 format while keeping the prefix, `doc_id`, and `sys_from` verbatim.
-/// Returns `None` if the value already carries a v2 prefix (`b:`/`n:`/`s:`).
-fn rewrite_legacy_index_key(key: &str) -> Option<String> {
-    use super::value_codec::{encode_bool, encode_f64, encode_i64, encode_text};
+/// into v2 format using `resolve_kind` while keeping the prefix, `doc_id`, and
+/// `sys_from` verbatim.
+///
+/// Never skips values starting with `s:`/`n:`/`b:` because a pre-v2 store may
+/// legitimately contain text values with those prefixes.
+fn rewrite_legacy_index_key<F>(key: &str, resolve_kind: &F) -> Option<String>
+where
+    F: Fn(u64, u64, &str, &str, StorageKey) -> LegacyIndexScalarKind,
+{
+    use super::value_codec::{encode_bool, encode_f64, encode_i64, encode_text, encode_u64};
 
     const DOC_ID_LEN: usize = 8;
-    // Locate the first 4 colons: `db:tenant:coll:field:`
-    let mut colon_count = 0usize;
-    let mut prefix_end = None;
-    for (idx, b) in key.bytes().enumerate() {
-        if b == b':' {
-            colon_count += 1;
-            if colon_count == 4 {
-                prefix_end = Some(idx + 1);
-                break;
-            }
-        }
-    }
-    let prefix_end = prefix_end?;
-    let rest = &key[prefix_end..];
+    let mut parts = key.splitn(5, ':');
+    let db: u64 = parts.next()?.parse().ok()?;
+    let tenant: u64 = parts.next()?.parse().ok()?;
+    let coll = parts.next()?;
+    let field = parts.next()?;
+    let rest = parts.next()?;
+    let prefix_len = key.len() - rest.len();
     let (value_doc, sys_suffix) = rest.rsplit_once('\x00')?;
     let value_end = value_doc.len().checked_sub(DOC_ID_LEN + 1)?;
     if !value_doc.is_char_boundary(value_end) || value_doc.as_bytes()[value_end] != b':' {
         return None;
     }
     let value = &value_doc[..value_end];
-    if value.starts_with("s:") || value.starts_with("n:") || value.starts_with("b:") {
-        return None;
-    }
-    let encoded = match value {
-        "true" => encode_bool(true),
-        "false" => encode_bool(false),
-        other => {
-            if let Ok(i) = other.parse::<i64>() {
+    let doc_part = &value_doc[value_end + 1..];
+    let doc_id = StorageKey::parse(doc_part)?;
+    let kind = resolve_kind(db, tenant, coll, field, doc_id);
+    let encoded = match kind {
+        LegacyIndexScalarKind::Bool => match value {
+            "true" => encode_bool(true),
+            "false" => encode_bool(false),
+            other => encode_text(other),
+        },
+        LegacyIndexScalarKind::Int => {
+            if let Ok(i) = value.parse::<i64>() {
                 encode_i64(i)
-            } else if let Ok(f) = other.parse::<f64>()
-                && f.is_finite()
-            {
-                encode_f64(f).unwrap_or_else(|| encode_text(other))
+            } else if let Ok(u) = value.parse::<u64>() {
+                encode_u64(u)
             } else {
-                encode_text(other)
+                encode_text(value)
             }
         }
+        LegacyIndexScalarKind::Float => value
+            .parse::<f64>()
+            .ok()
+            .and_then(encode_f64)
+            .unwrap_or_else(|| encode_text(value)),
+        LegacyIndexScalarKind::Text => encode_text(value),
     };
-    let doc_part = &value_doc[value_end + 1..];
     Some(format!(
         "{}{encoded}:{doc_part}\x00{sys_suffix}",
-        &key[..prefix_end]
+        &key[..prefix_len]
     ))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::sparse::btree_versioned::value::{VersionedIndexEntry, VersionedPut};
-
-    fn test_engine() -> (tempfile::TempDir, SparseEngine) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let engine = SparseEngine::open(&dir.path().join("sparse.redb")).expect("open sparse");
-        (dir, engine)
-    }
-
-    #[test]
-    fn bounded_forward_and_reverse_respect_bounds_tombstones_cutoff_and_break() {
-        let (_dir, engine) = test_engine();
-        let keys = [
-            (
-                StorageKey::for_surrogate(nodedb_types::Surrogate::new(1)),
-                "n:00000000000000018000",
-                1,
-            ),
-            (
-                StorageKey::for_surrogate(nodedb_types::Surrogate::new(2)),
-                "n:00000000000000028000",
-                2,
-            ),
-            (
-                StorageKey::for_surrogate(nodedb_types::Surrogate::new(3)),
-                "n:00000000000000038000",
-                3,
-            ),
-            (
-                StorageKey::for_surrogate(nodedb_types::Surrogate::new(4)),
-                "n:00000000000000048000",
-                4,
-            ),
-        ];
-        for (doc_id, value, sys_from) in keys {
-            engine
-                .versioned_put(VersionedPut {
-                    database_id: 0,
-                    tenant: 0,
-                    coll: "items",
-                    doc_id: &doc_id,
-                    sys_from,
-                    valid_from_ms: 0,
-                    valid_until_ms: i64::MAX,
-                    body: b"{}",
-                })
-                .expect("put doc");
-            engine
-                .versioned_index_put(VersionedIndexEntry {
-                    database_id: 0,
-                    tenant: 0,
-                    coll: "items",
-                    field: "x",
-                    value,
-                    doc_id: &doc_id,
-                    sys_from,
-                })
-                .expect("put idx");
-        }
-        // Tombstone doc 3 at sys_from = 10.
-        engine
-            .versioned_index_tombstone(VersionedIndexEntry {
-                database_id: 0,
-                tenant: 0,
-                coll: "items",
-                field: "x",
-                value: "n:00000000000000038000",
-                doc_id: &StorageKey::for_surrogate(nodedb_types::Surrogate::new(3)),
-                sys_from: 10,
-            })
-            .expect("tombstone doc 3");
-
-        // Forward inclusive [1, 4] at current state skips tombstoned doc 3.
-        let mut fwd = Vec::new();
-        engine
-            .versioned_index_range_bounded(
-                VersionedIndexBounded {
-                    database_id: 0,
-                    tenant: 0,
-                    coll: "items",
-                    field: "x",
-                    lower: Some(("n:00000000000000018000", true)),
-                    upper: Some(("n:00000000000000048000", true)),
-                    ascending: true,
-                    sys_cutoff: None,
-                },
-                |k| {
-                    fwd.push(k.surrogate().as_u32());
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
-            .expect("fwd bounded");
-        assert_eq!(fwd, vec![1, 2, 4]);
-
-        // Reverse exclusive (1, 4) at sys_cutoff = 5 still sees doc 3 live.
-        let mut rev = Vec::new();
-        engine
-            .versioned_index_range_bounded(
-                VersionedIndexBounded {
-                    database_id: 0,
-                    tenant: 0,
-                    coll: "items",
-                    field: "x",
-                    lower: Some(("n:00000000000000018000", false)),
-                    upper: Some(("n:00000000000000048000", false)),
-                    ascending: false,
-                    sys_cutoff: Some(5),
-                },
-                |k| {
-                    rev.push(k.surrogate().as_u32());
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
-            .expect("rev bounded");
-        assert_eq!(rev, vec![3, 2]);
-
-        // Reverse with early Break(()) stops after 1 item.
-        let mut early = Vec::new();
-        engine
-            .versioned_index_range_bounded(
-                VersionedIndexBounded {
-                    database_id: 0,
-                    tenant: 0,
-                    coll: "items",
-                    field: "x",
-                    lower: None,
-                    upper: None,
-                    ascending: false,
-                    sys_cutoff: None,
-                },
-                |k| {
-                    early.push(k.surrogate().as_u32());
-                    Ok(ControlFlow::Break(()))
-                },
-            )
-            .expect("rev early stop");
-        assert_eq!(early, vec![4]);
-    }
-}
+#[path = "index_bounded_tests.rs"]
+mod tests;

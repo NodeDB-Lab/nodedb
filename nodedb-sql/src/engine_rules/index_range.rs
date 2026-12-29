@@ -123,11 +123,12 @@ pub(crate) fn try_document_index_range(params: &ScanParams, engine: EngineType) 
     if computed_tail::needs_computed_tail(&params.projection) {
         return None;
     }
-    // The versioned index answers current state and system-time cutoffs only.
+    // The versioned index answers current state and pinned ordinals only.
+    // `AsOf(ms)` is a wall-clock timestamp, not a `sys_from` ordinal.
     if !matches!(params.temporal.valid_time, crate::temporal::ValidTime::Any)
         || matches!(
             params.temporal.system_time,
-            nodedb_types::SystemTimeScope::AllVersions
+            nodedb_types::SystemTimeScope::AllVersions | nodedb_types::SystemTimeScope::AsOf(_)
         )
     {
         return None;
@@ -158,6 +159,7 @@ pub(crate) fn try_document_index_range(params: &ScanParams, engine: EngineType) 
                 && i.field == field
                 && !i.case_insensitive
                 && i.predicate.is_none()
+                && !i.field.contains("[]")
         })
     };
 
@@ -181,8 +183,24 @@ pub(crate) fn try_document_index_range(params: &ScanParams, engine: EngineType) 
     let mut upper: Option<(SqlValue, bool)> = None;
     let mut remaining = Vec::with_capacity(params.filters.len());
     let mut consumed_any = false;
+    let mut non_null_guard = false;
 
     for f in &params.filters {
+        let is_not_null_match = match &f.expr {
+            FilterExpr::IsNotNull { field } => canonical_field(field) == chosen_field,
+            FilterExpr::Expr(SqlExpr::IsNull {
+                expr,
+                negated: true,
+            }) => matches!(
+                expr.as_ref(),
+                SqlExpr::Column { name, .. } if canonical_field(name) == chosen_field
+            ),
+            _ => false,
+        };
+        if is_not_null_match {
+            non_null_guard = true;
+            continue;
+        }
         if let Some((field, bound)) = extract_bound(&f.expr)
             && field == chosen_field
         {
@@ -209,8 +227,9 @@ pub(crate) fn try_document_index_range(params: &ScanParams, engine: EngineType) 
         remaining.push(f.clone());
     }
 
-    // Require either at least one consumed range bound OR an ORDER BY + LIMIT.
-    if !consumed_any && !(order_satisfied && params.limit.is_some()) {
+    // Require either a range bound OR an ORDER BY + LIMIT guarded by `IS NOT NULL`
+    // so nullable columns never silently drop NULL rows.
+    if !consumed_any && !(order_satisfied && params.limit.is_some() && non_null_guard) {
         return None;
     }
 
