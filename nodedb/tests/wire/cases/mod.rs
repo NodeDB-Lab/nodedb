@@ -274,6 +274,7 @@ mod grouped_window_refusal;
 mod h2_lone_graph_statement;
 mod hash_chain_copies;
 mod having_input_column_over_alias;
+mod having_scalar_subquery;
 mod healthz_authorization_lease;
 mod healthz_calvin_readiness;
 mod http_result_projection;
