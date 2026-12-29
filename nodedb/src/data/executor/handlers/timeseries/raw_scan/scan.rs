@@ -136,37 +136,6 @@ impl CoreLoop {
             }
         }
 
-        // Apply computed columns (e.g. time_bucket) if present.
-        let results = if !computed_columns_bytes.is_empty() {
-            let computed_cols_result: Result<Vec<crate::bridge::expr_eval::ComputedColumn>, _> =
-                zerompk::from_msgpack(computed_columns_bytes);
-            let computed_cols = match computed_cols_result {
-                Ok(cols) => cols,
-                Err(e) => {
-                    return self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!("computed_columns deserialize failed: {e}"),
-                        },
-                    );
-                }
-            };
-            if computed_cols.is_empty() {
-                results
-            } else {
-                match results
-                    .into_iter()
-                    .map(|row| apply_computed_columns_rmpv(row, &computed_cols, &crs))
-                    .collect::<crate::Result<Vec<_>>>()
-                {
-                    Ok(rows) => rows,
-                    Err(e) => return self.response_error(task, e),
-                }
-            }
-        } else {
-            results
-        };
-
         // Audit-log order: ascending by system time across all versions.
         let mut results = if all_versions {
             let mut sorted = results;
@@ -204,6 +173,38 @@ impl CoreLoop {
             return self.response_error(task, e);
         }
         results.truncate(limit);
+
+        // The SELECT list runs over the kept rows. It drops every stored column
+        // it does not name, so a sort key is read before it.
+        let results = if !computed_columns_bytes.is_empty() {
+            let computed_cols_result: Result<Vec<crate::bridge::expr_eval::ComputedColumn>, _> =
+                zerompk::from_msgpack(computed_columns_bytes);
+            let computed_cols = match computed_cols_result {
+                Ok(cols) => cols,
+                Err(e) => {
+                    return self.response_error(
+                        task,
+                        ErrorCode::Internal {
+                            detail: format!("computed_columns deserialize failed: {e}"),
+                        },
+                    );
+                }
+            };
+            if computed_cols.is_empty() {
+                results
+            } else {
+                match results
+                    .into_iter()
+                    .map(|row| apply_computed_columns_rmpv(row, &computed_cols, &crs))
+                    .collect::<crate::Result<Vec<_>>>()
+                {
+                    Ok(rows) => rows,
+                    Err(e) => return self.response_error(task, e),
+                }
+            }
+        } else {
+            results
+        };
 
         let array = rmpv::Value::Array(results);
         let mut buf = Vec::new();
