@@ -468,8 +468,8 @@ pub(super) fn schema_from_star_sides(
             columns.extend(side.columns.iter().cloned());
             match &side.qualifier {
                 Some(q) if side.unlisted_keys => qualifiers.push(q.clone()),
-                Some(_) => {}
-                None => whole_row = true,
+                None if side.unlisted_keys => whole_row = true,
+                Some(_) | None => {}
             }
         }
         expanded &= reached;

@@ -49,7 +49,11 @@ pub(super) fn tail_schema(
     let sides = if merged && projection.iter().any(is_qualified_star) {
         relation_sides(projection, &body, closed)
     } else {
-        vec![StarSide::single(body.columns, closed)]
+        let mut side = StarSide::single(body.columns, closed);
+        if closed && body_star.is_none() {
+            side.unlisted_keys = false;
+        }
+        vec![side]
     };
     let mut schema =
         schema_from_star_sides(projection, ColumnTypes::new(&types, strict), &sides, false);
@@ -206,5 +210,42 @@ mod tests {
             StarReach::Sides(vec!["o".into()])
         );
         assert_eq!(schema.columns.len(), 1);
+    }
+
+    /// A star over a body whose SELECT list names its columns keeps that order
+    /// and reaches no unlisted row key (such as an unprojected vector column).
+    #[test]
+    fn a_star_over_a_projected_body_reaches_no_unlisted_keys() {
+        let body = OutputSchema {
+            columns: vec![
+                OutputColumn {
+                    display_name: "id".into(),
+                    lookup_key: "id".into(),
+                    ty: DdlColType::Text,
+                },
+                OutputColumn {
+                    display_name: "s".into(),
+                    lookup_key: "s".into(),
+                    ty: DdlColType::Text,
+                },
+            ],
+            ..OutputSchema::default()
+        };
+        let list = [
+            Projection::QualifiedStar("t".into()),
+            Projection::Computed {
+                expr: nodedb_sql::types_expr::SqlExpr::Wildcard,
+                alias: "u".into(),
+            },
+        ];
+        let schema = tail_schema(&list, body, false);
+        let names: Vec<&str> = schema
+            .columns
+            .iter()
+            .map(|c| c.display_name.as_str())
+            .collect();
+        assert_eq!(names, ["id", "s", "u"]);
+        assert!(schema.star.expanded, "{schema:?}");
+        assert_eq!(schema.star.spans[0].reach, StarReach::Sides(Vec::new()));
     }
 }

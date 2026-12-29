@@ -240,7 +240,9 @@ fn collect_cte_star_sides(
             if let Some((_, body)) = definitions.iter().find(|(name, _)| name == collection) {
                 let body_schema =
                     build_output_schema(std::slice::from_ref(body), overlay, database_id, None)?;
-                if body_schema.columns.is_empty() {
+                if body_schema.columns.is_empty()
+                    || (body_schema.is_star && !body_schema.star.expanded)
+                {
                     return Ok(false);
                 }
                 let qualifier = alias.as_deref().unwrap_or(collection.as_str());
@@ -280,7 +282,7 @@ fn collect_cte_star_sides(
                 out.push(StarSide {
                     names: vec![qualifier.to_string()],
                     qualifier: Some(qualifier.to_string()),
-                    unlisted_keys: true,
+                    unlisted_keys: false,
                     columns,
                     closed: true,
                 });

@@ -854,4 +854,34 @@ mod tests {
             other => panic!("expected Cte, got {other:?}"),
         }
     }
+
+    #[test]
+    fn a_vector_cte_with_outer_star_and_limit_keeps_inner_projection() {
+        let mut body = vector_search_body();
+        if let SqlPlan::VectorSearch { projection, .. } = &mut body {
+            *projection = vec![
+                Projection::Column("id".to_string()),
+                Projection::Column("s".to_string()),
+            ];
+        }
+        let mut outer = scan_on_cte(Vec::new(), Some(2));
+        if let SqlPlan::Scan { projection, .. } = &mut outer {
+            *projection = vec![Projection::QualifiedStar("knn".to_string())];
+        }
+        match inline_cte(&outer, "knn", &body) {
+            SqlPlan::VectorSearch {
+                projection, top_k, ..
+            } => {
+                assert_eq!(top_k, Some(2));
+                assert!(
+                    matches!(
+                        projection.as_slice(),
+                        [Projection::Column(a), Projection::Column(b)] if a == "id" && b == "s"
+                    ),
+                    "expected inner projection [id, s], got {projection:?}"
+                );
+            }
+            other => panic!("expected VectorSearch, got {other:?}"),
+        }
+    }
 }

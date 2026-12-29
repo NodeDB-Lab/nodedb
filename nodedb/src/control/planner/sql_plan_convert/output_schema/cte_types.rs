@@ -148,6 +148,20 @@ impl<'a> CteTypesCatalog<'a> {
                 ..body.clone()
             };
         }
+        // A star over a closed definition emits only the columns the body
+        // announced, never unlisted fields of the underlying table.
+        if schema.is_star
+            && schema.star.expanded
+            && let Some(collection) = single_scan_collection(plan)
+            && let Some((_, body)) = self.bodies.iter().find(|(name, _)| name == collection)
+            && body_is_closed(body)
+        {
+            for span in &mut schema.star.spans {
+                if span.reach == StarReach::WholeRow {
+                    span.reach = StarReach::Sides(Vec::new());
+                }
+            }
+        }
         let Some((_, body)) = self
             .bodies
             .iter()
@@ -322,14 +336,33 @@ impl SqlCatalog for CteTypesCatalog<'_> {
     }
 }
 
+/// Whether `schema` names a fixed set of columns in order: either an explicit
+/// SELECT list or an expanded star over closed relations.
+fn body_is_closed(schema: &OutputSchema) -> bool {
+    !schema.columns.is_empty() && (!schema.is_star || schema.star.expanded)
+}
+
+/// The single collection `plan` scans through any enclosing post-processor
+/// tails, or `None` for any other plan shape.
+fn single_scan_collection(mut plan: &SqlPlan) -> Option<&str> {
+    while let SqlPlan::Subquery { input, .. } = plan {
+        plan = input;
+    }
+    match plan {
+        SqlPlan::Scan { collection, .. } => Some(collection.as_str()),
+        _ => None,
+    }
+}
+
 /// The relation one definition body exposes: one column per announced output
 /// column, named as the body announces it.
 ///
 /// A name the body announces twice keeps its first type. The relation
 /// declares no key column, so a row read through it renders its identity
-/// under the implicit `id`. A body that announces no columns, such as a
-/// `SELECT *` over a schemaless collection, exposes none, and every column
-/// read through it stays `Text`.
+/// under the implicit `id`. A closed body with distinct output names closes
+/// the relation (`open_schema: false`), so an outer star keeps the body's
+/// column order and never pulls in unlisted fields. A body with an open star
+/// or no announced columns stays open, so an outer star reads the rows.
 fn relation_from_schema(name: &str, schema: &OutputSchema) -> CollectionInfo {
     let mut columns: Vec<ColumnInfo> = Vec::with_capacity(schema.columns.len());
     for column in &schema.columns {
@@ -338,6 +371,7 @@ fn relation_from_schema(name: &str, schema: &OutputSchema) -> CollectionInfo {
         }
         columns.push(column_info(&column.display_name, column.ty));
     }
+    let closed = body_is_closed(schema) && columns.len() == schema.columns.len();
     CollectionInfo {
         name: name.to_string(),
         engine: EngineType::DocumentSchemaless,
@@ -349,7 +383,7 @@ fn relation_from_schema(name: &str, schema: &OutputSchema) -> CollectionInfo {
         primary: nodedb_types::PrimaryEngine::Document,
         vector_primary: None,
         partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
-        open_schema: true,
+        open_schema: !closed,
         text_indexes: None,
         vector_indexes: None,
     }

@@ -166,6 +166,7 @@ mod define_event_per_target_alter;
 mod define_field_type_update;
 mod delete_limit;
 mod derived_join_output_names;
+mod derived_star_projection_order;
 mod describe_columns_539;
 mod distinct_on_single_table;
 mod dml_join_and_subquery_537_538;

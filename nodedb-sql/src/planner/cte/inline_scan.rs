@@ -207,7 +207,12 @@ fn merge_into_vector_search_body(outer: ScanRef<'_>, cte_plan: &SqlPlan) -> Opti
         ..
     } = &mut leaf
     {
-        if !outer.projection.is_empty() {
+        if !outer.projection.is_empty()
+            && !outer
+                .projection
+                .iter()
+                .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+        {
             body_projection.clone_from(outer.projection);
         }
         if let Some(outer_limit) = outer.limit {
