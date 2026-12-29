@@ -148,8 +148,8 @@ fn decode_set_value(raw: &str) -> Option<String> {
     }
 
     // Dollar-quoted string: `$$...$$` or `$tag$...$tag$`.
-    if raw.starts_with('$') {
-        let close = raw[1..].find('$')? + 1;
+    if let Some(opened) = raw.strip_prefix('$') {
+        let close = opened.find('$')? + 1;
         let tag = &raw[1..close];
         if !tag.is_empty()
             && (!tag

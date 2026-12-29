@@ -274,7 +274,7 @@ fn relational_scan_of_strict_collection_keeps_duration_typed() {
     let payload: &[u8] = response.payload.as_ref();
     let (_, mut off) = msgpack_scan::array_header(payload, 0).expect("page");
     msgpack_scan::read_bin_advance(payload, &mut off).expect("next cursor");
-    let (count, mut off) = msgpack_scan::array_header(payload, off).expect("entries");
+    let (count, off) = msgpack_scan::array_header(payload, off).expect("entries");
     assert_eq!(count, 1);
     let (_, mut entry) = msgpack_scan::array_header(payload, off).expect("entry");
     msgpack_scan::read_str_advance(payload, &mut entry).expect("doc id");

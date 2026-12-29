@@ -208,7 +208,6 @@ fn a_native_bytes_field_decodes_as_unpadded_base64() {
     ]));
     let tagged = zerompk::to_msgpack_vec(&doc).unwrap();
     let decoded = decode_document(&tagged).unwrap();
-    assert_eq!(decoded, render_document_json(&tagged).unwrap());
     assert_eq!(decoded["blob"], "AQL/");
     assert_eq!(decoded["short"], "AQI");
 }

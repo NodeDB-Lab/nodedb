@@ -126,8 +126,6 @@ impl CoreLoop {
             let ProjectedUpdateRow {
                 key: storage_key,
                 current_bytes,
-                old_doc: _,
-                doc: _,
                 old_post,
                 post,
                 updated_bytes: _,

@@ -69,7 +69,7 @@ pub fn encode_value(value: &nodedb_types::Value) -> Vec<u8> {
         nodedb_types::Value::Duration(d) => encode_int(d.micros),
         other => match serde_json::Value::from(other.clone()) {
             serde_json::Value::Null => vec![TAG_NULL],
-            serde_json::Value::Bool(b) => vec![TAG_BOOL, u8::from(*b)],
+            serde_json::Value::Bool(b) => vec![TAG_BOOL, u8::from(b)],
             serde_json::Value::Number(n) => encode_number(number::encode_json_number(&n)),
             serde_json::Value::String(s) => encode_text(&s),
             container @ (serde_json::Value::Array(_) | serde_json::Value::Object(_)) => {

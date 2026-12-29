@@ -133,20 +133,19 @@ pub async fn resolve_materialized_sum_targets(
             } else {
                 let coercer =
                     SourceCoercer::for_collection(state, tenant_id, database_id, collection)?;
+                let source = super::stored::SumSource {
+                    state,
+                    bindings: &bindings,
+                    coercer: &coercer,
+                    tenant_id,
+                    database_id,
+                    trace_id,
+                };
                 let mut images = Vec::with_capacity(stored.len());
                 for scope in &stored {
                     images.push(
-                        super::stored::extend_with_stored_row(
-                            state,
-                            &bindings,
-                            scope,
-                            &coercer,
-                            &mut resolved,
-                            tenant_id,
-                            database_id,
-                            trace_id,
-                        )
-                        .await?,
+                        super::stored::extend_with_stored_row(&source, scope, &mut resolved)
+                            .await?,
                     );
                 }
                 let mut resolved = resolved.into_vec();

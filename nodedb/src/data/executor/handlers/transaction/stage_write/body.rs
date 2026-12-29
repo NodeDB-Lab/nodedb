@@ -289,9 +289,6 @@ impl CoreLoop {
         // The post-image is a row body: it derives under the install config
         // and its CRS set. A pinned stage's are its proposer's.
         let crs = self.install_crs_context();
-        // The JSON each field holds before the JSON-only passes below, so the
-        // reconcile step can tell which fields those passes changed.
-        let mut baseline = doc.clone();
         for (field, update_val) in updates {
             // A literal decodes to its typed value, which keeps a UUID, an
             // instant, a decimal and bytes typed.
@@ -308,7 +305,7 @@ impl CoreLoop {
                         expr.eval(&eval_doc, &crs).map_err(crate::Error::from)?
                     }
                 };
-            assign_typed(&mut post, &mut doc, &mut baseline, field, val);
+            assign_typed(&mut post, &mut doc, field, val);
         }
 
         // Only schemaless needs this check, and only here does a computed

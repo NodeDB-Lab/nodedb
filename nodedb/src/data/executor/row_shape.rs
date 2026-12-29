@@ -135,7 +135,7 @@ pub(in crate::data::executor) fn sparse_row_to_native_doc(
 /// (`Decimal`, `NaiveDateTime`, `DateTime`, `Uuid`, etc.).
 ///
 /// A strict row written before the collection became strict falls back to the
-/// document decoder, matching `decode_scanned_row`.
+/// document decoder, matching `decode_scanned_value`.
 pub(in crate::data::executor) fn sparse_body_to_native_value(
     raw: &[u8],
     format: SparseBodyFormatRef<'_>,

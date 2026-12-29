@@ -28,13 +28,11 @@ pub(in crate::data::executor) struct ProjectedUpdateRow {
     /// The row as stored before the update — the `old_value` of the emitted
     /// event and the old side of the secondary-index diff.
     pub(in crate::data::executor) current_bytes: Vec<u8>,
-    /// Pre-mutation image, captured before any field changed.
-    pub(in crate::data::executor) old_doc: serde_json::Value,
-    /// Post-update image, with assignments and regenerated columns applied.
-    pub(in crate::data::executor) doc: serde_json::Value,
-    /// Pre-mutation typed image, preserving native column tags.
+    /// Pre-mutation image, captured before any field changed. Each column
+    /// keeps its stored type.
     pub(in crate::data::executor) old_post: nodedb_types::Value,
-    /// Post-update typed image, preserving native column tags.
+    /// Post-update image, with assignments and regenerated columns applied.
+    /// Each column keeps its stored type.
     pub(in crate::data::executor) post: nodedb_types::Value,
     /// The post-update image encoded in the collection's storage mode.
     pub(in crate::data::executor) updated_bytes: Vec<u8>,
@@ -218,14 +216,9 @@ impl CoreLoop {
 
         let identity =
             IdentitySnapshot::capture(strict_schema, declared_primary_key, updates, &doc);
-        // Feeds the secondary-index SET diff for values the UPDATE drops.
-        let old_doc = doc.clone();
         // All assignments see this typed pre-update snapshot — they don't
         // observe each other, matching PostgreSQL semantics.
         let eval_doc = post.clone();
-        // The JSON each field holds before the JSON-only passes below, so the
-        // reconcile step can tell which fields those passes changed.
-        let mut baseline = doc.clone();
         for (field, update_val) in updates {
             // A literal decodes to its typed value, which keeps a UUID, an
             // instant, a decimal and bytes typed.
@@ -242,7 +235,7 @@ impl CoreLoop {
                     // Division or modulo by zero fails the statement.
                     UpdateValue::Expr(expr) => expr.eval(&eval_doc, crs)?,
                 };
-            assign_typed(&mut post, &mut doc, &mut baseline, field, val);
+            assign_typed(&mut post, &mut doc, field, val);
         }
 
         // Only schemaless needs this check, and only here does a computed
@@ -283,7 +276,6 @@ impl CoreLoop {
         if let nodedb_types::Value::Object(fields) = &mut post {
             crate::data::executor::strict_format::coerce_declared_row(fields, declared)?;
         }
-        doc = serde_json::Value::from(post.clone());
         // A strict row encodes under the install config's schema. A pin
         // older than the stored row's layout refuses the statement. The row
         // decoded under the current schema, so a column it added after the
@@ -293,7 +285,7 @@ impl CoreLoop {
             None => None,
         };
         if let Some(schema) = rewrite {
-            retain_fields(&mut post, &mut doc, |field| {
+            retain_fields(&mut post, |field| {
                 rewrite_keeps_field(schema, field, assigns(updates, field))
             });
         }
@@ -342,8 +334,6 @@ impl CoreLoop {
         Ok(ProjectedUpdateRow {
             key,
             current_bytes,
-            old_doc,
-            doc,
             old_post: eval_doc,
             post,
             updated_bytes,

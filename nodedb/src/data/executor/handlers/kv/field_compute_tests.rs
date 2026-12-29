@@ -197,7 +197,7 @@ fn declared_uuid_column_canonicalizes_to_lowercase_native_uuid() {
         b"k",
         None,
         &[("u".to_string(), text(upper))],
-        &[uuid_col.clone()],
+        std::slice::from_ref(&uuid_col),
         false,
         &crs(),
     )

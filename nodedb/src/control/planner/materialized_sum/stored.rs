@@ -20,8 +20,6 @@
 //! images, not assignments, because `Put`/`Upsert` form their post-image
 //! from the submitted body too.
 
-use std::sync::Arc;
-
 use nodedb_physical::physical_plan::{DocumentOp, MaterializedSumBinding, UpdateValue};
 use nodedb_types::Surrogate;
 use nodedb_types::id::TxnId;
@@ -53,6 +51,18 @@ pub(super) enum PostImage<'a> {
     /// row rewritten by those assignments (with the body answering
     /// `EXCLUDED.col`) when it does.
     BodyOrAssigned(&'a [u8]),
+}
+
+/// The source collection whose stored rows are read, and what its balances
+/// need of them.
+pub(super) struct SumSource<'a> {
+    pub state: &'a SharedState,
+    pub bindings: &'a [MaterializedSumBinding],
+    /// Types a post-image as the source collection stores it.
+    pub coercer: &'a SourceCoercer,
+    pub tenant_id: TenantId,
+    pub database_id: DatabaseId,
+    pub trace_id: TraceId,
 }
 
 /// The one stored row a point-shaped write rewrites or removes.
@@ -233,15 +243,18 @@ pub(super) fn stored_row_scopes(op: &DocumentOp, txn_id: Option<TxnId>) -> Vec<S
 /// with no stored row still writes: it INSERTS, and its post-image is the
 /// submitted body, so it still owes its target the row's whole value.
 pub(super) async fn extend_with_stored_row(
-    state: &SharedState,
-    bindings: &Arc<Vec<MaterializedSumBinding>>,
+    source: &SumSource<'_>,
     scope: &StoredRowScope<'_>,
-    coercer: &SourceCoercer,
     resolved: &mut ResolvedTargets,
-    tenant_id: TenantId,
-    database_id: DatabaseId,
-    trace_id: TraceId,
 ) -> crate::Result<StoredImages> {
+    let &SumSource {
+        state,
+        bindings,
+        coercer,
+        tenant_id,
+        database_id,
+        trace_id,
+    } = source;
     // The cut the stored image is validated at, taken before the read.
     let observed_at = read_cut(state).await?;
     let row = recon_point_row_value(
@@ -289,7 +302,7 @@ pub(super) async fn extend_with_stored_row(
     // same resolves that target once, while two bindings that share a join
     // column and name different targets each keep their own entry.
     // `ResolvedTargets` enforces the dedupe.
-    for binding in bindings.iter() {
+    for binding in bindings {
         let join_values = crate::query::binding_join_keys_value(
             binding,
             &[],

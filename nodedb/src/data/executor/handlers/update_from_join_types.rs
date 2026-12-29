@@ -26,9 +26,6 @@ pub(in crate::data::executor) struct ResolvedUpdateRow {
     /// mirrors `execute_point_update` and `execute_bulk_update`, which both
     /// capture the pre-image before re-encoding.
     pub old_body: Vec<u8>,
-    /// Post-image decoded to JSON (generated columns applied), reused by the
-    /// write pass to build `RETURNING` rows without re-decoding `body`.
-    pub doc: serde_json::Value,
 }
 
 /// Parameters for `execute_update_from_join`.

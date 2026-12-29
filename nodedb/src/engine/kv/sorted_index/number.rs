@@ -73,7 +73,7 @@ pub fn encode_decimal(value: rust_decimal::Decimal) -> [u8; NUMBER_LEN] {
     }
     if let Some(floored) = value.floor().to_i128() {
         let abs = floored.unsigned_abs();
-        if abs >= F64_EXACT_INT_LIMIT && abs <= WHOLE_INT_LIMIT {
+        if (F64_EXACT_INT_LIMIT..=WHOLE_INT_LIMIT).contains(&abs) {
             return encode_integer(floored);
         }
     }

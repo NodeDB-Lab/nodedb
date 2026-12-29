@@ -195,7 +195,6 @@ impl CoreLoop {
                 doc_format::decode_document(&current_bytes)?,
             )
         };
-        let mut baseline = target_doc.clone();
 
         let source_doc = match source_map.probe(target_join_key(&post, target_join_col))? {
             Some(row) => &row.doc,
@@ -225,7 +224,7 @@ impl CoreLoop {
                 }
                 UpdateValue::Expr(expr) => expr.eval(&merged, crs).map_err(crate::Error::from)?,
             };
-            assign_typed(&mut post, &mut target_doc, &mut baseline, field, val);
+            assign_typed(&mut post, &mut target_doc, field, val);
         }
 
         if strict_schema.is_none() {
@@ -252,14 +251,13 @@ impl CoreLoop {
         if let Value::Object(fields) = &mut post {
             super::super::strict_format::coerce_declared_row(fields, declared)?;
         }
-        target_doc = serde_json::Value::from(post.clone());
 
         let rewrite = match strict_schema {
             Some(_) => self.write_rewrite_schema(config_key, &current_bytes)?,
             None => None,
         };
         if let Some(schema) = rewrite {
-            retain_fields(&mut post, &mut target_doc, |field| {
+            retain_fields(&mut post, |field| {
                 rewrite_keeps_field(schema, field, assigns(updates, field))
             });
         }
@@ -291,7 +289,6 @@ impl CoreLoop {
             key,
             body: updated_bytes,
             old_body: current_bytes,
-            doc: target_doc,
         }))
     }
 }

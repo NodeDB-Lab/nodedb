@@ -317,9 +317,9 @@ fn coalesce_over_aggregate_subquery_preserves_timestamp_type() {
                         table: None,
                         name: "max(ts)".to_string(),
                     },
-                    SqlExpr::Literal(SqlValue::Timestamp(
-                        nodedb_types::NdbDateTime::from_unix_micros(0),
-                    )),
+                    SqlExpr::Literal(SqlValue::Timestamp(nodedb_types::NdbDateTime::from_micros(
+                        0,
+                    ))),
                 ],
                 distinct: false,
             },
