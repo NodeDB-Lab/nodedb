@@ -22,7 +22,8 @@ use crate::data::executor::doc_format;
 pub(in crate::data::executor) struct SourceRow {
     /// The row's position in the shipped source: its place in source order.
     pub index: usize,
-    pub doc: serde_json::Value,
+    /// The row with each column in its stored type.
+    pub doc: Value,
     /// The join column's value. `None` when absent or NULL: the row joins
     /// no target row.
     key: Option<Value>,
@@ -90,7 +91,7 @@ impl JoinSource {
             let index = usize::try_from(global_index).map_err(|_| crate::Error::Internal {
                 detail: format!("source row index {global_index} overflows usize"),
             })?;
-            let doc = doc_format::decode_document(&bytes)?;
+            let doc = doc_format::decode_document_value(&bytes)?;
             let key = typed_key(&bytes, join_col)?.filter(|value| !value.is_null());
             if let Some(this_key) = key.as_ref() {
                 if let Some(other) = source.single_match(this_key)? {

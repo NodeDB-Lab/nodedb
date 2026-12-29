@@ -258,7 +258,7 @@ pub(super) fn run_grace_merge(
         let crs = core.crs_context();
         for item in null_source.into_iter()? {
             let (idx, row_bytes) = item?;
-            let src_doc = doc_format::decode_document(&row_bytes)?;
+            let src_doc = doc_format::decode_document_value(&row_bytes)?;
             if let Some(ins) =
                 classify_merge_insert_row(p.clauses, p.source_alias, &crs, idx, &src_doc)?
             {

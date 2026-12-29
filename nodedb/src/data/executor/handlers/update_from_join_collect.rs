@@ -202,14 +202,7 @@ impl CoreLoop {
             None => return Ok(None),
         };
 
-        let mut merged = target_doc.clone();
-        if let (Some(merged_obj), Some(src_obj)) = (merged.as_object_mut(), source_doc.as_object())
-        {
-            for (k, v) in src_obj {
-                merged_obj.insert(format!("{source_alias}.{k}"), v.clone());
-            }
-        }
-        let merged_ndb: nodedb_types::Value = merged.clone().into();
+        let merged = super::merge_helpers::build_merged(&post, source_doc, source_alias);
         let identity = super::identity_guard::IdentitySnapshot::capture(
             strict_schema,
             declared_primary_key,
@@ -218,20 +211,20 @@ impl CoreLoop {
         );
 
         for (field, update_val) in updates {
-            let val: nodedb_types::Value =
-                match update_val {
-                    UpdateValue::Literal(bytes) => nodedb_types::value_from_msgpack(bytes)
-                        .map_err(|e| crate::Error::Serialization {
+            let val: nodedb_types::Value = match update_val {
+                UpdateValue::Literal(bytes) => {
+                    nodedb_types::value_from_msgpack(bytes).map_err(|e| {
+                        crate::Error::Serialization {
                             format: "msgpack".into(),
                             detail: format!(
                                 "literal assigned to \"{field}\" for document \"{key}\" \
                              of collection \"{target_collection}\" does not decode: {e}"
                             ),
-                        })?,
-                    UpdateValue::Expr(expr) => {
-                        expr.eval(&merged_ndb, crs).map_err(crate::Error::from)?
-                    }
-                };
+                        }
+                    })?
+                }
+                UpdateValue::Expr(expr) => expr.eval(&merged, crs).map_err(crate::Error::from)?,
+            };
             assign_typed(&mut post, &mut target_doc, &mut baseline, field, val);
         }
 

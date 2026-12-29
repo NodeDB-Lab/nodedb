@@ -12,7 +12,7 @@ fn name_of(source: &JoinSource, key: serde_json::Value) -> Option<String> {
         .probe(Some(&Value::from(key)))
         .expect("one source row at most")
         .and_then(|row| row.doc.get("name"))
-        .and_then(serde_json::Value::as_str)
+        .and_then(nodedb_types::Value::as_str)
         .map(str::to_owned)
 }
 

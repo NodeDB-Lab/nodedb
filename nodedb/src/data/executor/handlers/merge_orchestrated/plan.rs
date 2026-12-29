@@ -18,9 +18,7 @@ use nodedb_physical::physical_plan::document::merge_types::{
 use super::super::identity_guard::IdentitySnapshot;
 use super::super::join_source_map::JoinSource;
 use super::super::merge::MergeParams;
-use super::super::merge_helpers::{
-    MergeTarget, build_insert_doc, build_merged, build_update_doc, find_arm,
-};
+use super::super::merge_helpers::{build_insert_doc, build_merged, build_update_doc, find_arm};
 
 /// A matched / not-matched-by-source UPDATE arm resolved to a rewrite.
 pub(in crate::data::executor) struct MergeUpdate {
@@ -107,14 +105,7 @@ fn target_join_field<'a>(
     column.rsplit_once('.').and_then(|(_, bare)| row.get(bare))
 }
 
-/// A stored target row: its typed value, which an arm's body is built
-/// from, and its JSON, which arm selection and expressions read.
-struct DecodedTarget {
-    typed: nodedb_types::Value,
-    doc: serde_json::Value,
-}
-
-/// Decode a stored target row, with its identity injected under
+/// Decode a stored target row to its typed value, with its identity injected under
 /// `identity_column` for a schemaless row whose body lacks that column. Fails
 /// rather than skipping — a row the classifier can't read is not "absent",
 /// and treating it as absent inserts a duplicate of a row that already exists.
@@ -130,7 +121,7 @@ fn decode_target(
     bytes: &[u8],
     strict_schema: &Option<nodedb_types::columnar::StrictSchema>,
     identity_column: &str,
-) -> crate::Result<DecodedTarget> {
+) -> crate::Result<nodedb_types::Value> {
     let mut typed = doc_format::decode_typed_document_or_binary_tuple(
         bytes,
         strict_schema.as_ref(),
@@ -145,8 +136,7 @@ fn decode_target(
             nodedb_types::Value::String(identity.as_str().to_string()),
         );
     }
-    let doc = serde_json::Value::from(typed.clone());
-    Ok(DecodedTarget { typed, doc })
+    Ok(typed)
 }
 
 impl CoreLoop {
@@ -254,10 +244,10 @@ impl CoreLoop {
         let (arm_kind, matched_idx, source_doc, ordinal): (
             MergeClauseKindOp,
             Option<u64>,
-            &serde_json::Value,
+            &nodedb_types::Value,
             u64,
         ) = if let Some(source_row) =
-            source.probe(target_join_field(&target.typed, ctx.target_join_col))?
+            source.probe(target_join_field(&target, ctx.target_join_col))?
         {
             let idx = u64::try_from(source_row.index).unwrap_or(u64::MAX);
             (MergeClauseKindOp::Matched, Some(idx), &source_row.doc, idx)
@@ -268,7 +258,7 @@ impl CoreLoop {
             (
                 MergeClauseKindOp::NotMatchedBySource,
                 None,
-                &serde_json::Value::Null,
+                &nodedb_types::Value::Null,
                 ord,
             )
         };
@@ -298,7 +288,7 @@ impl CoreLoop {
             bytes,
             &target,
             MergeClauseKindOp::NotMatchedBySource,
-            &serde_json::Value::Null,
+            &nodedb_types::Value::Null,
             ordinal,
         )
     }
@@ -309,19 +299,20 @@ impl CoreLoop {
         ctx: &MergeRowCtx<'_>,
         key: StorageKey,
         bytes: &[u8],
-        target: &DecodedTarget,
+        target: &nodedb_types::Value,
         arm_kind: MergeClauseKindOp,
-        source_doc: &serde_json::Value,
+        source_doc: &nodedb_types::Value,
         ordinal: u64,
     ) -> crate::Result<Option<MergeTargetAction>> {
-        let target_doc = &target.doc;
+        let merged;
         let context = if arm_kind == MergeClauseKindOp::Matched {
-            build_merged(target_doc, source_doc, ctx.source_alias)
+            merged = build_merged(target, source_doc, ctx.source_alias);
+            &merged
         } else {
-            target_doc.clone()
+            target
         };
 
-        let Some(arm) = find_arm(ctx.clauses, arm_kind, &context, ctx.crs)? else {
+        let Some(arm) = find_arm(ctx.clauses, arm_kind, context, ctx.crs)? else {
             return Ok(None);
         };
         match &arm.action {
@@ -333,10 +324,7 @@ impl CoreLoop {
                 };
                 let mut updated = build_update_doc(
                     ctx.target_collection,
-                    MergeTarget {
-                        typed: &target.typed,
-                        doc: target_doc,
-                    },
+                    target,
                     source_doc,
                     ctx.source_alias,
                     upd,
@@ -347,7 +335,7 @@ impl CoreLoop {
                     ctx.strict_schema.as_ref(),
                     ctx.declared_primary_key,
                     upd,
-                    target_doc,
+                    &serde_json::Value::from(target.clone()),
                 )
                 .check_unchanged(
                     ctx.target_collection,
@@ -362,14 +350,14 @@ impl CoreLoop {
                 Ok(Some(MergeTargetAction::Update(MergeUpdate {
                     key,
                     body: encode_doc_body(&updated)?,
-                    old_body: encode_doc_body(&target.typed)?,
+                    old_body: encode_doc_body(target)?,
                     assigned,
                     ordinal,
                 })))
             }
             MergeActionOp::Delete => Ok(Some(MergeTargetAction::Delete(MergeDelete {
                 key,
-                body: encode_doc_body(&target.typed)?,
+                body: encode_doc_body(target)?,
                 ordinal,
             }))),
             MergeActionOp::Insert { .. } | MergeActionOp::DoNothing => Ok(None),
@@ -383,12 +371,12 @@ pub(in crate::data::executor) fn classify_merge_insert_row(
     source_alias: &str,
     crs: &nodedb_crs::CrsContext<'_>,
     source_index: u64,
-    source_doc: &serde_json::Value,
+    source_doc: &nodedb_types::Value,
 ) -> crate::Result<Option<MergeInsert>> {
     // Arm conditions read source fields qualified as `<source_alias>.<col>`,
     // matching `build_insert_doc` and the planner's `ColumnNaming::JoinWriteRow`.
     let context = build_merged(
-        &serde_json::Value::Object(Default::default()),
+        &nodedb_types::Value::Object(Default::default()),
         source_doc,
         source_alias,
     );

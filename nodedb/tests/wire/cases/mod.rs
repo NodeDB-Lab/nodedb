@@ -371,6 +371,7 @@ mod merge_insert_atomicity;
 mod merge_insert_cross_engine_visibility;
 mod merge_insert_renamed_source_column;
 mod merge_insert_surrogate_stability;
+mod merge_typed_columns;
 mod merge_update_from_spill;
 mod merge_when_predicates;
 mod min_max_array_operand_type;
