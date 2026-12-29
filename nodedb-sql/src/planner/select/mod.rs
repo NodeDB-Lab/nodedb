@@ -36,6 +36,7 @@ mod text_call;
 mod text_options;
 pub(crate) mod vector_metric;
 mod where_search;
+mod where_search_plans;
 mod where_type;
 mod window_placement;
 
