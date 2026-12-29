@@ -739,6 +739,7 @@ mod sql_undefined_column;
 mod sql_undefined_column_dml;
 mod sql_undefined_column_subquery;
 mod sql_undefined_function;
+mod sql_unsupported_table_factors;
 mod sql_update_expressions;
 mod sql_update_from;
 mod sql_update_from_sources;

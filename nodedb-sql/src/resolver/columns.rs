@@ -538,6 +538,16 @@ impl TableScope {
             self.add(resolved)?;
             return Ok(());
         }
+        if let sqlparser::ast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            self.resolve_table_factor(catalog, functions, temporal, &table_with_joins.relation)?;
+            for join in &table_with_joins.joins {
+                self.resolve_table_factor(catalog, functions, temporal, &join.relation)?;
+            }
+            return Ok(());
+        }
         // Derived subquery, LATERAL or not: register the alias as the relation
         // its projection list exposes — a column reference on the alias
         // resolves without a catalog lookup. A non-LATERAL subquery is planned
@@ -547,10 +557,15 @@ impl TableScope {
         if let sqlparser::ast::TableFactor::Derived {
             lateral,
             subquery,
-            alias: Some(alias),
+            alias,
             ..
         } = factor
         {
+            let Some(alias) = alias else {
+                return Err(SqlError::Unsupported {
+                    detail: "subquery in FROM must have an alias".into(),
+                });
+            };
             let alias_str = crate::reserved::check_ast_identifier(&alias.name)?;
             if !*lateral {
                 crate::resolver::derived::check_materialized_column_aliases(
@@ -586,13 +601,31 @@ impl TableScope {
             })?;
             return Ok(());
         }
+        if let sqlparser::ast::TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        } = factor
+        {
+            return Err(SqlError::FeatureNotSupported {
+                detail: format!("table-valued function '{name}' is not supported"),
+            });
+        }
         if let Some((name, alias)) = table_name_from_factor(factor)? {
             let info = catalog
                 .resolve_relation(DatabaseId::DEFAULT, &name)?
                 .ok_or_else(|| SqlError::UnknownTable { name: name.clone() })?;
             self.add(ResolvedTable { name, alias, info })?;
+            return Ok(());
         }
-        Ok(())
+        match factor {
+            sqlparser::ast::TableFactor::UNNEST { .. } => Err(SqlError::FeatureNotSupported {
+                detail: "UNNEST in FROM is not supported".into(),
+            }),
+            _ => Err(SqlError::FeatureNotSupported {
+                detail: "this FROM clause construct is not supported".into(),
+            }),
+        }
     }
 }
 
@@ -1008,6 +1041,43 @@ mod tests {
         assert!(
             matches!(err, SqlError::AmbiguousColumn { ref column } if column == "id"),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn unsupported_table_factors_return_typed_errors() {
+        use crate::types::{CollectionInfo, SqlCatalog, SqlCatalogError};
+
+        struct EmptyCatalog;
+        impl SqlCatalog for EmptyCatalog {
+            fn get_collection(
+                &self,
+                _database_id: DatabaseId,
+                _name: &str,
+            ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+                Ok(None)
+            }
+        }
+
+        let unnest = crate::plan_sql("SELECT * FROM UNNEST(ARRAY[1, 2]) AS u(x)", &EmptyCatalog)
+            .expect_err("UNNEST must be refused");
+        assert!(
+            matches!(unnest, SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported for UNNEST, got {unnest:?}"
+        );
+
+        let tvf = crate::plan_sql("SELECT * FROM generate_series(1, 3) AS g(x)", &EmptyCatalog)
+            .expect_err("unknown TVF must be refused");
+        assert!(
+            matches!(tvf, SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported for TVF, got {tvf:?}"
+        );
+
+        let unaliased = crate::plan_sql("SELECT * FROM (SELECT 1)", &EmptyCatalog)
+            .expect_err("unaliased subquery in FROM must be refused");
+        assert!(
+            matches!(unaliased, SqlError::Unsupported { ref detail } if detail.contains("alias")),
+            "expected Unsupported mentioning alias for unaliased derived table, got {unaliased:?}"
         );
     }
 }
