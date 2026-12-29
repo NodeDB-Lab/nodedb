@@ -6,9 +6,9 @@
 
 use nodedb_physical::physical_plan::{ResolvedSumTarget, UpdateValue};
 
-use super::lookup::{PeriodLockScope, lookup_period_surrogate, period_key_text};
+use super::lookup::{PeriodLockScope, lookup_period_surrogate, period_key_text_value};
 use crate::control::planner::materialized_sum::ResolvedTargets;
-use crate::control::planner::materialized_sum::recon::recon_scan_rows;
+use crate::control::planner::materialized_sum::recon::recon_scan_row_values;
 use crate::control::security::catalog::PeriodLockDef;
 
 /// What a predicate-driven statement does to each row it matches — decides
@@ -36,7 +36,7 @@ pub(super) async fn resolve_predicate_period_values(
     effect: PeriodLockEffect,
     def: &PeriodLockDef,
 ) -> crate::Result<Vec<ResolvedSumTarget>> {
-    let rows = recon_scan_rows(
+    let rows = recon_scan_row_values(
         scope.state,
         scope.tenant_id,
         scope.database_id,
@@ -53,7 +53,7 @@ pub(super) async fn resolve_predicate_period_values(
     for row in &rows {
         resolve_period_value(scope, def, row, &mut resolved).await?;
         if matches!(effect, PeriodLockEffect::Assign) {
-            let new_row = crate::query::apply_update_assignments(
+            let new_row = crate::query::apply_update_assignments_value(
                 row,
                 updates,
                 &crate::control::crs_context::crs_context_for(scope.state),
@@ -71,10 +71,10 @@ pub(super) async fn resolve_predicate_period_values(
 async fn resolve_period_value(
     scope: &PeriodLockScope<'_>,
     def: &PeriodLockDef,
-    row: &serde_json::Value,
+    row: &nodedb_types::Value,
     resolved: &mut ResolvedTargets,
 ) -> crate::Result<()> {
-    let Some(value) = period_key_text(row, &def.period_column) else {
+    let Some(value) = period_key_text_value(row, &def.period_column) else {
         return Ok(());
     };
     resolved

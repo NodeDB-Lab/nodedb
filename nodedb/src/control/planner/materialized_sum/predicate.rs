@@ -19,7 +19,7 @@ use nodedb_physical::physical_plan::{
 };
 use nodedb_types::id::TxnId;
 
-use super::recon::{read_cut, recon_scan_rows};
+use super::recon::{read_cut, recon_scan_row_values};
 use super::resolve::{lookup_join_value, source_drives_bindings};
 use super::resolve_target::ResolvedTargets;
 use super::settle::{
@@ -83,7 +83,7 @@ pub(super) async fn resolve_predicate_sum_targets(
 
     // The cut the scan's images are validated at, taken before the scan.
     let observed_at = read_cut(state).await?;
-    let rows = recon_scan_rows(
+    let rows = recon_scan_row_values(
         state,
         tenant_id,
         database_id,
@@ -134,16 +134,16 @@ pub(super) async fn resolve_predicate_sum_targets(
 /// The pre-/post-image pair each matched row produces.
 fn predicate_images(
     scope: &PredicateScope,
-    rows: &[serde_json::Value],
+    rows: &[nodedb_types::Value],
     crs: &nodedb_crs::CrsContext<'_>,
-) -> crate::Result<Vec<(Option<serde_json::Value>, Option<serde_json::Value>)>> {
+) -> crate::Result<Vec<(Option<nodedb_types::Value>, Option<nodedb_types::Value>)>> {
     let mut images = Vec::with_capacity(rows.len());
     for row in rows {
         images.push(match scope.effect {
             PredicateEffect::Remove => (Some(row.clone()), None),
             PredicateEffect::Assign => (
                 Some(row.clone()),
-                Some(crate::query::apply_update_assignments(
+                Some(crate::query::apply_update_assignments_value(
                     row,
                     &scope.updates,
                     crs,
@@ -165,14 +165,14 @@ async fn resolve_scanned_rows(
     state: &SharedState,
     bindings: &Arc<Vec<MaterializedSumBinding>>,
     updates: &[(String, UpdateValue)],
-    rows: &[serde_json::Value],
+    rows: &[nodedb_types::Value],
     tenant_id: TenantId,
     database_id: DatabaseId,
     trace_id: TraceId,
 ) -> crate::Result<Vec<ResolvedSumTarget>> {
     let mut resolved = ResolvedTargets::new();
     for binding in bindings.iter() {
-        let join_values = crate::query::binding_join_keys(
+        let join_values = crate::query::binding_join_keys_value(
             binding,
             updates,
             rows,

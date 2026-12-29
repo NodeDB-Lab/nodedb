@@ -172,10 +172,17 @@ fn excluded(column: &str) -> UpdateValue {
     ))
 }
 
-fn amount_of(image: Option<&serde_json::Value>) -> Option<i64> {
+fn amount_of(image: Option<&nodedb_types::Value>) -> Option<i64> {
     image
         .and_then(|row| row.get("amount"))
-        .and_then(serde_json::Value::as_i64)
+        .and_then(|v| match v {
+            nodedb_types::Value::Integer(i) => Some(*i),
+            _ => None,
+        })
+}
+
+fn json_row(value: serde_json::Value) -> nodedb_types::Value {
+    nodedb_types::Value::from(value)
 }
 
 /// The conflict branch's post-image takes its value from the SUBMITTED
@@ -191,7 +198,7 @@ fn an_upsert_conflict_branch_folds_the_submitted_body() {
         vec![("amount".to_string(), excluded("amount"))],
     );
     let scope = stored_row_scope(&op, None).expect("an upsert names its stored row");
-    let stored = serde_json::json!({"account_id": "acc-1", "amount": 25});
+    let stored = json_row(serde_json::json!({"account_id": "acc-1", "amount": 25}));
     let images = images_of(
         &scope,
         Some(&stored),
@@ -211,7 +218,7 @@ fn an_upsert_conflict_branch_folds_the_submitted_body() {
 fn an_upsert_without_conflict_assignments_merges_the_body() {
     let op = upsert_with(body("acc-1", 60), Vec::new());
     let scope = stored_row_scope(&op, None).expect("an upsert names its stored row");
-    let stored = serde_json::json!({"account_id": "acc-1", "amount": 25, "memo": "kept"});
+    let stored = json_row(serde_json::json!({"account_id": "acc-1", "amount": 25, "memo": "kept"}));
     let images = images_of(
         &scope,
         Some(&stored),
@@ -225,7 +232,7 @@ fn an_upsert_without_conflict_assignments_merges_the_body() {
             .1
             .as_ref()
             .and_then(|row| row.get("memo"))
-            .and_then(serde_json::Value::as_str),
+            .and_then(nodedb_types::Value::as_str),
         Some("kept"),
         "a column the body omits survives the merge"
     );
@@ -244,7 +251,7 @@ fn an_upsert_conflict_branch_can_move_the_join_key() {
         ],
     );
     let scope = stored_row_scope(&op, None).expect("an upsert names its stored row");
-    let stored = serde_json::json!({"account_id": "acc-1", "amount": 25});
+    let stored = json_row(serde_json::json!({"account_id": "acc-1", "amount": 25}));
     let images = images_of(
         &scope,
         Some(&stored),
@@ -257,7 +264,7 @@ fn an_upsert_conflict_branch_can_move_the_join_key() {
             .1
             .as_ref()
             .and_then(|row| row.get("account_id"))
-            .and_then(serde_json::Value::as_str),
+            .and_then(nodedb_types::Value::as_str),
         Some("acc-2")
     );
     assert_eq!(amount_of(images[0].1.as_ref()), Some(60));
@@ -299,7 +306,7 @@ fn a_put_onto_an_existing_row_folds_the_body_wholesale() {
     };
 
     let scope = stored_row_scope(&op, None).expect("a put names its stored row");
-    let stored = serde_json::json!({"account_id": "acc-1", "amount": 25});
+    let stored = json_row(serde_json::json!({"account_id": "acc-1", "amount": 25}));
     let images = images_of(
         &scope,
         Some(&stored),
@@ -309,4 +316,58 @@ fn a_put_onto_an_existing_row_folds_the_body_wholesale() {
 
     assert_eq!(images[0].0.as_ref(), Some(&stored));
     assert_eq!(amount_of(images[0].1.as_ref()), Some(60));
+}
+
+#[test]
+fn decimal_assignment_expression_preserves_precision_on_stored_row() {
+    use rust_decimal::Decimal;
+    use std::collections::HashMap;
+    use std::str::FromStr;
+
+    let old_amount = Decimal::from_str("123456789012345678.95").expect("decimal");
+    let step = Decimal::from_str("0.05").expect("decimal");
+    let expected = Decimal::from_str("123456789012345679.00").expect("decimal");
+
+    let mut fields = HashMap::new();
+    fields.insert(
+        "account_id".to_string(),
+        nodedb_types::Value::String("acc-1".to_string()),
+    );
+    fields.insert(
+        "amount".to_string(),
+        nodedb_types::Value::Decimal(old_amount),
+    );
+    let stored = nodedb_types::Value::Object(fields);
+
+    let add_expr = UpdateValue::Expr(nodedb_query::expr::SqlExpr::BinaryOp {
+        left: Box::new(nodedb_query::expr::SqlExpr::Column("amount".to_string())),
+        op: nodedb_query::expr::BinaryOp::Add,
+        right: Box::new(nodedb_query::expr::SqlExpr::Literal(
+            nodedb_types::Value::Decimal(step),
+        )),
+    });
+    let op = DocumentOp::PointUpdate {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "entries"),
+        document_id: "e1".to_string(),
+        surrogate: Some(ROW),
+        pk_bytes: b"e1".to_vec(),
+        updates: vec![("amount".to_string(), add_expr)],
+        returning: None,
+        rls_filters: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::pending_injection(),
+        resolved_sum_targets: Vec::new(),
+        declared_primary_key: None,
+        valid_time: Default::default(),
+    };
+    let scope = stored_row_scope(&op, None).expect("scope");
+    let images = images_of(
+        &scope,
+        Some(&stored),
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("images");
+    assert_eq!(
+        images[0].1.as_ref().and_then(|r| r.get("amount")),
+        Some(&nodedb_types::Value::Decimal(expected))
+    );
 }

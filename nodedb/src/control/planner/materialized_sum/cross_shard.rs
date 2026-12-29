@@ -83,7 +83,9 @@ pub fn append_cross_shard_balance_tasks(
             if sum_target_is_co_resident(source, &binding.target_collection) {
                 continue;
             }
-            for (join_value, delta) in crate::query::binding_insert_deltas(binding, &docs, &crs)? {
+            for (join_value, delta) in
+                crate::query::binding_insert_deltas_value(binding, &docs, &crs)?
+            {
                 // A zero net delta leaves the stored total unchanged, so the
                 // read-modify-write on the target would rewrite the row
                 // byte-for-byte. Shipping a task for it would also make an
@@ -135,7 +137,7 @@ pub fn append_cross_shard_balance_tasks(
 /// surrogate table.
 struct SettleableInsert<'a> {
     collection: &'a str,
-    docs: Vec<serde_json::Value>,
+    docs: Vec<nodedb_types::Value>,
     resolved: &'a [ResolvedSumTarget],
 }
 
@@ -269,12 +271,11 @@ fn defer_binding(plan: &mut PhysicalPlan, target_collection: String) {
 /// A body that will not decode carries no column any binding can read, so it
 /// contributes no delta — the same conclusion the Data-Plane hook reaches for a
 /// submitted body it cannot decode.
-fn decode_bodies<B: AsRef<[u8]>>(bodies: &[B]) -> Vec<serde_json::Value> {
+fn decode_bodies<B: AsRef<[u8]>>(bodies: &[B]) -> Vec<nodedb_types::Value> {
     bodies
         .iter()
-        // A native body reads as the plain body of the same values.
         .filter_map(|body| {
-            crate::data::executor::response_codec::decode_body_plain_json(body.as_ref()).ok()
+            crate::data::executor::response_codec::decode_row_body(body.as_ref()).ok()
         })
         .collect()
 }

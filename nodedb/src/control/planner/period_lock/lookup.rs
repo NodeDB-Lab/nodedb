@@ -40,6 +40,20 @@ pub(super) fn period_key_text(row: &serde_json::Value, period_column: &str) -> O
     }
 }
 
+/// Typed counterpart of [`period_key_text`] over a `nodedb_types::Value` row.
+pub(super) fn period_key_text_value(
+    row: &nodedb_types::Value,
+    period_column: &str,
+) -> Option<String> {
+    match row.get(period_column)? {
+        nodedb_types::Value::String(text)
+        | nodedb_types::Value::Uuid(text)
+        | nodedb_types::Value::Ulid(text) => Some(text.clone()),
+        nodedb_types::Value::Integer(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
 /// Resolve one period value to its reference row's surrogate, `None` when no
 /// reference row names it.
 ///

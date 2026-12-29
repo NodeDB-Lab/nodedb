@@ -87,7 +87,7 @@ pub(super) struct SettleInput<'a> {
     /// `None` on the left is an insert-shaped row and `None` on the right a
     /// delete-shaped one; a join-key MOVE is one pair whose two images carry
     /// different join values, and the fold derives the two-target split itself.
-    pub images: &'a [(Option<serde_json::Value>, Option<serde_json::Value>)],
+    pub images: &'a [(Option<nodedb_types::Value>, Option<nodedb_types::Value>)],
     /// The ONE source row a point-shaped write rewrites, so the OCC entry names
     /// that row. `None` for a predicate-shaped write, whose observation is the
     /// whole collection and whose entry is collection-scoped accordingly.
@@ -157,7 +157,7 @@ pub(super) fn settle_cross_shard_images(
         }
         let mut folded: Vec<crate::query::BindingDelta> = Vec::new();
         for (old, new) in input.images {
-            folded.extend(crate::query::binding_image_deltas(
+            folded.extend(crate::query::binding_image_deltas_value(
                 binding,
                 old.as_ref(),
                 new.as_ref(),
@@ -323,9 +323,12 @@ pub(super) fn co_resident_target_keys(
             continue;
         }
         for (old, new) in input.images {
-            for entry in
-                crate::query::binding_image_deltas(binding, old.as_ref(), new.as_ref(), input.crs)?
-            {
+            for entry in crate::query::binding_image_deltas_value(
+                binding,
+                old.as_ref(),
+                new.as_ref(),
+                input.crs,
+            )? {
                 let key = SumTargetKey::new(&binding.target_collection, entry.join_value);
                 if !keep.contains(&key) {
                     keep.push(key);

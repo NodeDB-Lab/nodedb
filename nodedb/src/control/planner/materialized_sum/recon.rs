@@ -62,7 +62,8 @@ pub(crate) async fn read_cut(state: &SharedState) -> crate::Result<i64> {
 }
 
 /// Scan `collection` for the rows `filters` matches, returning each row's full
-/// decoded document.
+/// typed document, preserving `Decimal`, `Timestamp`, and other
+/// `nodedb_types::Value` tags for plan-time expression evaluation.
 ///
 /// Whole documents rather than a projection: the join column of every binding
 /// the collection drives has to be readable, and so does every column an
@@ -75,14 +76,14 @@ pub(crate) async fn read_cut(state: &SharedState) -> crate::Result<i64> {
 ///
 /// `txn_id` is the open transaction the statement runs in, `None` outside a
 /// transaction block. See the module's transaction view.
-pub(in crate::control::planner) async fn recon_scan_rows(
+pub(in crate::control::planner) async fn recon_scan_row_values(
     state: &SharedState,
     tenant_id: TenantId,
     database_id: DatabaseId,
     txn_id: Option<TxnId>,
     collection: &str,
     filters: Vec<u8>,
-) -> crate::Result<Vec<serde_json::Value>> {
+) -> crate::Result<Vec<nodedb_types::Value>> {
     let scan_plan = PhysicalPlan::Document(DocumentOp::Scan {
         collection: nodedb_types::QualifiedCollection::from_stored(
             database_id,
@@ -106,7 +107,7 @@ pub(in crate::control::planner) async fn recon_scan_rows(
         execute_read(state, tenant_id, database_id, txn_id, collection, scan_plan).await?;
     let mut rows = Vec::new();
     for payload in &payloads {
-        rows.extend(decode_rows(payload.as_slice())?);
+        rows.extend(decode_row_values(payload.as_slice())?);
     }
     Ok(rows)
 }
@@ -114,7 +115,7 @@ pub(in crate::control::planner) async fn recon_scan_rows(
 /// Read the ONE stored row `surrogate` addresses, or `None` when no such row
 /// exists.
 ///
-/// The point-shaped counterpart of [`recon_scan_rows`], for the write plans that
+/// The point-shaped counterpart of [`recon_scan_row_values`], for the write plans that
 /// name a single row and carry no body: `PointUpdate` and `PointDelete` read
 /// their join key off this image, and `PointPut` / `Upsert` read off it the join
 /// key the row is ABOUT to leave, which the submitted body cannot report.
@@ -204,22 +205,54 @@ async fn execute_read(
     Ok(outcome.payloads)
 }
 
-/// Decode a `DocumentOp::Scan` payload into one document per row.
+/// Typed counterpart of [`recon_point_row`], preserving `nodedb_types::Value`
+/// tags so plan-time assignment evaluation matches the Data Plane.
+pub(crate) async fn recon_point_row_value(
+    state: &SharedState,
+    tenant_id: TenantId,
+    database_id: DatabaseId,
+    txn_id: Option<TxnId>,
+    collection: &str,
+    document_id: &str,
+    surrogate: Surrogate,
+) -> crate::Result<Option<nodedb_types::Value>> {
+    let get_plan = PhysicalPlan::Document(DocumentOp::PointGet {
+        collection: nodedb_types::QualifiedCollection::from_stored(
+            database_id,
+            collection.to_owned(),
+        )?,
+        document_id: document_id.to_owned(),
+        surrogate: Some(surrogate),
+        pk_bytes: document_id.as_bytes().to_vec(),
+        rls_filters: Vec::new(),
+        system_time: nodedb_types::SystemTimeScope::Current,
+        valid_at_ms: None,
+        include_version: false,
+    });
+
+    let payloads =
+        execute_read(state, tenant_id, database_id, txn_id, collection, get_plan).await?;
+    Ok(payloads
+        .iter()
+        .find(|payload| !payload.is_empty())
+        .and_then(|payload| {
+            crate::data::executor::response_codec::decode_row_body(payload.as_slice()).ok()
+        }))
+}
+
+/// Decode a `DocumentOp::Scan` payload into one typed row per document.
 ///
 /// The scan answers `{id, data}` envelopes, so each row's body is its `data`.
 /// A payload in no row shape is an error. A row body that will not decode
 /// carries no readable column, so it contributes no join value; it is left to
 /// the write path, which fails on the same body rather than silently
-/// mis-accounting it. A native body reads as the plain body of the same
-/// values.
-fn decode_rows(payload: &[u8]) -> crate::Result<Vec<serde_json::Value>> {
+/// mis-accounting it.
+fn decode_row_values(payload: &[u8]) -> crate::Result<Vec<nodedb_types::Value>> {
     Ok(crate::data::executor::response_codec::scan_rows_in_context(
         payload,
         crate::data::executor::response_codec::RowContext::ScanEnvelope,
     )?
     .into_iter()
-    .filter_map(|(_, body)| {
-        crate::data::executor::response_codec::decode_body_plain_json(&body).ok()
-    })
+    .filter_map(|(_, body)| crate::data::executor::response_codec::decode_row_body(&body).ok())
     .collect())
 }

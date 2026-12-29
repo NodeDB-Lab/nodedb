@@ -31,6 +31,20 @@ pub(super) fn json_join_key(value: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Render a scalar typed join key to the target primary-key string form:
+/// strings/UUIDs/ULIDs verbatim, exact integers as decimal, booleans as
+/// `"true"`/`"false"`. Floats, nulls, arrays, and objects yield `None`.
+pub(super) fn value_join_key(value: &nodedb_types::Value) -> Option<String> {
+    match value {
+        nodedb_types::Value::String(s)
+        | nodedb_types::Value::Uuid(s)
+        | nodedb_types::Value::Ulid(s) => Some(s.clone()),
+        nodedb_types::Value::Integer(i) => Some(i.to_string()),
+        nodedb_types::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
 /// The row's join-key value, or `None` when the row does not participate in the
 /// binding at all.
 ///
@@ -42,6 +56,14 @@ pub fn binding_join_value(
     doc: &serde_json::Value,
 ) -> Option<String> {
     doc.get(&binding.join_column).and_then(json_join_key)
+}
+
+/// Typed counterpart of [`binding_join_value`] over a `nodedb_types::Value` row.
+pub fn binding_join_value_typed(
+    binding: &MaterializedSumBinding,
+    doc: &nodedb_types::Value,
+) -> Option<String> {
+    doc.get(&binding.join_column).and_then(value_join_key)
 }
 
 /// Evaluate the binding's value expression against one row image.
@@ -56,11 +78,33 @@ pub fn binding_amount(
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Decimal> {
     let row = nodedb_types::Value::from(doc.clone());
+    binding_amount_value(binding, &row, crs)
+}
+
+/// Typed counterpart of [`binding_amount`]: evaluates the value expression
+/// directly over a `nodedb_types::Value` row so `Decimal`, `NaiveDateTime`,
+/// and `DateTime` tags survive arithmetic and comparisons.
+pub fn binding_amount_value(
+    binding: &MaterializedSumBinding,
+    row: &nodedb_types::Value,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Decimal> {
     let evaluated = binding
         .value_expr
-        .eval(&row, crs)
+        .eval(row, crs)
         .map_err(crate::Error::from)?;
-    Ok(json_to_decimal(&serde_json::Value::from(evaluated)).unwrap_or(Decimal::ZERO))
+    Ok(value_to_decimal(&evaluated).unwrap_or(Decimal::ZERO))
+}
+
+/// Convert a typed `nodedb_types::Value` to `rust_decimal::Decimal`.
+pub fn value_to_decimal(v: &nodedb_types::Value) -> Option<Decimal> {
+    match v {
+        nodedb_types::Value::Decimal(d) => Some(*d),
+        nodedb_types::Value::Integer(i) => Some(Decimal::from(*i)),
+        nodedb_types::Value::Float(f) => Decimal::try_from(*f).ok(),
+        nodedb_types::Value::String(s) => s.parse::<Decimal>().ok(),
+        _ => None,
+    }
 }
 
 /// Convert a JSON value to `rust_decimal::Decimal`.
@@ -118,6 +162,29 @@ pub fn binding_insert_deltas(
             continue;
         };
         let amount = binding_amount(binding, doc, crs)?;
+        match totals.iter().position(|(value, _)| *value == join_value) {
+            Some(index) => {
+                totals[index].1 =
+                    checked_decimal_add(totals[index].1, amount, &binding.target_collection)?;
+            }
+            None => totals.push((join_value, amount)),
+        }
+    }
+    Ok(totals)
+}
+
+/// Typed counterpart of [`binding_insert_deltas`] over `nodedb_types::Value` rows.
+pub fn binding_insert_deltas_value(
+    binding: &MaterializedSumBinding,
+    docs: &[nodedb_types::Value],
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Vec<(String, Decimal)>> {
+    let mut totals: Vec<(String, Decimal)> = Vec::new();
+    for doc in docs {
+        let Some(join_value) = binding_join_value_typed(binding, doc) else {
+            continue;
+        };
+        let amount = binding_amount_value(binding, doc, crs)?;
         match totals.iter().position(|(value, _)| *value == join_value) {
             Some(index) => {
                 totals[index].1 =
