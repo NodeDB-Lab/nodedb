@@ -458,6 +458,7 @@ mod resp_auth_lockout;
 mod resp_governed_write;
 mod resp_scan_redacted_primary_key;
 mod resp_set_nx_xx;
+mod resp_ttl_absent_key;
 mod restart_after_soft_drop;
 mod restart_refused_write_not_resurrected;
 mod restart_skipped_insert_not_resurrected;

@@ -165,6 +165,13 @@ async fn execute_through_gateway(
     session: &RespSession,
     checked: CloneCheckedTask,
 ) -> crate::Result<Response> {
+    let allow_not_found = matches!(
+        checked.plan(),
+        PhysicalPlan::Kv(
+            nodedb_physical::physical_plan::KvOp::Expire { .. }
+                | nodedb_physical::physical_plan::KvOp::Persist { .. }
+        )
+    );
     let gateway = state.installed_gateway()?;
     let gw_ctx = QueryContext {
         tenant_id: session.tenant_id,
@@ -173,12 +180,20 @@ async fn execute_through_gateway(
         txn_id: None,
         linearizable: true,
     };
-    gateway
-        .execute_response(&gw_ctx, checked)
-        .await
-        .map_err(|e| crate::Error::Bridge {
+    match gateway.execute_response(&gw_ctx, checked).await {
+        Ok(resp) => Ok(resp),
+        Err(crate::Error::DataPlane(crate::bridge::envelope::ErrorCode::NotFound))
+            if allow_not_found =>
+        {
+            let mut resp = bare_ok_response(RequestId::new(0));
+            resp.status = Status::Error;
+            resp.error_code = Some(Box::new(crate::bridge::envelope::ErrorCode::NotFound));
+            Ok(resp)
+        }
+        Err(e) => Err(crate::Error::Bridge {
             detail: GatewayErrorMap::to_resp(&e),
-        })
+        }),
+    }
 }
 
 /// Refuse the command when a covering scope's hard quota is already spent.

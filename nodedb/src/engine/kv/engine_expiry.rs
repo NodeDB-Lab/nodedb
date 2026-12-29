@@ -129,6 +129,9 @@ impl KvEngine {
         if live_at_ms.is_some_and(|now_ms| meta.has_ttl && now_ms >= meta.expire_at_ms) {
             return false;
         }
+        if expire_at == NO_EXPIRY && live_at_ms.is_some() && !meta.has_ttl {
+            return false;
+        }
 
         let ordinal = self.write_ordinal();
         self.bump_write_epoch(tkey);
