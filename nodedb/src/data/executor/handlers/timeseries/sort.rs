@@ -11,10 +11,11 @@
 use std::cmp::Ordering;
 
 use nodedb_physical::physical_plan::SortKeySpec;
-use nodedb_types::json_msgpack::instant_from_ext;
+use nodedb_query::value_ops::compare_sort_values;
+use nodedb_types::Value;
 
 use crate::data::executor::handlers::document::sort::compare::{is_decimal_key, native_decimal};
-use crate::util::rmpv_value::{rmpv_to_value, value_to_rmpv};
+use crate::util::rmpv_value::rmpv_to_value;
 
 /// Sort materialized result rows by the planner's ORDER BY terms.
 ///
@@ -42,7 +43,7 @@ pub(in crate::data::executor) fn sort_rows_with(
         return Ok(());
     }
 
-    let keyed: Vec<Vec<rmpv::Value>> = rows
+    let keyed: Vec<Vec<Value>> = rows
         .iter()
         .map(|row| eval_row_keys(row, sort_keys, crs))
         .collect::<crate::Result<Vec<_>>>()?;
@@ -62,13 +63,13 @@ fn eval_row_keys(
     row: &rmpv::Value,
     sort_keys: &[SortKeySpec],
     crs: &nodedb_crs::CrsContext<'_>,
-) -> crate::Result<Vec<rmpv::Value>> {
+) -> crate::Result<Vec<Value>> {
     let mut out = Vec::with_capacity(sort_keys.len());
-    let mut row_value: Option<nodedb_types::Value> = None;
+    let mut row_value: Option<Value> = None;
 
     for key in sort_keys {
         if let Some(field) = key.as_column() {
-            out.push(field_of(row, field).cloned().unwrap_or(rmpv::Value::Nil));
+            out.push(field_of(row, field).map_or(Value::Null, cell_value));
             continue;
         }
 
@@ -78,29 +79,28 @@ fn eval_row_keys(
             Some(ref v) => v,
             None => row_value.insert(rmpv_to_value(row)),
         };
-        let evaluated = key.expr.eval(value, crs).map_err(crate::Error::from)?;
-        out.push(value_to_rmpv(&evaluated));
+        out.push(key.expr.eval(value, crs).map_err(crate::Error::from)?);
     }
     Ok(out)
 }
 
 fn compare_key_rows(
-    a: &[rmpv::Value],
-    b: &[rmpv::Value],
+    a: &[Value],
+    b: &[Value],
     sort_keys: &[SortKeySpec],
     decimal_keys: &[bool],
 ) -> Ordering {
     for (idx, key) in sort_keys.iter().enumerate() {
-        let av = a.get(idx).filter(|v| !matches!(v, rmpv::Value::Nil));
-        let bv = b.get(idx).filter(|v| !matches!(v, rmpv::Value::Nil));
+        let av = a.get(idx).unwrap_or(&Value::Null);
+        let bv = b.get(idx).unwrap_or(&Value::Null);
         // NULL placement comes from the key's NULLS FIRST/LAST setting, which
         // the sort direction never flips.
-        let ord = match key.order_nulls(av.is_none(), bv.is_none()) {
+        let ord = match key.order_nulls(av.is_null(), bv.is_null()) {
             Some(ord) => ord,
             None if is_decimal_key(decimal_keys, idx) => {
-                key.direct(compare_decimals(av, bv).unwrap_or_else(|| compare_values(av, bv)))
+                key.direct(compare_decimals(av, bv).unwrap_or_else(|| compare_sort_values(av, bv)))
             }
-            None => key.direct(compare_values(av, bv)),
+            None => key.direct(compare_sort_values(av, bv)),
         };
         if ord != Ordering::Equal {
             return ord;
@@ -111,10 +111,8 @@ fn compare_key_rows(
 
 /// The order of two decimal key cells, each its text or a number. `None`
 /// when a side does not read as a decimal.
-fn compare_decimals(a: Option<&rmpv::Value>, b: Option<&rmpv::Value>) -> Option<Ordering> {
-    let a = native_decimal(&rmpv_to_value(a?))?;
-    let b = native_decimal(&rmpv_to_value(b?))?;
-    Some(a.cmp(&b))
+fn compare_decimals(a: &Value, b: &Value) -> Option<Ordering> {
+    Some(native_decimal(a)?.cmp(&native_decimal(b)?))
 }
 
 /// Look up a field in an rmpv map row. `None` for a non-map row or a missing
@@ -133,60 +131,14 @@ fn field_of<'a>(row: &'a rmpv::Value, field: &str) -> Option<&'a rmpv::Value> {
         .filter(|value| !matches!(value, rmpv::Value::Nil))
 }
 
-fn compare_values(a: Option<&rmpv::Value>, b: Option<&rmpv::Value>) -> Ordering {
-    // NULL / absent sorts last in ascending order (PostgreSQL default).
-    let (a, b) = match (a, b) {
-        (Some(a), Some(b)) => (a, b),
-        (None, None) => return Ordering::Equal,
-        (None, Some(_)) => return Ordering::Greater,
-        (Some(_), None) => return Ordering::Less,
-    };
-    if let (Some(x), Some(y)) = (as_number(a), as_number(b)) {
-        // Exact: integers never round through f64. NaN sorts above every
-        // number and equals NaN. Both sides are numbers, so an order exists.
-        if let Some(order) = nodedb_query::value_ops::numeric_order(&x, &y) {
-            return order;
+/// The value of a stored cell. An integer stays exact: a `u64` above
+/// `i64::MAX` is an integral `Decimal`.
+fn cell_value(cell: &rmpv::Value) -> Value {
+    match cell {
+        rmpv::Value::Integer(n) if n.as_i64().is_none() => {
+            n.as_u64().map_or(Value::Null, Value::from_u64)
         }
-    }
-    match (a, b) {
-        (rmpv::Value::String(x), rmpv::Value::String(y)) => {
-            x.as_str().unwrap_or("").cmp(y.as_str().unwrap_or(""))
-        }
-        (rmpv::Value::Boolean(x), rmpv::Value::Boolean(y)) => x.cmp(y),
-        // A declared instant column, and a computed key that evaluates to an
-        // instant, arrive as the instant ext; two instants order by their
-        // epoch microseconds.
-        (rmpv::Value::Ext(tx, px), rmpv::Value::Ext(ty, py)) => {
-            match (instant_from_ext(*tx, px), instant_from_ext(*ty, py)) {
-                (Some((_, x)), Some((_, y))) => x.cmp(&y),
-                _ => Ordering::Equal,
-            }
-        }
-        // Exotic shapes never appear in a timeseries result row; keep the
-        // order stable rather than inventing one.
-        _ => Ordering::Equal,
-    }
-}
-
-/// Numeric view of a value, so an integer column and a float column compare
-/// against each other the way SQL expects. An integer stays exact: a `u64`
-/// above `i64::MAX` is an integral `Decimal`.
-fn as_number(value: &rmpv::Value) -> Option<nodedb_types::Value> {
-    match value {
-        rmpv::Value::Integer(n) => match (n.as_i64(), n.as_u64()) {
-            (Some(i), _) => Some(nodedb_types::Value::Integer(i)),
-            (None, Some(u)) => Some(nodedb_types::Value::from_u64(u)),
-            (None, None) => None,
-        },
-        rmpv::Value::F32(f) => Some(nodedb_types::Value::Float(f64::from(*f))),
-        rmpv::Value::F64(f) => Some(nodedb_types::Value::Float(*f)),
-        rmpv::Value::Ext(ext_type, payload) => {
-            match nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload)? {
-                decimal @ nodedb_types::Value::Decimal(_) => Some(decimal),
-                _ => None,
-            }
-        }
-        _ => None,
+        _ => rmpv_to_value(cell),
     }
 }
 

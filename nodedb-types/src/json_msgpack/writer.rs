@@ -209,7 +209,7 @@ pub(crate) fn write_native_value<W: Write>(
         }
         crate::Value::DateTime(dt) => write_instant_ext(writer, InstantKind::Utc, dt.micros),
         crate::Value::NaiveDateTime(dt) => write_instant_ext(writer, InstantKind::Naive, dt.micros),
-        crate::Value::Duration(d) => writer.write_string(&d.to_string()),
+        crate::Value::Duration(d) => writer.write_string(&d.to_pg_interval()),
         crate::Value::Decimal(d) => match crate::Value::decimal_as_wide_u64(d) {
             Some(u) => writer.write_u64(u),
             None => writer.write_ext(super::scalar_ext::EXT_DECIMAL, &d.serialize()),

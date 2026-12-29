@@ -100,7 +100,7 @@ pub fn value_to_rmpv(v: &Value) -> rmpv::Value {
         ),
         Value::DateTime(dt) => instant_ext(InstantKind::Utc, dt.micros),
         Value::NaiveDateTime(dt) => instant_ext(InstantKind::Naive, dt.micros),
-        Value::Duration(d) => rmpv::Value::String(d.to_string().into()),
+        Value::Duration(d) => rmpv::Value::String(d.to_pg_interval().into()),
         Value::Decimal(d) => match Value::decimal_as_wide_u64(d) {
             Some(u) => rmpv::Value::Integer(u.into()),
             None => rmpv::Value::Ext(
