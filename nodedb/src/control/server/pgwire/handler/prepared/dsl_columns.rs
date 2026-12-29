@@ -47,8 +47,33 @@ pub(super) fn resolve_dsl(
 /// `sql` carries no `$N` placeholder: the caller replaced each one with `NULL`,
 /// because the DSL parsers accept no placeholder and a column list does not
 /// depend on the bound values.
+fn skip_leading_ws_and_comments(mut sql: &str) -> &str {
+    loop {
+        let trimmed = sql.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            sql = rest.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(rest) = trimmed.strip_prefix("/*") {
+            sql = rest.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn is_graph_read_sql(sql: &str) -> bool {
+    let mut words = skip_leading_ws_and_comments(sql).split_whitespace();
+    words
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("GRAPH"))
+        && words.next().is_some_and(|w| {
+            w.eq_ignore_ascii_case("TRAVERSE")
+                || w.eq_ignore_ascii_case("NEIGHBORS")
+                || w.eq_ignore_ascii_case("PATH")
+        })
+}
+
 fn is_graph_rag_fusion_sql(sql: &str) -> bool {
-    let mut words = sql.split_whitespace();
+    let mut words = skip_leading_ws_and_comments(sql).split_whitespace();
     words
         .next()
         .is_some_and(|w| w.eq_ignore_ascii_case("GRAPH"))
@@ -63,6 +88,11 @@ pub(super) fn dsl_result_columns(sql: &str) -> Vec<ResultColumn> {
     if let Some(spec) = crate::control::server::shared::ddl::neutral::router::describe_columns(sql)
     {
         return spec_columns(spec);
+    }
+    if is_graph_read_sql(sql) {
+        return spec_columns(
+            crate::control::server::shared::ddl::neutral::graph_ops::GRAPH_RESULT_COLUMNS,
+        );
     }
     if is_graph_rag_fusion_sql(sql) {
         return crate::control::server::response_shape::compose::graph_rag::HIT_COLUMNS

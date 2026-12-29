@@ -7,10 +7,11 @@
 ///
 /// Handles:
 /// - `"[0.1, 0.2, 0.3]"` (JSON-style)
+/// - `"{0.1, 0.2, 0.3}"` (PostgreSQL `float4[]` text output)
 /// - `"ARRAY[0.1, 0.2, 0.3]"` (SQL literal)
 /// - `"ArrayLiteral([Literal(Float(0.9)), Literal(Float(0.1)), ...])"` (sqlparser debug repr)
 ///
-/// Bare numbers (`"7"`) and non-finite values (`"nan"`, `"inf"`) are refused.
+/// Bare numbers (`"7"`), empty arrays (`"{}"`), and non-finite values (`"nan"`, `"inf"`) are refused.
 pub fn parse_vector_string(s: &str) -> Option<Vec<f32>> {
     if crate::starts_with_ascii_case_insensitive(s, "ARRAY[") && s.ends_with(']') {
         let start = "ARRAY[".len();
@@ -23,6 +24,14 @@ pub fn parse_vector_string(s: &str) -> Option<Vec<f32>> {
 
     if s.starts_with('[') && s.ends_with(']') {
         return parse_float_list(&s[1..s.len() - 1]);
+    }
+
+    if s.starts_with('{') && s.ends_with('}') {
+        let floats = parse_float_list(&s[1..s.len() - 1])?;
+        if floats.is_empty() {
+            return None;
+        }
+        return Some(floats);
     }
 
     if s.starts_with("ArrayLiteral(") {
@@ -73,11 +82,15 @@ mod tests {
             parse_vector_string("array[0.5, -0.5]"),
             Some(vec![0.5, -0.5])
         );
+        assert_eq!(parse_vector_string("{1,0.5,0}"), Some(vec![1.0, 0.5, 0.0]));
+        assert_eq!(parse_vector_string("{ 1.0, -2.5 }"), Some(vec![1.0, -2.5]));
     }
 
     #[test]
     fn rejects_bare_numbers_and_non_finite() {
         assert_eq!(parse_vector_string("7"), None);
+        assert_eq!(parse_vector_string("{}"), None);
+        assert_eq!(parse_vector_string("{1.0, nan}"), None);
         assert_eq!(parse_vector_string("[1.0, nan]"), None);
         assert_eq!(parse_vector_string("[1.0, inf]"), None);
         assert_eq!(parse_vector_string("bad"), None);

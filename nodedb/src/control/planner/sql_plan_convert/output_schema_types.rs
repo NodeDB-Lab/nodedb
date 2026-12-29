@@ -321,6 +321,49 @@ fn math_function_type(name: &str, args: &[SqlExpr], types: ColumnTypes<'_>) -> O
         },
         "ceil" | "ceiling" | "floor" | "sign" => exact_or_float(),
         "now" | "current_timestamp" => DdlColType::Timestamptz,
+        "coalesce" => {
+            let mut arg_types = args
+                .iter()
+                .filter(|a| !matches!(a, SqlExpr::Literal(SqlValue::Null)))
+                .map(|a| infer_computed_expr_type_scoped(a, types));
+            let Some(mut acc) = arg_types.next() else {
+                return Some(DdlColType::Text);
+            };
+            for ty in arg_types {
+                if ty == acc {
+                    continue;
+                }
+                match (numeric_class(acc), numeric_class(ty)) {
+                    (Some(NumericClass::Integer), Some(NumericClass::Integer)) => {
+                        let rank = |c: DdlColType| match c {
+                            DdlColType::Int8 => 3,
+                            DdlColType::Int4 => 2,
+                            DdlColType::Int2 => 1,
+                            _ => 0,
+                        };
+                        acc = if rank(ty) > rank(acc) { ty } else { acc };
+                    }
+                    (Some(NumericClass::Float), Some(_)) | (Some(_), Some(NumericClass::Float)) => {
+                        acc = DdlColType::Float8;
+                    }
+                    (Some(NumericClass::Numeric), Some(NumericClass::Integer))
+                    | (Some(NumericClass::Integer), Some(NumericClass::Numeric)) => {
+                        acc = DdlColType::Numeric;
+                    }
+                    _ => return Some(DdlColType::Text),
+                }
+            }
+            acc
+        }
+        "length" | "char_length" | "character_length" => DdlColType::Int8,
+        "vector_distance"
+        | "vector_cosine_distance"
+        | "vector_neg_inner_product"
+        | "st_distance"
+        | "bm25_score"
+        | "sparse_score"
+        | "rrf_score" => DdlColType::Float8,
+        "st_dwithin" | "st_contains" | "st_intersects" | "st_within" => DdlColType::Bool,
         "round" => match first() {
             Some(NumericClass::Integer) if args.len() >= 2 => DdlColType::Numeric,
             _ => exact_or_float(),
