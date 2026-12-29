@@ -34,10 +34,11 @@ pub(in crate::data::executor) struct ProviderScanParams<'a> {
     pub limit: Option<usize>,
     pub offset: usize,
     pub distinct: bool,
-    /// True when the coordinator materialized this `ProviderScan` from a
-    /// merged join body (`GatheredSource::MergedJoin`). Gates left-wins
-    /// `with_bare_names` expansion without sniffing row keys.
-    pub merged_join: bool,
+    /// The side qualifiers of the merged join body the coordinator gathered
+    /// these rows from (`GatheredSource::MergedJoin`), `None` for any other
+    /// body. Gates left-wins `with_bare_names` expansion without sniffing row
+    /// keys, and names the columns an unmatched row lacks.
+    pub join_sides: Option<&'a [String]>,
 }
 
 impl CoreLoop {
@@ -63,8 +64,10 @@ impl CoreLoop {
             limit,
             offset,
             distinct,
-            merged_join,
+            join_sides,
         } = params;
+        let merged_join = join_sides.is_some();
+        let join_sides = join_sides.unwrap_or_default();
         // ── 1. Decode the flat msgpack row array (or spilled frame file). ────
         // ProviderScan rows are flat column maps *by contract*: catalog and
         // constant results are produced flat, and a gathered storage side is
@@ -211,7 +214,7 @@ impl CoreLoop {
             let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
             let mut unique = Vec::with_capacity(rows.len());
             for row in rows {
-                let key = distinct_row_key(&row, projection);
+                let key = distinct_row_key(&row, projection, join_sides);
                 let key = match key {
                     Ok(key) => key,
                     Err(error) => return self.response_error(task, error),
@@ -238,7 +241,7 @@ impl CoreLoop {
         } else {
             match rows
                 .into_iter()
-                .map(|row| project_row_by_names(&row, projection))
+                .map(|row| project_row_by_names(&row, projection, join_sides))
                 .collect::<crate::Result<Vec<_>>>()
             {
                 Ok(rows) => rows,
@@ -325,12 +328,16 @@ fn strip_synthetic_keys(
 /// The DISTINCT identity of `row` as projected: its column/value pairs by
 /// canonical value identity, so `5`, `5.0` and `5.00` are one value and a
 /// plain row and a native row of the same values are one row.
-fn distinct_row_key(row: &[u8], projection: &[String]) -> crate::Result<Vec<String>> {
+fn distinct_row_key(
+    row: &[u8],
+    projection: &[String],
+    join_sides: &[String],
+) -> crate::Result<Vec<String>> {
     let projected;
     let row = if projection.is_empty() {
         row
     } else {
-        projected = project_row_by_names(row, projection)?;
+        projected = project_row_by_names(row, projection, join_sides)?;
         &projected
     };
     crate::util::value_identity::named_row_identity(row)
@@ -342,6 +349,13 @@ fn qualified_star_keeps(name: &str, key: &str) -> bool {
     name.strip_suffix(".*").is_some_and(|qualifier| {
         key.strip_prefix(qualifier)
             .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// Whether `name` is `side.column` for one of `join_sides`.
+fn names_join_side(name: &str, join_sides: &[String]) -> bool {
+    name.rsplit_once('.').is_some_and(|(qualifier, column)| {
+        column != "*" && join_sides.iter().any(|side| side == qualifier)
     })
 }
 
@@ -412,7 +426,15 @@ fn read_spilled_flat_rows(
 /// their `alias.column` prefix, so an exact-only match would project every
 /// merged row down to nothing. This mirrors the qualified-then-bare lookup the
 /// response shaper performs on the same rows.
-fn project_row_by_names(row: &[u8], projection: &[String]) -> crate::Result<Vec<u8>> {
+///
+/// A name qualified by one of `join_sides` is a column of that side only. When
+/// the row lacks it, an outer join found no match, and it is written as NULL:
+/// the bare name belongs to the other side.
+fn project_row_by_names(
+    row: &[u8],
+    projection: &[String],
+    join_sides: &[String],
+) -> crate::Result<Vec<u8>> {
     let view = ObjectView::new(row).map_err(provider_decode_error)?;
     let fields: Vec<(&str, &[u8])> = view
         .fields()
@@ -432,7 +454,7 @@ fn project_row_by_names(row: &[u8], projection: &[String]) -> crate::Result<Vec<
             if p_bare == *key {
                 // Keep the bare left-wins key when the requested name is
                 // alias-qualified (e.g. `t.id`) and no exact `t.id` exists.
-                return !fields.iter().any(|(k, _)| k == p);
+                return !names_join_side(p, join_sides) && !fields.iter().any(|(k, _)| k == p);
             }
             // Legacy fallback when the caller did not run `with_bare_names`:
             // bare projection `payload` matches `a.payload` if no bare key
@@ -441,6 +463,17 @@ fn project_row_by_names(row: &[u8], projection: &[String]) -> crate::Result<Vec<
         });
         if keep {
             entries.push((*key, *value));
+        }
+    }
+    let null = match view.format() {
+        ObjectFormat::Native => {
+            zerompk::to_msgpack_vec(&nodedb_types::Value::Null).map_err(provider_decode_error)?
+        }
+        ObjectFormat::Plain => vec![0xc0],
+    };
+    for name in projection {
+        if names_join_side(name, join_sides) && !entries.iter().any(|(key, _)| key == name) {
+            entries.push((name, &null));
         }
     }
     let mut bytes = Vec::with_capacity(row.len());

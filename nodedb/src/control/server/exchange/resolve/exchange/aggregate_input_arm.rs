@@ -96,12 +96,9 @@ pub(super) async fn resolve_aggregate_input(
         return Ok(rebuild(input));
     }
 
-    let merged_join = super::post_process_arm::is_merged_join_body(&input);
+    let join_sides = super::join_sides::merged_join_sides(&input);
     let ChildRows { rows, mut sources } =
         materialize_child_rows(state, ctx, captures, *input).await?;
-    if merged_join && !sources.contains(&nodedb_physical::physical_plan::GatheredSource::MergedJoin)
-    {
-        sources.push(nodedb_physical::physical_plan::GatheredSource::MergedJoin);
-    }
+    super::join_sides::record_join_sides(&mut sources, join_sides);
     Ok(rebuild(Box::new(provider_scan_of_rows(rows, sources))))
 }

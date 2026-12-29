@@ -296,7 +296,7 @@ fn collect_sources(
                         // renamed column is masked by `RenamedColumn`.
                         GatheredSource::Tenant
                         | GatheredSource::Renamed(_)
-                        | GatheredSource::MergedJoin => {}
+                        | GatheredSource::MergedJoin(_) => {}
                     }
                 }
                 return;

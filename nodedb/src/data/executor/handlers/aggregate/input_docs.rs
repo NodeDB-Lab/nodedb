@@ -35,7 +35,7 @@ impl CoreLoop {
             sub_plan,
             nodedb_physical::physical_plan::PhysicalPlan::Query(
                 nodedb_physical::physical_plan::QueryOp::ProviderScan { sources, .. }
-            ) if sources.iter().any(|s| matches!(s, nodedb_physical::physical_plan::GatheredSource::MergedJoin))
+            ) if sources.iter().any(|s| matches!(s, nodedb_physical::physical_plan::GatheredSource::MergedJoin(_)))
         );
         match crate::data::executor::response_codec::decode_response_to_docs(&sub_response) {
             Some(docs) if merged_join => docs

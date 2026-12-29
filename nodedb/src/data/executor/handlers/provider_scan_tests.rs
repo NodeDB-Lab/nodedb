@@ -13,7 +13,7 @@ fn native_provider_projection_preserves_types_and_qualified_names() {
         .collect(),
     ))
     .expect("native row");
-    let projected = project_row_by_names(&row, &["payload".into()]).expect("project");
+    let projected = project_row_by_names(&row, &["payload".into()], &[]).expect("project");
     let doc = nodedb_types::object_msgpack::decode_object(&projected).expect("object");
     assert_eq!(doc.get("a.payload"), Some(&value));
     assert!(doc.get("a.other").is_none());
@@ -36,8 +36,8 @@ fn distinct_keys_match_plain_and_native_shapes_without_losing_rich_types() {
     .expect("native row");
     let projection = ["key".into()];
     assert_eq!(
-        distinct_row_key(&plain, &projection).expect("plain key"),
-        distinct_row_key(&native, &projection).expect("native key")
+        distinct_row_key(&plain, &projection, &[]).expect("plain key"),
+        distinct_row_key(&native, &projection, &[]).expect("native key")
     );
     let uuid = zerompk::to_msgpack_vec(&Value::Object(
         [("key".into(), Value::Uuid("uuid".into()))]
@@ -61,5 +61,39 @@ fn distinct_keys_match_plain_and_native_shapes_without_losing_rich_types() {
 fn provider_rows_reject_truncation_and_nonobjects() {
     for payload in [&[0x91][..], &[0x91, 1][..], &[0x90, 0xc0][..]] {
         assert!(decode_flat_row_array(payload).is_err());
+    }
+}
+
+/// An unmatched row of an outer join holds only its own side. A column of the
+/// missing side is NULL there, though the other side has a column of that name.
+/// A qualifier that is no side, such as a derived table alias, still reads the
+/// bare name.
+#[test]
+fn a_missing_join_side_projects_as_null_and_never_as_the_other_side() {
+    let fields = serde_json::json!({"x.id": 2, "x.name": "siti", "id": 2, "name": "siti"});
+    let plain = nodedb_types::json_to_msgpack(&fields).expect("plain row");
+    let native = zerompk::to_msgpack_vec(&Value::Object(
+        [
+            ("x.id".into(), Value::Integer(2)),
+            ("x.name".into(), Value::String("siti".into())),
+            ("id".into(), Value::Integer(2)),
+            ("name".into(), Value::String("siti".into())),
+        ]
+        .into_iter()
+        .collect(),
+    ))
+    .expect("native row");
+    let sides = ["x".to_string(), "y".to_string()];
+    for row in [plain, native] {
+        let projected =
+            project_row_by_names(&row, &["y.name".into(), "x.id".into()], &sides).expect("project");
+        let doc = nodedb_types::object_msgpack::decode_object(&projected).expect("object");
+        assert_eq!(doc.get("y.name"), Some(&Value::Null));
+        assert_eq!(doc.get("x.id"), Some(&Value::Integer(2)));
+        assert_eq!(doc.get("name"), None);
+
+        let derived = project_row_by_names(&row, &["t.name".into()], &sides).expect("project");
+        let doc = nodedb_types::object_msgpack::decode_object(&derived).expect("object");
+        assert_eq!(doc.get("name"), Some(&Value::String("siti".into())));
     }
 }

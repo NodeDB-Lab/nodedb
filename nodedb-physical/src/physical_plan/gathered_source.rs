@@ -32,7 +32,11 @@ pub enum GatheredSource {
     /// The child emitted merged join rows keyed `qualifier.column`. It adds
     /// no authorization requirement; the execution handlers expose left-wins
     /// bare column names for lookup and evaluation without sniffing row keys.
-    MergedJoin,
+    ///
+    /// It names the qualifier of every join side. An unmatched row of an outer
+    /// join holds no key of the missing side, so the row alone cannot tell a
+    /// column of that side, which is NULL, from a name no side owns.
+    MergedJoin(Vec<String>),
 }
 
 /// A stored column a plan emits under another name.

@@ -139,11 +139,11 @@ impl CoreLoop {
                     limit: *limit,
                     offset: *offset,
                     distinct: *distinct,
-                    merged_join: sources.iter().any(|s| {
-                        matches!(
-                            s,
-                            nodedb_physical::physical_plan::GatheredSource::MergedJoin
-                        )
+                    join_sides: sources.iter().find_map(|source| match source {
+                        nodedb_physical::physical_plan::GatheredSource::MergedJoin(sides) => {
+                            Some(sides.as_slice())
+                        }
+                        _ => None,
                     }),
                 },
             ),

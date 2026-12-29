@@ -379,6 +379,7 @@ mod oidc_catalog_provider_boot;
 mod orchestrated_returning_atomic;
 mod orchestrated_returning_paged;
 mod otlp_metrics_export;
+mod outer_join_shared_column_name;
 mod owner_to_tenant_scope;
 mod period_lock;
 mod period_lock_integer_key;
