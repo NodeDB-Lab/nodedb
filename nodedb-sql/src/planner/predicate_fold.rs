@@ -64,8 +64,9 @@ pub(crate) fn is_predicate_expr(expr: &SqlExpr) -> bool {
     }
 }
 
-/// `left op right` for a comparison, AND or OR over folded operands.
-pub(crate) fn fold_binary_predicate(left: SqlValue, op: BinaryOp, right: SqlValue) -> FoldResult {
+/// `left op right` over folded operands, as the row-scope evaluator computes
+/// it.
+pub(crate) fn fold_by_evaluator(left: SqlValue, op: BinaryOp, right: SqlValue) -> FoldResult {
     let op = crate::query_expr::convert_binary_op(op)?;
     evaluate(sql_to_ndb_value(left), op, sql_to_ndb_value(right))
 }
@@ -117,28 +118,16 @@ mod tests {
     fn comparisons_fold_to_a_boolean() {
         let t = SqlValue::Bool(true);
         let f = SqlValue::Bool(false);
+        assert_eq!(folded(fold_by_evaluator(int(1), BinaryOp::Eq, int(1))), t);
+        assert_eq!(folded(fold_by_evaluator(int(2), BinaryOp::Gt, int(1))), t);
+        assert_eq!(folded(fold_by_evaluator(int(2), BinaryOp::Le, int(1))), f);
+        assert_eq!(folded(fold_by_evaluator(int(1), BinaryOp::Ne, int(1))), f);
         assert_eq!(
-            folded(fold_binary_predicate(int(1), BinaryOp::Eq, int(1))),
+            folded(fold_by_evaluator(text("a"), BinaryOp::Eq, text("a"))),
             t
         );
         assert_eq!(
-            folded(fold_binary_predicate(int(2), BinaryOp::Gt, int(1))),
-            t
-        );
-        assert_eq!(
-            folded(fold_binary_predicate(int(2), BinaryOp::Le, int(1))),
-            f
-        );
-        assert_eq!(
-            folded(fold_binary_predicate(int(1), BinaryOp::Ne, int(1))),
-            f
-        );
-        assert_eq!(
-            folded(fold_binary_predicate(text("a"), BinaryOp::Eq, text("a"))),
-            t
-        );
-        assert_eq!(
-            folded(fold_binary_predicate(text("a"), BinaryOp::Lt, text("b"))),
+            folded(fold_by_evaluator(text("a"), BinaryOp::Lt, text("b"))),
             t
         );
     }
@@ -147,11 +136,11 @@ mod tests {
     fn a_comparison_with_null_is_null() {
         for op in [BinaryOp::Eq, BinaryOp::Ne, BinaryOp::Lt] {
             assert_eq!(
-                folded(fold_binary_predicate(SqlValue::Null, op, int(1))),
+                folded(fold_by_evaluator(SqlValue::Null, op, int(1))),
                 SqlValue::Null
             );
             assert_eq!(
-                folded(fold_binary_predicate(int(1), op, SqlValue::Null)),
+                folded(fold_by_evaluator(int(1), op, SqlValue::Null)),
                 SqlValue::Null
             );
         }
@@ -171,7 +160,7 @@ mod tests {
             (f.clone(), BinaryOp::Or, f.clone(), f.clone()),
         ] {
             assert_eq!(
-                folded(fold_binary_predicate(l.clone(), op, r.clone())),
+                folded(fold_by_evaluator(l.clone(), op, r.clone())),
                 want,
                 "{l:?} {op:?} {r:?}"
             );
@@ -219,7 +208,7 @@ mod tests {
             (text("a"), text("a"), false),
         ] {
             assert_eq!(
-                folded(fold_binary_predicate(
+                folded(fold_by_evaluator(
                     l.clone(),
                     BinaryOp::IsDistinctFrom,
                     r.clone()
@@ -228,7 +217,7 @@ mod tests {
                 "{l:?} IS DISTINCT FROM {r:?}"
             );
             assert_eq!(
-                folded(fold_binary_predicate(
+                folded(fold_by_evaluator(
                     l.clone(),
                     BinaryOp::IsNotDistinctFrom,
                     r.clone()

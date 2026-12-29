@@ -421,9 +421,10 @@ mod tests {
                 expr_to_sql_value_for(&expr, &crs(), true).expect(sql),
                 SqlValue::Null
             );
-            assert!(
-                expr_to_sql_value_for(&expr, &crs(), false).is_err(),
-                "{sql}"
+            // The value is a constant NULL, so a write takes it as one.
+            assert_eq!(
+                expr_to_sql_value_for(&expr, &crs(), false).expect(sql),
+                SqlValue::Null
             );
         }
         assert!(

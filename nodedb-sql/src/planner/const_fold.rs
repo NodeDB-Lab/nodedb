@@ -117,6 +117,7 @@ pub fn fold_constant_scoped(
                 Some(SqlValue::Int(i64::MIN))
             }
             Some(SqlValue::Decimal(d)) => Some(SqlValue::Decimal(-d)),
+            Some(SqlValue::Null) => Some(SqlValue::Null),
             _ => None,
         }),
         SqlExpr::BinaryOp { left, op, right } => {
@@ -207,7 +208,59 @@ pub fn fold_constant_scoped(
                 None => Ok(Some(SqlValue::Null)),
             }
         }
-        _ => Ok(None),
+        SqlExpr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let operands: Vec<&SqlExpr> = std::iter::once(&**expr).chain(list).collect();
+            let rebuild = |folded: Vec<SqlExpr>| {
+                let mut folded = folded.into_iter();
+                Some(SqlExpr::InList {
+                    expr: Box::new(folded.next()?),
+                    list: folded.collect(),
+                    negated: *negated,
+                })
+            };
+            fold_lowered(&operands, rebuild, registry, scope, crs)
+        }
+        SqlExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let rebuild = |folded: Vec<SqlExpr>| {
+                let [expr, low, high] = <[SqlExpr; 3]>::try_from(folded).ok()?;
+                Some(SqlExpr::Between {
+                    expr: Box::new(expr),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated: *negated,
+                })
+            };
+            fold_lowered(&[&**expr, &**low, &**high], rebuild, registry, scope, crs)
+        }
+        SqlExpr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+            case_insensitive,
+        } => {
+            let rebuild = |folded: Vec<SqlExpr>| {
+                let [expr, pattern] = <[SqlExpr; 2]>::try_from(folded).ok()?;
+                Some(SqlExpr::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    escape: escape.clone(),
+                    negated: *negated,
+                    case_insensitive: *case_insensitive,
+                })
+            };
+            fold_lowered(&[&**expr, &**pattern], rebuild, registry, scope, crs)
+        }
+        SqlExpr::Column { .. } | SqlExpr::Subquery(_) | SqlExpr::Wildcard => Ok(None),
     }
 }
 
@@ -302,7 +355,7 @@ fn overflowed(detail: &str) -> SqlError {
 
 fn fold_binary(l: SqlValue, op: BinaryOp, r: SqlValue) -> FoldResult {
     if super::predicate_fold::is_predicate_op(op) {
-        return super::predicate_fold::fold_binary_predicate(l, op, r);
+        return super::predicate_fold::fold_by_evaluator(l, op, r);
     }
     if matches!(op, BinaryOp::Div | BinaryOp::Mod) && is_zero(&r) {
         return Err(SqlError::DivisionByZero);
@@ -494,12 +547,35 @@ fn fold_binary(l: SqlValue, op: BinaryOp, r: SqlValue) -> FoldResult {
                     .ok_or_else(|| overflowed(BIGINT_OUT_OF_RANGE))?,
             ))
         }
-        // String concat.
-        (SqlValue::String(a), BinaryOp::Concat, SqlValue::String(b)) => {
-            SqlValue::String(format!("{a}{b}"))
-        }
-        _ => return Ok(None),
+        // Any other pair: text beside a number, a mixed `||`, a NULL.
+        (l, op, r) => return super::predicate_fold::fold_by_evaluator(l, op, r),
     }))
+}
+
+/// `expr` with every operand folded, through the row-scope evaluator. `None`
+/// when an operand is no constant.
+fn fold_lowered(
+    operands: &[&SqlExpr],
+    rebuild: impl FnOnce(Vec<SqlExpr>) -> Option<SqlExpr>,
+    registry: &FunctionRegistry,
+    scope: FoldScope,
+    crs: &CrsContext<'_>,
+) -> FoldResult {
+    let mut folded = Vec::with_capacity(operands.len());
+    for operand in operands {
+        match fold_constant_scoped(operand, registry, scope, crs)? {
+            Some(value) => folded.push(SqlExpr::Literal(value)),
+            None => return Ok(None),
+        }
+    }
+    let Some(expr) = rebuild(folded) else {
+        return Ok(None);
+    };
+    let empty = nodedb_types::Value::Object(std::collections::HashMap::new());
+    match crate::query_expr::convert_sql_expr(&expr)?.eval(&empty, crs) {
+        Ok(value) => Ok(Some(ndb_to_sql_value(value))),
+        Err(e) => eval_failure(e),
+    }
 }
 
 /// Fold a function call by recursively folding its arguments, dispatching
