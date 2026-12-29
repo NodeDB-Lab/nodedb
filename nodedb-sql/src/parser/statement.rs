@@ -27,7 +27,7 @@ impl Visitor for TopFinder {
 /// Parse a SQL string into one or more statements.
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let dialect = PostgreSqlDialect {};
-    let statements = Parser::parse_sql(&dialect, sql)?;
+    let mut statements = Parser::parse_sql(&dialect, sql)?;
     if statements.is_empty() {
         return Err(SqlError::Parse {
             detail: "empty SQL statement".into(),
@@ -41,7 +41,36 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
             });
         }
     }
+    let _ = VisitMut::visit(&mut statements, &mut PlainStrings);
     Ok(statements)
+}
+
+/// `value` as a plain string constant when it is one in another spelling:
+/// `E'a\nb'`, `$$it's$$`, `U&'\0041'` and `N'a'` each name a text. The parser
+/// has already read their escapes.
+pub(crate) fn plain_string(value: &Value) -> Option<Value> {
+    match value {
+        Value::EscapedStringLiteral(text)
+        | Value::UnicodeStringLiteral(text)
+        | Value::NationalStringLiteral(text) => Some(Value::SingleQuotedString(text.clone())),
+        Value::DollarQuotedString(quoted) => Some(Value::SingleQuotedString(quoted.value.clone())),
+        _ => None,
+    }
+}
+
+/// Writes each string constant of a statement as a plain one, so every reader
+/// of the syntax tree meets one form.
+struct PlainStrings;
+
+impl VisitorMut for PlainStrings {
+    type Break = ();
+
+    fn pre_visit_value(&mut self, value: &mut sqlparser::ast::ValueWithSpan) -> ControlFlow<()> {
+        if let Some(plain) = plain_string(&value.value) {
+            value.value = plain;
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Classify a parsed statement for routing.
@@ -108,6 +137,25 @@ mod tests {
             "SELECT TOPK(idx, 5)",
         ] {
             parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    fn every_string_spelling_parses_to_a_plain_string() {
+        for (sql, text) in [
+            (r"SELECT E'a\nb\\c'", "a\nb\\c"),
+            (r"SELECT E'it\'s'", "it's"),
+            ("SELECT $$it's$$", "it's"),
+            ("SELECT $tag$a$$b$tag$", "a$$b"),
+            (r"SELECT U&'\0041'", "A"),
+            ("SELECT N'a'", "a"),
+            (r"SELECT 'a\nb'", r"a\nb"),
+        ] {
+            let statements = parse_sql(sql).expect(sql);
+            let mut found = Vec::new();
+            let _ = sqlparser::ast::visit_expressions(&statements, |expr| {
+                if let sqlparser::ast::Expr::Value(value) = expr {
+                    found.push(value.value.clone());
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            assert_eq!(found, [Value::SingleQuotedString(text.into())], "{sql}");
         }
     }
 }

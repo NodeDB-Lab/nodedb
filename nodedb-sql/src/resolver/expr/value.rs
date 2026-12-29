@@ -51,9 +51,13 @@ pub fn convert_value(val: &Value) -> Result<SqlValue> {
         // `X'...'` hex-string literal → raw bytes. Enables byte-typed
         // arguments such as WKB geometry (`ST_GeomFromWKB(X'01...')`).
         Value::HexStringLiteral(s) => Ok(SqlValue::Bytes(decode_hex_literal(s)?)),
-        _ => Err(SqlError::Unsupported {
-            detail: format!("value literal: {val}"),
-        }),
+        // A fragment parsed on its own still holds the spelling it was written in.
+        _ => match crate::parser::statement::plain_string(val) {
+            Some(plain) => convert_value(&plain),
+            None => Err(SqlError::Unsupported {
+                detail: format!("value literal: {val}"),
+            }),
+        },
     }
 }
 
