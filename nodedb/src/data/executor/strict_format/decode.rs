@@ -38,9 +38,11 @@ pub fn binary_tuple_to_value(tuple_bytes: &[u8], schema: &StrictSchema) -> Optio
         let old_decoder = nodedb_strict::TupleDecoder::new(&old_schema);
         let old_values = old_decoder.extract_all(tuple_bytes).ok()?;
 
-        // Map old columns by name.
+        // Map old columns by name, omitting columns dropped in a later version.
         for (i, col) in old_schema.columns.iter().enumerate() {
-            map.insert(col.name.clone(), old_values[i].clone());
+            if schema.column(&col.name).is_some() {
+                map.insert(col.name.clone(), old_values[i].clone());
+            }
         }
         // A column added after this tuple's version reads its backfill: the
         // DEFAULT the ALTER evaluated once, or NULL without one.
@@ -160,4 +162,62 @@ fn projected_columns(
         .columns
         .iter()
         .filter(|col| !is_reserved_bitemporal_column(&col.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use nodedb_types::columnar::{ColumnDef, ColumnType, DroppedColumn};
+
+    use super::*;
+    use crate::data::executor::strict_format::value_to_binary_tuple;
+
+    #[test]
+    fn dropped_column_is_omitted_when_decoding_pre_drop_tuple() {
+        let v1_schema = StrictSchema::new(vec![
+            ColumnDef::required("id", ColumnType::String).with_primary_key(),
+            ColumnDef::nullable("title", ColumnType::String),
+            ColumnDef::nullable("n", ColumnType::Int64),
+        ])
+        .expect("v1 schema");
+        let row = Value::Object(HashMap::from([
+            ("id".into(), Value::String("A".into())),
+            ("title".into(), Value::String("old".into())),
+            ("n".into(), Value::Integer(1)),
+        ]));
+        let bytes = value_to_binary_tuple(&row, &v1_schema, "docs").expect("encode v1");
+
+        let mut v2_schema = v1_schema;
+        let dropped = v2_schema.columns.remove(1);
+        v2_schema.version += 1;
+        v2_schema.dropped_columns.push(DroppedColumn {
+            def: dropped,
+            position: 1,
+            dropped_at_version: v2_schema.version,
+        });
+
+        let Value::Object(decoded) =
+            binary_tuple_to_value(&bytes, &v2_schema).expect("decode v1 under v2")
+        else {
+            panic!("expected object");
+        };
+        assert!(
+            !decoded.contains_key("title"),
+            "dropped column leaked: {decoded:?}"
+        );
+        assert_eq!(decoded.get("id"), Some(&Value::String("A".into())));
+        assert_eq!(decoded.get("n"), Some(&Value::Integer(1)));
+
+        let msgpack = binary_tuple_to_msgpack(&bytes, &v2_schema).expect("msgpack");
+        let Value::Object(from_mp) =
+            nodedb_types::value_from_msgpack(&msgpack).expect("decode msgpack")
+        else {
+            panic!("expected object");
+        };
+        assert!(
+            !from_mp.contains_key("title"),
+            "dropped column leaked in msgpack: {from_mp:?}"
+        );
+    }
 }
