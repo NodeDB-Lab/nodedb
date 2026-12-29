@@ -306,8 +306,9 @@ pub fn side_star_body(body: &SqlPlan) -> Option<SqlPlan> {
                 return None;
             };
             // An empty tail projection passes the join's own columns through.
+            // A join with a star evaluates none of its entries.
             if projection.is_empty() {
-                *projection = super::post_process::read_evaluated_values(joined.clone());
+                projection.clone_from(joined);
             }
             projection
         }
@@ -319,6 +320,16 @@ pub fn side_star_body(body: &SqlPlan) -> Option<SqlPlan> {
             Projection::QualifiedStar(name) if side.is_none() => {
                 let star = bare_side_star(name);
                 side = Some(std::mem::replace(item, star));
+            }
+            // A body inlined into another one already holds its bare star.
+            Projection::Computed {
+                expr: SqlExpr::Column { name, .. },
+                alias,
+            } if name == "*" && alias == "*" => {
+                if side.is_some() {
+                    return None;
+                }
+                side = Some(item.clone());
             }
             Projection::Column(_) | Projection::Computed { .. } => {}
             Projection::Star | Projection::QualifiedStar(_) | Projection::CpComputed { .. } => {

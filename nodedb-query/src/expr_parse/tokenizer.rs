@@ -35,6 +35,7 @@ pub enum TokenKind {
 /// byte offsets returned by `char_indices`, which are guaranteed to be on
 /// char boundaries.
 pub fn tokenize(input: &str) -> Result<Vec<Token>, ExprParseError> {
+    let input = &*nodedb_types::escape_string::plain_escape_strings(input);
     let chars: Vec<(usize, char)> = input.char_indices().collect();
     let mut tokens = Vec::new();
     let mut i = 0;

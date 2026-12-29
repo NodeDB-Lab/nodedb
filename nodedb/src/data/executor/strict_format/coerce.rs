@@ -172,8 +172,18 @@ fn coerce_to_type(val: &Value, col_type: &ColumnType, col_name: &str) -> crate::
             Value::Decimal(d) => Ok(Value::String(d.to_string())),
             Value::Bool(b) => Ok(Value::String(b.to_string())),
             Value::DateTime(dt) | Value::NaiveDateTime(dt) => Ok(Value::String(dt.to_iso8601())),
-            Value::Duration(d) => Ok(Value::String(d.to_string())),
+            Value::Duration(d) => Ok(Value::String(d.to_pg_interval())),
             Value::Geometry(g) => Ok(Value::String(g.to_string())),
+            // A text column takes any value as its PostgreSQL text.
+            Value::Array(items) if *col_type == ColumnType::String => Ok(Value::String(
+                nodedb_types::pg_array_text::format_pg_array(items),
+            )),
+            Value::Bytes(bytes) if *col_type == ColumnType::String => Ok(Value::String(
+                nodedb_types::bytea_text::format_bytea_hex(bytes),
+            )),
+            Value::Object(_) if *col_type == ColumnType::String => Ok(Value::String(
+                serde_json::Value::from(val.clone()).to_string(),
+            )),
             other => Err(wrong_kind(col_name, other, "STRING")),
         },
         ColumnType::Bytes => match val {

@@ -21,7 +21,7 @@ use super::predicate::{CompareOp, PredicateValue, RlsPredicate};
 /// value_ref  = literal | field_ref
 /// ```
 pub fn parse_predicate(input: &str) -> Result<RlsPredicate, PredicateParseError> {
-    let tokens = tokenize(input)?;
+    let tokens = tokenize(&nodedb_types::escape_string::plain_escape_strings(input))?;
     let mut pos = 0;
     let result = parse_or_expr(&tokens, &mut pos)?;
     if pos < tokens.len() {

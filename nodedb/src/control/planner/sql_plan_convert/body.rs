@@ -10,7 +10,9 @@ use crate::types::TenantId;
 use nodedb_physical::physical_plan::{ExchangeMode, ExchangeOp, QueryOp, SetOpKind};
 
 use super::convert::{ConvertContext, convert_one};
-use super::output_schema::{NoCollectionCatalog, SetOpBranch, check_set_op_arity, set_op_branch};
+use super::output_schema::{
+    NoCollectionCatalog, SetOpBranch, check_set_op_arity, check_set_op_names, set_op_branch,
+};
 
 /// Lower a derived-table body to ONE physical relation for a post-processor
 /// or an input-sourced aggregate.
@@ -204,15 +206,18 @@ fn branch_shapes<'a>(
     };
     let mut inputs = Vec::new();
     let mut columns = Vec::new();
+    let mut named = Vec::new();
     let mut computed = Vec::new();
     for branch in branches {
         let SetOpBranch {
             plan,
             columns: positions,
+            beside_star,
             computed: evaluated,
         } = set_op_branch(branch, catalog, ctx.database_id).map_err(map)?;
         inputs.push(convert_body_to_single_plan(&plan, tenant_id, ctx)?);
         columns.push(positions);
+        named.push(beside_star);
         let branch_computed = evaluated
             .into_iter()
             .map(|column| crate::bridge::expr_eval::ComputedColumn {
@@ -229,6 +234,7 @@ fn branch_shapes<'a>(
         });
     }
     check_set_op_arity(&columns).map_err(map)?;
+    check_set_op_names(&named, &columns).map_err(map)?;
     Ok(BranchShapes {
         inputs,
         columns,

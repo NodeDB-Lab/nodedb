@@ -202,7 +202,7 @@ pub fn value_to_display_string(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => s.clone(),
         Value::DateTime(dt) | Value::NaiveDateTime(dt) => dt.to_iso8601(),
-        Value::Duration(d) => d.to_human(),
+        Value::Duration(d) => d.to_pg_interval(),
         Value::Decimal(d) => d.to_string(),
         other => {
             // Fallback: convert to JSON string representation.

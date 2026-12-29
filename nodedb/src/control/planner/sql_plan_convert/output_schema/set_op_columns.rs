@@ -56,6 +56,8 @@ pub struct SetOpBranch<'p> {
     /// The row keys of the output columns in position order. Empty for a
     /// branch whose `*` reads a schemaless source: it declares no positions.
     pub columns: Vec<String>,
+    /// The columns the SELECT list names beside a `*` with no positions.
+    pub beside_star: Vec<String>,
     /// The Control-Plane computed columns of the SELECT list, in its order.
     pub computed: Vec<CpComputedColumn>,
 }
@@ -81,14 +83,22 @@ pub fn set_op_branch<'p>(
                 .into(),
         });
     }
-    let columns = if ordered {
-        schema.columns.into_iter().map(|c| c.lookup_key).collect()
+    let (columns, beside_star) = if ordered {
+        let keys = schema.columns.into_iter().map(|c| c.lookup_key);
+        (keys.collect(), Vec::new())
     } else {
-        Vec::new()
+        let starred = |index: &usize| schema.star.spans.iter().any(|s| s.columns.contains(index));
+        let named = schema.columns.iter().enumerate();
+        let named = named.filter(|(index, _)| !starred(index));
+        (
+            Vec::new(),
+            named.map(|(_, c)| c.lookup_key.clone()).collect(),
+        )
     };
     Ok(SetOpBranch {
         plan,
         columns,
+        beside_star,
         computed: schema.cp_computed,
     })
 }
@@ -165,7 +175,7 @@ fn body_order_known(
 }
 
 /// The collection a single-relation read plan's `*` expands against.
-fn star_source(plan: &SqlPlan) -> Option<&str> {
+pub(super) fn star_source(plan: &SqlPlan) -> Option<&str> {
     match plan {
         SqlPlan::Scan { collection, .. }
         | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan { collection, .. })
@@ -184,6 +194,33 @@ fn star_source(plan: &SqlPlan) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// Refuse a named column beside a schemaless `*` that another branch does not
+/// name. With no positions the rows pair by name, so such a column would read
+/// NULL in the other branch and its value there would be lost.
+///
+/// `beside_star` and `columns` hold one entry per branch, in step.
+pub fn check_set_op_names(
+    beside_star: &[Vec<String>],
+    columns: &[Vec<String>],
+) -> Result<(), SqlError> {
+    let bare = |key: &str| key.rsplit('.').next().unwrap_or(key).to_string();
+    for name in beside_star.iter().flatten().map(|key| bare(key)) {
+        if columns
+            .iter()
+            .any(|branch| !branch.is_empty() && branch.iter().all(|key| bare(key) != name))
+        {
+            return Err(SqlError::FeatureNotSupported {
+                detail: format!(
+                    "column '{name}' stands beside the `*` of a schemaless relation in a UNION, \
+                     INTERSECT or EXCEPT, and another branch has no column of that name. List \
+                     the columns of each branch by name"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Refuse branches whose declared column counts differ, as SQL does.

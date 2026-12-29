@@ -39,6 +39,7 @@ pub mod diagnostic;
 pub mod document;
 pub mod dropped_collection;
 pub mod error;
+pub mod escape_string;
 pub mod fail_point;
 pub mod filter;
 pub mod geometry;

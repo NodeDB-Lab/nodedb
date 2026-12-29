@@ -7,6 +7,8 @@
 //! parameters). Enforces PostgreSQL's quoting, escape, unquoted `NULL`, and
 //! rectangular multi-dimensional rules without heap-unbounded recursion.
 
+use crate::Value;
+
 /// Maximum array nesting depth permitted by PostgreSQL (`MAXDIM`).
 pub const MAX_ARRAY_DIMS: usize = 6;
 
@@ -28,6 +30,43 @@ pub enum PgArrayTextError {
     Syntax { detail: String },
     #[error("number of array dimensions exceeds the maximum allowed ({MAX_ARRAY_DIMS})")]
     TooManyDimensions,
+}
+
+/// `items` as PostgreSQL array text, the form [`parse_pg_array`] reads.
+///
+/// An element prints as its own text, quoted when it holds a character the
+/// array syntax uses, and a NULL element prints as `NULL`.
+pub fn format_pg_array(items: &[Value]) -> String {
+    let elements: Vec<String> = items
+        .iter()
+        .map(|item| match item {
+            Value::Null => "NULL".to_string(),
+            Value::Array(nested) => format_pg_array(nested),
+            Value::Bool(b) => if *b { "t" } else { "f" }.to_string(),
+            Value::Bytes(bytes) => quoted_element(&crate::bytea_text::format_bytea_hex(bytes)),
+            Value::Duration(d) => quoted_element(&d.to_pg_interval()),
+            Value::Object(_) => quoted_element(&serde_json::Value::from(item.clone()).to_string()),
+            Value::String(s) | Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => {
+                quoted_element(s)
+            }
+            Value::Float(f) => crate::value::float8_text(*f),
+            other => quoted_element(&other.to_string()),
+        })
+        .collect();
+    format!("{{{}}}", elements.join(","))
+}
+
+fn quoted_element(text: &str) -> String {
+    let plain = !text.is_empty()
+        && !text.eq_ignore_ascii_case("null")
+        && !text
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ',' | '{' | '}' | '"' | '\\'));
+    if plain {
+        text.to_string()
+    } else {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    }
 }
 
 /// Parse a PostgreSQL `{...}` array literal into its nested items.
@@ -280,6 +319,39 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printed_arrays_read_back() {
+        let text = |s: &str| Value::String(s.into());
+        for (items, printed) in [
+            (vec![], "{}"),
+            (
+                vec![Value::Integer(1), Value::Null, Value::Float(1.5)],
+                "{1,NULL,1.5}",
+            ),
+            (
+                vec![
+                    text("a b"),
+                    text("null"),
+                    text(""),
+                    text(r#"q"\"#),
+                    text("é"),
+                ],
+                r#"{"a b","null","","q\"\\",é}"#,
+            ),
+            (
+                vec![
+                    Value::Array(vec![Value::Integer(1), Value::Integer(2)]),
+                    Value::Array(vec![Value::Integer(3), Value::Integer(4)]),
+                ],
+                "{{1,2},{3,4}}",
+            ),
+            (vec![Value::Bool(true), Value::Bool(false)], "{t,f}"),
+        ] {
+            assert_eq!(format_pg_array(&items), printed);
+            assert_eq!(parse_pg_array(printed).expect(printed).len(), items.len());
+        }
+    }
 
     fn text_items(items: Vec<PgArrayItem>) -> Vec<Option<String>> {
         items

@@ -190,7 +190,20 @@ pub(in crate::control::planner::sql_plan_convert) fn runnable_branch<'p>(
     branch: &'p SqlPlan,
     database_id: nodedb_types::DatabaseId,
 ) -> Result<(Cow<'p, SqlPlan>, OutputSchema), SqlError> {
-    let schema = build_output_schema(std::slice::from_ref(branch), catalog, database_id, None)?;
+    let mut schema = build_output_schema(std::slice::from_ref(branch), catalog, database_id, None)?;
+    if let Some(collection) = super::set_op_columns::star_source(branch)
+        && let Some(info) = catalog.get_collection(database_id, collection)?
+        && let Some((field, key)) = info.row_key_field().zip(info.primary_key.as_deref())
+    {
+        // A `*` over a KV collection reads the stored key bytes, which are
+        // text. A branch that names the column reads the typed value, and
+        // the operation compares the two.
+        for column in &mut schema.columns {
+            if column.lookup_key == field && column.display_name == key {
+                column.lookup_key = key.to_string();
+            }
+        }
+    }
     Ok(match bare_side_star(branch, &schema) {
         Some((plan, schema)) => (Cow::Owned(plan), schema),
         None => (Cow::Borrowed(branch), schema),
@@ -215,6 +228,7 @@ fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, Out
         .map(|column| column.display_name.clone())
         .collect();
     let mut named = HashSet::with_capacity(schema.columns.len());
+    let mut beside = Vec::new();
     for (index, column) in schema.columns.iter_mut().enumerate() {
         if star.contains(&index) {
             column.lookup_key.clone_from(&column.display_name);
@@ -223,12 +237,18 @@ fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, Out
         if !named.insert(column.display_name.clone()) {
             return None;
         }
+        beside.push(column.display_name.clone());
         column.lookup_key = if starred.contains(&column.display_name) {
             qualify_entry(&mut plan, &column.display_name)?
         } else {
             column.display_name.clone()
         };
     }
+    // A star that lists the row's own fields leaves out the named entries.
+    schema
+        .star
+        .computed_keys
+        .extend(beside.into_iter().filter(|name| !starred.contains(name)));
     // A closed side lists every column, so its star reaches no other row key.
     let reach = if schema.star.expanded {
         StarReach::Sides(Vec::new())

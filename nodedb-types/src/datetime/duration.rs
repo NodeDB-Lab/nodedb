@@ -196,6 +196,10 @@ impl NdbDuration {
             return None;
         }
 
+        if let Some(parsed) = parse_clock(s) {
+            return Some(parsed);
+        }
+
         let (neg, s) = if let Some(rest) = s.strip_prefix('-') {
             (true, rest)
         } else {
@@ -257,6 +261,52 @@ impl NdbDuration {
     }
 }
 
+/// Parse the form [`NdbDuration::to_pg_interval`] prints: `[-]N day[s]`, then
+/// `[-]HH:MM:SS[.ffffff]`. The day part can be absent, the clock part not.
+fn parse_clock(s: &str) -> Option<NdbDuration> {
+    let (days, clock) = match s.rsplit_once(char::is_whitespace) {
+        None => (0, s),
+        Some((days, clock)) => {
+            let (count, unit) = days.trim_end().split_once(char::is_whitespace)?;
+            if !matches!(unit.trim(), "day" | "days") {
+                return None;
+            }
+            (count.parse::<i64>().ok()?, clock)
+        }
+    };
+    let (sign, clock) = clock
+        .strip_prefix('-')
+        .map_or((1, clock), |rest| (-1, rest));
+    let mut parts = clock.split(':');
+    let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    if parts.next().is_some()
+        || fraction.is_empty()
+        || fraction.len() > 6
+        || ![hours, minutes, seconds, fraction].into_iter().all(digits)
+    {
+        return None;
+    }
+    let (hours, minutes, seconds): (i64, i64, i64) = (
+        hours.parse().ok()?,
+        minutes.parse().ok()?,
+        seconds.parse().ok()?,
+    );
+    if minutes > 59 || seconds > 59 {
+        return None;
+    }
+    let micros = fraction.parse::<i64>().ok()? * 10_i64.pow(6 - fraction.len() as u32);
+    let clock = hours
+        .checked_mul(3_600)?
+        .checked_add(minutes * 60 + seconds)?
+        .checked_mul(1_000_000)?
+        .checked_add(micros)?;
+    days.checked_mul(86_400_000_000)?
+        .checked_add(sign * clock)
+        .map(NdbDuration::from_micros)
+}
+
 /// Parse SQL-style word-pair intervals such as `"1 hour"`, `"30 minutes"`,
 /// `"2 days 4 hours"`, `"500 ms"`. Returns `None` if `s` has fewer than two
 /// whitespace-separated tokens or any token pair is invalid.
@@ -316,6 +366,36 @@ impl std::fmt::Display for NdbDuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_postgres_text_reads_back() {
+        for micros in [
+            0,
+            1,
+            1_500_000,
+            5_400_000_000,
+            86_400_000_000,
+            95_400_000_000,
+            777_600_000_000,
+            -1,
+            -5_400_000_000,
+            -95_400_000_000,
+            -777_600_000_000,
+        ] {
+            let duration = NdbDuration::from_micros(micros);
+            let text = duration.to_pg_interval();
+            assert_eq!(NdbDuration::parse(&text), Some(duration), "{text}");
+        }
+        for text in [
+            "1:2",
+            "00:60:00",
+            "x day 00:00:01",
+            "00:00:01.1234567",
+            "1 h 00:00:01",
+        ] {
+            assert_eq!(NdbDuration::parse(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn duration_human_format() {

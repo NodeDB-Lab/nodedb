@@ -130,6 +130,17 @@ impl CoreLoop {
                 valid_at_ms,
                 merge_overlay: _,
             } => {
+                // A read at one instant carries no version columns, so a
+                // predicate over them would drop every row.
+                if references_audit_temporal(rls_predicates, filter_predicates) {
+                    return Err(crate::Error::FeatureNotSupported {
+                        detail: format!(
+                            "a filter of '{collection}' reads _ts_system, _ts_valid_from or \
+                             _ts_valid_until at one AS OF SYSTEM TIME. Read the versions with \
+                             AS OF SYSTEM TIME NULL"
+                        ),
+                    });
+                }
                 // A version's stored body is a Binary Tuple for strict and can
                 // be JSON for schemaless. The read normalizes each kept row to
                 // standard MessagePack, so the shared downstream pipeline reads
@@ -225,7 +236,11 @@ impl CoreLoop {
                     }
                     true
                 };
-                let scan_limit = if defer_predicates { usize::MAX } else { keep };
+                let scan_limit = if defer_predicates || filters_read_vector {
+                    usize::MAX
+                } else {
+                    keep
+                };
                 // The scan has no row bound of its own when a predicate waits
                 // for the injected columns, so the byte budget bounds it.
                 let audit_budget = if scan_limit == usize::MAX {
@@ -240,11 +255,7 @@ impl CoreLoop {
                         coll: collection,
                         sys_cutoff: None,
                         valid_at_ms: *valid_at_ms,
-                        limit: if filters_read_vector {
-                            usize::MAX
-                        } else {
-                            scan_limit
-                        },
+                        limit: scan_limit,
                     },
                     audit_budget,
                     &predicate,
@@ -285,7 +296,10 @@ impl CoreLoop {
                         StoredBody::Document(Some(schema)) => strict_audit_body(&row.body, schema)?,
                         StoredBody::Document(None) => row.body,
                     };
+                    // A predicate that waits for the temporal columns reads the
+                    // vector below, with them.
                     if filters_read_vector
+                        && !defer_predicates
                         && !rls_then_where_with_resolved_schema(
                             None,
                             rls_predicates,
