@@ -103,7 +103,17 @@ impl<'a> NativeTx<'a> {
             }
             Err(e) => {
                 self.finished = true;
-                if let Some(c) = self.conn.take() {
+                // Keep the socket alive when the server cleanly aborted the
+                // transaction (e.g. NDB-1001 write conflict) and framing is
+                // intact; discarding healthy sockets under contention triggers
+                // reconnect/SCRAM login storms (NDB-1023, #764).
+                let reusable = !conn.is_tainted()
+                    && (matches!(
+                        e.details(),
+                        nodedb_types::error::ErrorDetails::WriteConflict { .. }
+                            | nodedb_types::error::ErrorDetails::TransactionRollback { .. }
+                    ) || e.is_client_error());
+                if !reusable && let Some(c) = self.conn.take() {
                     c.discard();
                 }
                 Err(e)

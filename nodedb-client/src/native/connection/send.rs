@@ -17,18 +17,23 @@ impl NativeConnection {
         self.seq.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Write a 4-byte big-endian length prefix and payload in a single TCP
+    /// write so Nagle and delayed ACK cannot stall requests (#763).
+    async fn write_framed(&mut self, payload: &[u8]) -> NodeDbResult<()> {
+        let len = payload.len() as u32;
+        let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(payload);
+        self.stream.write_all(&frame).await.map_err(io_err)?;
+        self.stream.flush().await.map_err(io_err)?;
+        Ok(())
+    }
+
     /// Write a single framed [`NativeRequest`] without waiting for a response.
     pub(crate) async fn write_request(&mut self, req: &NativeRequest) -> NodeDbResult<()> {
         let payload = zerompk::to_msgpack_vec(req)
             .map_err(|e| NodeDbError::serialization("msgpack", format!("request encode: {e}")))?;
-        let len = payload.len() as u32;
-        self.stream
-            .write_all(&len.to_be_bytes())
-            .await
-            .map_err(io_err)?;
-        self.stream.write_all(&payload).await.map_err(io_err)?;
-        self.stream.flush().await.map_err(io_err)?;
-        Ok(())
+        self.write_framed(&payload).await
     }
 
     /// Read the next framed [`NativeResponse`], returning `Ok(None)` on clean EOF.
@@ -71,17 +76,11 @@ impl NativeConnection {
         let payload = zerompk::to_msgpack_vec(&req)
             .map_err(|e| NodeDbError::serialization("msgpack", format!("request encode: {e}")))?;
 
-        let len = payload.len() as u32;
         // Mark tainted before writing; cleared only once the terminal frame arrives.
         // Drop-cancellation or framing/decode errors keep the connection tainted so
         // the pool discards rather than reuses a desynced socket.
         self.tainted = true;
-        self.stream
-            .write_all(&len.to_be_bytes())
-            .await
-            .map_err(io_err)?;
-        self.stream.write_all(&payload).await.map_err(io_err)?;
-        self.stream.flush().await.map_err(io_err)?;
+        self.write_framed(&payload).await?;
 
         let mut combined_rows: Vec<Vec<nodedb_types::Value>> = Vec::new();
         let mut partial_columns: Option<Vec<String>> = None;
