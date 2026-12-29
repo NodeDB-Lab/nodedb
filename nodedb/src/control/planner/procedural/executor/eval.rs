@@ -39,6 +39,10 @@ enum ConstEvalError {
     UndefinedFunction(String),
     #[error("{0}")]
     FunctionEval(String),
+    /// An expression form this evaluator cannot read. It is refused: a NULL
+    /// in its place is stored as if the statement had computed it.
+    #[error("cannot evaluate '{expr}': {cause}")]
+    Unsupported { expr: String, cause: String },
 }
 
 impl From<ConstEvalError> for crate::Error {
@@ -49,6 +53,9 @@ impl From<ConstEvalError> for crate::Error {
                 detail: format!("function {name}() does not exist"),
             },
             ConstEvalError::FunctionEval(detail) => Self::PlanError { detail },
+            unsupported @ ConstEvalError::Unsupported { .. } => Self::PlanError {
+                detail: unsupported.to_string(),
+            },
         }
     }
 }
@@ -268,14 +275,42 @@ fn eval_expr(
                 eval_expr(left, ctx, params, depth)?,
                 eval_expr(right, ctx, params, depth)?,
             ) {
-                (Some(l), Some(r)) => eval_binary_op(&l, op, &r),
+                // The planner's folder knows the operators this walk does
+                // not, such as an instant plus an interval.
+                (Some(l), Some(r)) => match eval_binary_op(&l, op, &r)? {
+                    Some(value) => Ok(Some(value)),
+                    None => Ok(planner_constant(expr, ctx).ok()),
+                },
                 _ => Ok(None),
             }
         }
         Expr::Function(func) => eval_function_call(func, ctx, params, depth),
         Expr::Nested(inner) => eval_expr(inner, ctx, params, depth),
-        _ => Ok(None),
+        // A typed literal, a cast, CASE, IN, BETWEEN and the rest fold as
+        // they do in a VALUES row.
+        _ => planner_constant(expr, ctx).map(Some),
     }
+}
+
+/// The value of `expr` as the SQL planner folds a constant.
+fn planner_constant(
+    expr: &sqlparser::ast::Expr,
+    ctx: Option<EvalCtx<'_>>,
+) -> Result<nodedb_types::Value, ConstEvalError> {
+    let builtin = nodedb_crs::CrsContext::builtin_only();
+    let crs = ctx.map_or(builtin, |(state, _, _)| {
+        crate::control::crs_context::crs_context_for(state)
+    });
+    let text = expr.to_string();
+    crate::control::server::shared::ddl::sql_parse::parse_constant_sql_value_with_session(
+        &text,
+        &crs,
+        &nodedb_sql::SessionEvalContext::default(),
+    )
+    .map_err(|e| ConstEvalError::Unsupported {
+        expr: text,
+        cause: e.to_string(),
+    })
 }
 
 fn eval_function_call(

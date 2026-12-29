@@ -164,7 +164,10 @@ fn extract_equi_keys(
             op: ast::BinaryOperator::Eq,
             right,
         } => {
-            if let (Some(l), Some(r)) = (extract_col_ref(left), extract_col_ref(right)) {
+            if let (Some(l), Some(r)) = (extract_col_ref(left), extract_col_ref(right))
+                && !reads_merged_column(scope, &l)
+                && !reads_merged_column(scope, &r)
+            {
                 let l_op = resolve_join_operand(scope, l, left_ids, right_ids)?;
                 let r_op = resolve_join_operand(scope, r, left_ids, right_ids)?;
                 match (l_op.side, r_op.side) {
@@ -187,6 +190,13 @@ fn extract_equi_keys(
         }
     }
     Ok(())
+}
+
+/// Whether a bare reference names a column an earlier `FULL JOIN ... USING`
+/// merged. A row of one side alone holds the value in that side's column, so
+/// no single column is a join key.
+fn reads_merged_column(scope: &TableScope, (table, column): &(Option<String>, String)) -> bool {
+    table.is_none() && scope.using_coalesce_qualifiers(column).is_some()
 }
 
 struct ResolvedJoinOperand {

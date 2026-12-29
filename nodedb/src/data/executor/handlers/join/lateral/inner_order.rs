@@ -25,7 +25,7 @@ pub(super) fn bind_outer_sort_keys(
     keys.iter()
         .map(|key| {
             Ok(SortKeySpec {
-                expr: bind_outer_columns(&key.expr, outer, outer_alias)?,
+                expr: bind_outer_columns(&key.expr, outer, outer_alias, |name| name)?,
                 ascending: key.ascending,
                 nulls_first: key.nulls_first,
             })
@@ -63,20 +63,22 @@ fn reads_outer(expr: &SqlExpr) -> bool {
     }
 }
 
-/// `expr` with each outer column replaced by `outer`'s value.
+/// `expr` with each outer column replaced by `outer`'s value, and each inner
+/// column named as `inner_name` names it in the inner rows.
 pub(super) fn bind_outer_columns(
     expr: &SqlExpr,
     outer: &OuterRow,
     outer_alias: &str,
+    inner_name: fn(&str) -> &str,
 ) -> crate::Result<SqlExpr> {
-    let bind = |e: &SqlExpr| bind_outer_columns(e, outer, outer_alias);
+    let bind = |e: &SqlExpr| bind_outer_columns(e, outer, outer_alias, inner_name);
     let bind_box = |e: &SqlExpr| bind(e).map(Box::new);
     Ok(match expr {
         SqlExpr::Column(name) => match outer_field(name, outer_alias) {
             Some(field) => SqlExpr::Literal(
                 extract_outer_field(outer, field)?.unwrap_or(nodedb_types::Value::Null),
             ),
-            None => expr.clone(),
+            None => SqlExpr::Column(inner_name(name).to_string()),
         },
         SqlExpr::Literal(_) | SqlExpr::OldColumn(_) | SqlExpr::ExcludedColumn(_) => expr.clone(),
         SqlExpr::BinaryOp { left, op, right } => SqlExpr::BinaryOp {

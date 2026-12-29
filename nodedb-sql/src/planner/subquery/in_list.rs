@@ -267,7 +267,9 @@ fn may_emit_extra_fields(plan: &SqlPlan) -> bool {
 }
 
 /// The outer column of an IN predicate and the qualifier the outer rows key
-/// it by. `None` for an operand that is no column reference.
+/// it by. `None` for an operand that is no column reference, and for a
+/// column a `FULL JOIN ... USING` merged: its value is a `COALESCE` of both
+/// sides, which the expression path builds.
 ///
 /// Unwraps parenthesized identifiers (`(id)`, `((id))`, `(pz.id)`) so they
 /// take the same equi-join fast path as bare column references.
@@ -282,6 +284,9 @@ fn outer_operand(
         Expr::Identifier(ident) => {
             let col = normalize_ident(ident);
             outer.check_name(None, &col)?;
+            if outer.using_coalesce_qualifiers(&col).is_some() {
+                return Ok(None);
+            }
             let qualifier = outer.bare_column_qualifier(&col)?;
             Ok(Some((col, qualifier)))
         }

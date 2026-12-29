@@ -284,13 +284,39 @@ fn coerce_value_inner(
         SqlDataType::Bytes => coerce_to_bytes(column, value),
         SqlDataType::Json => coerce_to_json(value),
         SqlDataType::String => Ok(coerce_to_text(value)),
-        SqlDataType::Bool
-        | SqlDataType::Decimal(None)
-        | SqlDataType::Uuid
-        | SqlDataType::Duration
-        | SqlDataType::Geometry
-        | SqlDataType::Unknown => Ok(value),
+        SqlDataType::Bool | SqlDataType::Uuid | SqlDataType::Duration => {
+            coerce_text_to(declared, value)
+        }
+        SqlDataType::Decimal(None) | SqlDataType::Geometry | SqlDataType::Unknown => Ok(value),
     }
+}
+
+/// `BOOL`, `UUID` or `INTERVAL` column: text becomes the value it spells.
+///
+/// Text that spells none is refused, on every engine: a schemaless row keeps
+/// what the planner hands it, and a client cannot read `maybe` as a boolean.
+/// Every other literal kind passes through.
+fn coerce_text_to(declared: &SqlDataType, value: SqlValue) -> Result<SqlValue> {
+    let SqlValue::String(text) = value else {
+        return Ok(value);
+    };
+    let (type_name, typed) = match declared {
+        SqlDataType::Bool => (
+            "boolean",
+            nodedb_query::cast::parse_bool(&text)
+                .ok()
+                .map(SqlValue::Bool),
+        ),
+        SqlDataType::Uuid => (
+            "uuid",
+            nodedb_types::id_gen::canonical_uuid(&text).map(SqlValue::Uuid),
+        ),
+        _ => (
+            "interval",
+            nodedb_types::NdbDuration::parse(&text).map(SqlValue::Duration),
+        ),
+    };
+    typed.ok_or_else(|| invalid_text(type_name, text))
 }
 
 /// Integer column: an `i64` passes through; a float or decimal literal is
@@ -1258,6 +1284,38 @@ mod tests {
 
     /// A UUID or an instant written to a text column is stored as its
     /// PostgreSQL text. A UUID column keeps the typed UUID.
+    #[test]
+    fn text_becomes_the_boolean_uuid_or_interval_it_spells() {
+        let columns = [
+            column("b", SqlDataType::Bool),
+            column("u", SqlDataType::Uuid),
+            column("d", SqlDataType::Duration),
+        ];
+        let text = |s: &str| SqlValue::String(s.into());
+        for (name, spelled, expected) in [
+            ("b", "yes", SqlValue::Bool(true)),
+            (
+                "u",
+                "550E8400-E29B-41D4-A716-446655440000",
+                SqlValue::Uuid("550e8400-e29b-41d4-a716-446655440000".into()),
+            ),
+            (
+                "d",
+                "2 hours",
+                SqlValue::Duration(nodedb_types::NdbDuration::from_hours(2).unwrap()),
+            ),
+        ] {
+            assert_eq!(
+                coerced(&columns, name, text(spelled)).expect(spelled),
+                expected
+            );
+            assert!(matches!(
+                coerced(&columns, name, text("maybe")),
+                Err(SqlError::InvalidTextRepresentation { text, .. }) if text == "maybe"
+            ));
+        }
+    }
+
     #[test]
     fn a_uuid_or_instant_into_a_text_column_is_its_text() {
         let uuid = "550e8400-e29b-41d4-a716-446655440000";

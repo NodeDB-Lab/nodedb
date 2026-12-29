@@ -244,11 +244,15 @@ pub(super) fn collection_name_from_plan(plan: &SqlPlan) -> Option<String> {
 }
 
 /// Extract base filters from a scan-like SqlPlan.
+///
+/// A column inside an expression keeps its qualifier, as a compared column
+/// does. The executor tells an outer column from an inner one of the same
+/// name by it, and strips the inner qualifier.
 fn inner_filters_from_plan(plan: &SqlPlan) -> crate::Result<Vec<u8>> {
     match plan {
         SqlPlan::Scan { filters, .. }
         | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan { filters, .. }) => {
-            serialize_filters(filters)
+            serialize_join_post_filters(filters)
         }
         _ => Ok(Vec::new()),
     }

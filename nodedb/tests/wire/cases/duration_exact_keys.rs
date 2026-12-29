@@ -103,7 +103,7 @@ async fn an_interval_column_is_a_duration_column() {
         server
             .expect_error(
                 &format!("INSERT INTO {t} (id, d) VALUES (3, 'no interval')"),
-                "22",
+                "22P02",
             )
             .await;
     }

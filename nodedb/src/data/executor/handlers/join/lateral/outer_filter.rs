@@ -51,7 +51,7 @@ fn bind_filter(f: ScanFilter, outer: &OuterRow, outer_alias: &str) -> crate::Res
         let expr = f
             .expr
             .as_ref()
-            .map(|expr| bind_outer_columns(expr, outer, outer_alias))
+            .map(|expr| bind_outer_columns(expr, outer, outer_alias, inner_field))
             .transpose()?;
         return Ok(ScanFilter { expr, ..f });
     }

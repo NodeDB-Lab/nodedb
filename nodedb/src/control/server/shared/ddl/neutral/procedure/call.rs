@@ -104,7 +104,10 @@ pub async fn call_procedure(
                     ),
                 )
             })?;
-        param_map.insert(param.name.clone(), value.to_sql_literal());
+        param_map.insert(
+            param.name.clone(),
+            crate::control::planner::procedural::executor::bindings::binding_sql_literal(&value),
+        );
     }
     let bindings = RowBindings::with_params(param_map);
 
