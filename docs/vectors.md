@@ -62,12 +62,9 @@ WHERE category = 'machine-learning'
 -- The text leg reads only fields a search index declares.
 CREATE SEARCH INDEX ON articles FIELDS body;
 
-SELECT title, rrf_score() AS score
+SELECT title, rrf_score(vector_distance(embedding, ARRAY[0.1, 0.3]), bm25_score(body, 'transformer attention mechanism')) AS score
 FROM articles
-WHERE id IN (
-    SEARCH articles USING VECTOR(embedding, ARRAY[0.1, 0.3, ...], 10)
-  )
-  AND text_match(body, 'transformer attention mechanism')
+ORDER BY score DESC
 LIMIT 10;
 ```
 
