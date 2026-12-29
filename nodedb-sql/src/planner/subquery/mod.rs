@@ -13,6 +13,7 @@ pub mod extract;
 pub mod in_correlated;
 pub mod in_list;
 pub mod quantified;
+mod quantified_correlated;
 pub mod quantified_scalar;
 pub mod quantified_type_guard;
 pub mod scalar;
