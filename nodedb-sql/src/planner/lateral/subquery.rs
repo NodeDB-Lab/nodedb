@@ -112,19 +112,12 @@ fn refs_outer(expr: &ast::Expr, outer_relations: &[&str]) -> bool {
     }
 }
 
-/// Extract the LIMIT value from a query, or fail on a bound that does not
-/// resolve to `[0, usize::MAX]`. `LIMIT NULL` / `LIMIT ALL` and an absent
+/// Extract the LIMIT or FETCH bound from a query, or fail on a bound that does
+/// not resolve to `[0, usize::MAX]`. `LIMIT NULL` / `LIMIT ALL` and an absent
 /// clause all mean no bound, so both map to `None`.
 pub(super) fn limit_from_query(query: &ast::Query) -> Result<Option<usize>> {
-    match &query.limit_clause {
-        Some(ast::LimitClause::LimitOffset {
-            limit: Some(limit), ..
-        })
-        | Some(ast::LimitClause::OffsetCommaLimit { limit, .. }) => {
-            Ok(crate::coerce::checked_row_bound("LIMIT", limit)?.limit())
-        }
-        Some(ast::LimitClause::LimitOffset { limit: None, .. }) | None => Ok(None),
-    }
+    let (limit, _) = crate::planner::select::row_bounds(&query.limit_clause, query.fetch.as_ref())?;
+    Ok(limit)
 }
 
 /// Reject an inner OFFSET on a LATERAL subquery.
@@ -204,6 +197,78 @@ mod tests {
         assert!(matches!(
             lateral_subquery(&select.from[0].relation),
             Err(SqlError::Unsupported { .. })
+        ));
+    }
+
+    fn parse_query(sql: &str) -> ast::Query {
+        let statements = parse_sql(sql).expect("parses");
+        let ast::Statement::Query(query) = &statements[0] else {
+            panic!("not a query");
+        };
+        (**query).clone()
+    }
+
+    #[test]
+    fn limit_from_query_honors_fetch_and_modifiers() {
+        assert_eq!(
+            limit_from_query(&parse_query("SELECT id FROM t FETCH FIRST 3 ROWS ONLY")).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            limit_from_query(&parse_query("SELECT id FROM t FETCH NEXT ROW ONLY")).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            limit_from_query(&parse_query("SELECT id FROM t FETCH FIRST 0 ROWS ONLY")).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            limit_from_query(&parse_query(
+                "SELECT id FROM t LIMIT ALL FETCH FIRST 2 ROWS ONLY"
+            ))
+            .unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            limit_from_query(&parse_query(
+                "SELECT id FROM t LIMIT NULL FETCH FIRST 2 ROWS ONLY"
+            ))
+            .unwrap(),
+            Some(2)
+        );
+        let q = parse_query("SELECT id FROM t OFFSET 0 FETCH FIRST 2 ROWS ONLY");
+        reject_lateral_offset(&q).expect("OFFSET 0 allowed");
+        assert_eq!(limit_from_query(&q).unwrap(), Some(2));
+
+        assert!(matches!(
+            limit_from_query(&parse_query(
+                "SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS WITH TIES"
+            )),
+            Err(SqlError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            limit_from_query(&parse_query(
+                "SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY"
+            )),
+            Err(SqlError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            limit_from_query(&parse_query(
+                "SELECT id FROM t LIMIT 5 FETCH FIRST 2 ROWS ONLY"
+            )),
+            Err(SqlError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            reject_lateral_offset(&parse_query(
+                "SELECT id FROM t OFFSET 1 FETCH FIRST 2 ROWS ONLY"
+            )),
+            Err(SqlError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            limit_from_query(&parse_query(
+                "SELECT id FROM t FETCH FIRST 99999999999999999999 ROWS ONLY"
+            )),
+            Err(SqlError::InvalidLimitValue { .. })
         ));
     }
 }
