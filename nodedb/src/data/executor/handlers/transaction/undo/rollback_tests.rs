@@ -41,7 +41,7 @@ fn seed_index(core: &CoreLoop, doc: u32, t: i64) {
             tenant: TID,
             coll: "c",
             field: "status",
-            value: "active",
+            value: "s:active",
             doc_id: &key(doc),
             sys_from: t,
         })
@@ -50,7 +50,7 @@ fn seed_index(core: &CoreLoop, doc: u32, t: i64) {
 
 fn index_lookup(core: &CoreLoop) -> Vec<nodedb_types::StorageKey> {
     core.sparse
-        .versioned_index_lookup_as_of(DB, TID, "c", "status", "active", None)
+        .versioned_index_lookup_as_of(DB, TID, "c", "status", "s:active", None)
         .unwrap()
 }
 
@@ -86,7 +86,7 @@ fn rollback_undo_log_restores_pre_txn_state_for_bitemporal_put_then_delete() {
             tenant: TID,
             coll: "c",
             field: "status",
-            value: "active",
+            value: "s:active",
             doc_id: &d1,
             sys_from: 2_000,
         })
@@ -105,7 +105,7 @@ fn rollback_undo_log_restores_pre_txn_state_for_bitemporal_put_then_delete() {
             collection: "c".into(),
             document_id: d1,
             version_sys_from: 1_000,
-            index_tuples: vec![("status".into(), "active".into())],
+            index_tuples: vec![("status".into(), "s:active".into())],
             chain_hash_prior: None,
         },
         UndoEntry::DeleteDocument {
@@ -113,7 +113,7 @@ fn rollback_undo_log_restores_pre_txn_state_for_bitemporal_put_then_delete() {
             document_id: d1,
             old_value: b"v1".to_vec(),
             version_sys_from: 2_000,
-            index_tuples: vec![("status".into(), "active".into())],
+            index_tuples: vec![("status".into(), "s:active".into())],
             chain_hash_prior: None,
         },
     ];

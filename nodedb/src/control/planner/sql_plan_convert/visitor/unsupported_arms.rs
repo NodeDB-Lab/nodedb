@@ -17,19 +17,6 @@ macro_rules! impl_unsupported_convert_visitor_methods {
             })
         }
 
-        fn range_scan(
-            &mut self,
-            _collection: &str,
-            _field: &str,
-            _lower: Option<&nodedb_sql::types_expr::SqlValue>,
-            _upper: Option<&nodedb_sql::types_expr::SqlValue>,
-            _limit: usize,
-        ) -> crate::Result<Vec<nodedb_physical::physical_task::PhysicalTask>> {
-            Err(crate::Error::PlanError {
-                detail: "unsupported SqlPlan variant: RangeScan".to_string(),
-            })
-        }
-
         fn create_index(
             &mut self,
             _index_name: Option<&str>,

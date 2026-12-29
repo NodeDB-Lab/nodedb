@@ -60,17 +60,25 @@ pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
 /// normalized text, the key a stored decimal files under. Every other value
 /// is [`sql_value_to_string`], which already matches the stored JSON text.
 pub(crate) fn sql_value_to_index_text(v: &SqlValue) -> String {
-    if let SqlValue::Decimal(d) = v {
-        return d.normalize().to_string();
+    use crate::engine::sparse::btree_versioned::value_codec;
+    match v {
+        SqlValue::Bool(b) => value_codec::encode_bool(*b),
+        SqlValue::Int(i) => value_codec::encode_i64(*i),
+        SqlValue::Float(f) => value_codec::encode_f64(*f).unwrap_or_default(),
+        SqlValue::String(s) => value_codec::encode_text(s),
+        SqlValue::Decimal(d) => value_codec::encode_text(&d.normalize().to_string()),
+        SqlValue::Bytes(bytes) => {
+            if let Ok(encoded) =
+                nodedb_types::value_to_msgpack(&nodedb_types::Value::Bytes(bytes.clone()))
+                && let Ok(serde_json::Value::String(text)) =
+                    nodedb_types::json_from_msgpack(&encoded)
+            {
+                return value_codec::encode_text(&text);
+            }
+            value_codec::encode_text(&sql_value_to_string(v))
+        }
+        other => value_codec::encode_text(&sql_value_to_string(other)),
     }
-    if let SqlValue::Bytes(bytes) = v
-        && let Ok(encoded) =
-            nodedb_types::value_to_msgpack(&nodedb_types::Value::Bytes(bytes.clone()))
-        && let Ok(serde_json::Value::String(text)) = nodedb_types::json_from_msgpack(&encoded)
-    {
-        return text;
-    }
-    sql_value_to_string(v)
 }
 
 fn format_pg_array(values: &[SqlValue]) -> String {

@@ -14,6 +14,10 @@ use super::timeseries_schema::TimeseriesSchema;
 use super::types::{EnforcementOptions, RegisteredIndex, ReturningSpec, StorageMode, UpdateValue};
 use super::valid_time::{ValidTimeBounds, ValidTimeChange};
 
+fn default_true() -> bool {
+    true
+}
+
 /// Document engine physical operations (schemaless + strict + DML).
 #[derive(
     Debug,
@@ -291,6 +295,34 @@ pub enum DocumentOp {
         /// holds no interval.
         #[serde(default)]
         with_valid_time: bool,
+        /// Whether `lower` is inclusive (`>=`). Defaults to `true` for the
+        /// native half-open `[lower, upper)` contract.
+        #[serde(default = "default_true")]
+        lower_inclusive: bool,
+        /// Whether `upper` is inclusive (`<=`). Defaults to `false` for the
+        /// native half-open `[lower, upper)` contract.
+        #[serde(default)]
+        upper_inclusive: bool,
+        /// Scan direction: `true` = ascending, `false` = descending.
+        #[serde(default = "default_true")]
+        ascending: bool,
+        /// True when `lower`/`upper` use the v2 order-preserving index codec
+        /// (`value_codec.rs`) emitted by SQL `RangeScan`; false for legacy
+        /// native `RANGE` raw UTF-8 lexical scans.
+        #[serde(default)]
+        codec_encoded: bool,
+        /// Residual MessagePack `Vec<ScanFilter>` evaluated per candidate row.
+        #[serde(default)]
+        filters: Vec<u8>,
+        /// Number of matching rows to skip before collecting `limit` rows.
+        #[serde(default)]
+        offset: usize,
+        /// System-time ordinal cutoff (`None` = current state).
+        #[serde(default)]
+        sys_cutoff: Option<i64>,
+        /// Optional output projection column names (empty = full row).
+        #[serde(default)]
+        projection: Vec<String>,
     },
 
     /// Register collection with secondary indexes and storage mode (DDL).

@@ -210,8 +210,16 @@ fn versions(core: &CoreLoop, collection: &str) -> Vec<(StorageKey, i64, Option<V
 }
 
 fn index(core: &CoreLoop, collection: &str, field: &str, value: &str) -> Vec<StorageKey> {
+    let encoded = if field == "amount" {
+        value
+            .parse::<i64>()
+            .map(crate::engine::sparse::btree_versioned::encode_i64)
+            .unwrap_or_else(|_| crate::engine::sparse::btree_versioned::encode_text(value))
+    } else {
+        crate::engine::sparse::btree_versioned::encode_text(value)
+    };
     core.sparse
-        .versioned_index_lookup_as_of(0, 1, collection, field, value, None)
+        .versioned_index_lookup_as_of(0, 1, collection, field, &encoded, None)
         .expect("read index")
 }
 

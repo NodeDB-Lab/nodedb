@@ -75,28 +75,32 @@ fn navigate_rmpv<'a>(value: &'a rmpv::Value, path: &str) -> Option<&'a rmpv::Val
 }
 
 pub(crate) fn json_scalar_to_string(val: &serde_json::Value) -> Option<String> {
-    match val {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        serde_json::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
+    crate::engine::sparse::btree_versioned::encode_json_scalar(val)
 }
 
 fn rmpv_scalar_to_string(val: &rmpv::Value) -> Option<String> {
+    use crate::engine::sparse::btree_versioned::value_codec;
     match val {
-        rmpv::Value::String(s) => Some(s.as_str()?.to_string()),
-        rmpv::Value::Integer(i) => Some(i.to_string()),
-        rmpv::Value::Boolean(b) => Some(b.to_string()),
-        rmpv::Value::F32(f) => Some(f.to_string()),
-        rmpv::Value::F64(f) => Some(f.to_string()),
-        rmpv::Value::Binary(b) => Some(base64_encode(b)),
+        rmpv::Value::String(s) => Some(value_codec::encode_text(s.as_str()?)),
+        rmpv::Value::Integer(i) => {
+            if let Some(v) = i.as_i64() {
+                Some(value_codec::encode_i64(v))
+            } else {
+                i.as_u64().and_then(|u| value_codec::encode_f64(u as f64))
+            }
+        }
+        rmpv::Value::Boolean(b) => Some(value_codec::encode_bool(*b)),
+        rmpv::Value::F32(f) => value_codec::encode_f64(f64::from(*f)),
+        rmpv::Value::F64(f) => value_codec::encode_f64(*f),
+        rmpv::Value::Binary(b) => Some(value_codec::encode_text(&base64_encode(b))),
         // A decimal files under its normalized text, so `1.5` and `1.50`
         // share one key. A probe on a decimal literal reads the same text.
         rmpv::Value::Ext(ext_type, payload) => {
             match nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload)? {
-                nodedb_types::Value::Decimal(d) => Some(d.normalize().to_string()),
-                nodedb_types::Value::Uuid(u) => Some(u),
+                nodedb_types::Value::Decimal(d) => {
+                    Some(value_codec::encode_text(&d.normalize().to_string()))
+                }
+                nodedb_types::Value::Uuid(u) => Some(value_codec::encode_text(&u)),
                 _ => None,
             }
         }

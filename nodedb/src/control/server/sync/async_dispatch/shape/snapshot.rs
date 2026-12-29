@@ -233,6 +233,14 @@ pub(super) async fn document_snapshot(
             rls_filters: Vec::new(),
             // Each row carries its stored interval: the body holds none.
             with_valid_time: true,
+            lower_inclusive: true,
+            upper_inclusive: false,
+            ascending: true,
+            codec_encoded: false,
+            filters: Vec::new(),
+            offset: 0,
+            sys_cutoff: None,
+            projection: Vec::new(),
         })
     };
 

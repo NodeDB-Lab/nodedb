@@ -319,7 +319,14 @@ fn an_overwrite_keeps_the_prior_version_and_its_index_value() {
 
     let owners = |value: &str, cut: Option<i64>| {
         core.sparse
-            .versioned_index_lookup_as_of(db, TID, COLL, "city", value, cut)
+            .versioned_index_lookup_as_of(
+                db,
+                TID,
+                COLL,
+                "city",
+                &crate::engine::sparse::btree_versioned::encode_text(value),
+                cut,
+            )
             .unwrap()
     };
     assert_eq!(owners("oslo", Some(first)), vec![key]);

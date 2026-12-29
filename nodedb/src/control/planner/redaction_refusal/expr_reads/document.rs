@@ -30,7 +30,10 @@ pub(super) fn reads(op: &DocumentOp, out: &mut NodeReads) -> crate::Result<()> {
             out.window_bytes(window_functions)?;
             out.distinct(*distinct, projection);
         }
-        DocumentOp::RangeScan { field, .. } => out.field(field, Clause::IndexProbe),
+        DocumentOp::RangeScan { field, filters, .. } => {
+            out.field(field, Clause::IndexProbe);
+            out.filter_bytes(filters)?;
+        }
         DocumentOp::IndexLookup { path, .. } => out.field(path, Clause::IndexProbe),
         DocumentOp::IndexedFetch { path, filters, .. } => {
             out.field(path, Clause::IndexProbe);

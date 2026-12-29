@@ -12,7 +12,7 @@
 
 use tracing::warn;
 
-use nodedb_physical::physical_plan::{RegisteredIndexState, StorageMode};
+use nodedb_physical::physical_plan::StorageMode;
 use nodedb_types::columnar::StrictSchema;
 
 use crate::bridge::envelope::{ErrorCode, Response};
@@ -21,22 +21,33 @@ use crate::data::executor::handlers::document::sort;
 use crate::data::executor::response_codec;
 use crate::data::executor::task::ExecutionTask;
 use crate::data::executor::{doc_format, strict_format};
-use crate::engine::document::store::IndexPath;
 
-/// Whether `paths` holds a plain, fully built index on `field`. A `Building`
-/// path is still being backfilled, so its entries do not yet cover every row.
-fn has_plain_ready_index(paths: &[IndexPath], field: &str) -> bool {
-    paths.iter().any(|path| {
-        let built = match path.state {
-            RegisteredIndexState::Ready => true,
-            RegisteredIndexState::Building => false,
-        };
-        built
-            && path.path == field
-            && !path.is_array
-            && !path.case_insensitive
-            && path.predicate.is_none()
-    })
+fn raw_value_in_bounds(
+    doc: &serde_json::Value,
+    field: &str,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+) -> bool {
+    let path = field
+        .strip_prefix("$.")
+        .or_else(|| field.strip_prefix('$'))
+        .unwrap_or(field);
+    let mut cur = doc;
+    if !path.is_empty() {
+        for seg in path.split('.') {
+            match cur.get(seg) {
+                Some(next) => cur = next,
+                None => return false,
+            }
+        }
+    }
+    let text = match cur {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        _ => return false,
+    };
+    value_in_bounds(&text, lower, upper)
 }
 
 /// Decode a stored versioned body to `serde_json::Value`, strict-safely:
@@ -87,7 +98,38 @@ impl CoreLoop {
             limit,
             rls_filters,
             with_valid_time,
+            lower_inclusive,
+            upper_inclusive,
+            ascending,
+            codec_encoded,
+            filters,
+            offset,
+            sys_cutoff,
+            projection,
         } = args;
+        if codec_encoded && !field.is_empty() {
+            return self.execute_range_scan_bounded(
+                task,
+                super::snapshot::RangeScanArgs {
+                    tid,
+                    collection,
+                    field,
+                    lower,
+                    upper,
+                    limit,
+                    rls_filters,
+                    with_valid_time,
+                    lower_inclusive,
+                    upper_inclusive,
+                    ascending,
+                    codec_encoded,
+                    filters,
+                    offset,
+                    sys_cutoff,
+                    projection,
+                },
+            );
+        }
         // A scan with an empty `field` reads every current row: a sync
         // snapshot reads its collection this way.
         let ranged = !field.is_empty();
@@ -145,14 +187,7 @@ impl CoreLoop {
                     return Ok(false);
                 }
             }
-            if ranged {
-                let values =
-                    crate::engine::document::store::extract_index_values(&doc, field, false);
-                if !values.iter().any(|v| value_in_bounds(v, lower, upper)) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            Ok(!ranged || raw_value_in_bounds(&doc, field, lower, upper))
         };
 
         // A ranged scan sorts its rows by `field` below, so it reads every
@@ -166,14 +201,10 @@ impl CoreLoop {
         // check below turns the short result into an error.
         let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
         let database_id = task.request.database_id.as_u64();
-        let candidates = match self.range_index_candidates(&config_key, field, lower, upper) {
-            None => None,
-            Some(Ok(keys)) => Some(keys),
-            Some(Err(e)) => {
-                warn!(core = self.core_id, error = %e, "range scan index lookup failed");
-                return self.response_error(task, ErrorCode::from(e));
-            }
-        };
+        // Legacy native RANGE encodes raw UTF-8 bounds (`codec_encoded == false`),
+        // so bypass the v2 codec-encoded secondary index here and evaluate the
+        // raw lexical bound against each row body.
+        let candidates: Option<Vec<nodedb_types::StorageKey>> = None;
         let scanned = self.range_scan_read(
             super::range_scan_read::RangeScanRead {
                 config_key: &config_key,
@@ -275,59 +306,26 @@ impl CoreLoop {
             Err(e) => self.response_error(task, ErrorCode::from(e)),
         }
     }
+}
 
-    /// The rows a range scan reads when this core maintains a plain
-    /// secondary index on `field`: every row whose current version holds a
-    /// value in `[lower, upper)`, from the versioned range lookup. `None`
-    /// when the index cannot narrow the scan: no maintained index on
-    /// `field`, an array, case-folded or partial index (whose entries are
-    /// not the field's plain string form for every row), or a bound that is
-    /// not UTF-8. A maintained path holds the entries of every row, whatever
-    /// build state the registered config names.
-    fn range_index_candidates(
-        &self,
-        config_key: &(crate::types::DatabaseId, crate::types::TenantId, String),
-        field: &str,
-        lower: Option<&[u8]>,
-        upper: Option<&[u8]>,
-    ) -> Option<crate::Result<Vec<nodedb_types::StorageKey>>> {
-        // A top-level path of a set in top-level mode is maintained too.
-        let maintained = self.maintained_indexes.path(
-            config_key.0.as_u64(),
-            config_key.1.as_u64(),
-            &config_key.2,
-            field,
-        )?;
-        if !has_plain_ready_index(std::slice::from_ref(&*maintained), field) {
-            return None;
-        }
-        let lower = match lower {
-            Some(bytes) => Some(std::str::from_utf8(bytes).ok()?),
-            None => None,
+#[cfg(test)]
+use crate::engine::document::store::IndexPath;
+#[cfg(test)]
+use nodedb_physical::physical_plan::RegisteredIndexState;
+
+#[cfg(test)]
+fn has_plain_ready_index(paths: &[IndexPath], field: &str) -> bool {
+    paths.iter().any(|path| {
+        let built = match path.state {
+            RegisteredIndexState::Ready => true,
+            RegisteredIndexState::Building => false,
         };
-        let upper = match upper {
-            Some(bytes) => Some(std::str::from_utf8(bytes).ok()?),
-            None => None,
-        };
-        let entries = self.sparse.versioned_index_range_as_of(
-            crate::engine::sparse::btree_versioned::VersionedIndexRange {
-                database_id: config_key.0.as_u64(),
-                tenant: config_key.1.as_u64(),
-                coll: &config_key.2,
-                field,
-                lower,
-                upper,
-                sys_cutoff: None,
-            },
-        );
-        Some(entries.map(|entries| {
-            let mut keys: Vec<nodedb_types::StorageKey> =
-                entries.into_iter().map(|(_, key)| key).collect();
-            keys.sort_unstable();
-            keys.dedup();
-            keys
-        }))
-    }
+        built
+            && path.path == field
+            && !path.is_array
+            && !path.case_insensitive
+            && path.predicate.is_none()
+    })
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ use crate::temporal::TemporalScope;
 use crate::types::filter::Filter;
 use crate::types::plan::KvInsertIntent;
 use crate::types::query::EngineType;
-use crate::types::{RecursiveScanPlan, SqlPlan, ValidInterval};
+use crate::types::{RangeScanPlan, RecursiveScanPlan, SqlPlan, ValidInterval};
 use crate::types_array::{ArrayBinaryOpAst, ArrayCoordLiteral, ArrayInsertRow};
 use crate::types_expr::{SqlExpr, SqlValue};
 
@@ -57,14 +57,7 @@ pub trait PlanVisitor {
     ) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::RangeScan`].
-    fn range_scan(
-        &mut self,
-        collection: &str,
-        field: &str,
-        lower: Option<&SqlValue>,
-        upper: Option<&SqlValue>,
-        limit: usize,
-    ) -> Result<Self::Output, Self::Error>;
+    fn range_scan(&mut self, plan: &RangeScanPlan) -> Result<Self::Output, Self::Error>;
 
     /// Handle [`SqlPlan::Insert`].
     fn insert(&mut self, args: InsertVisitArgs<'_>) -> Result<Self::Output, Self::Error>;

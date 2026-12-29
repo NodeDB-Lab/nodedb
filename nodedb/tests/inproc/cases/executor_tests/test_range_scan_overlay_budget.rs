@@ -125,6 +125,14 @@ fn snapshot_plan(collection: &str) -> PhysicalPlan {
         limit: usize::MAX,
         rls_filters: Vec::new(),
         with_valid_time: true,
+        lower_inclusive: true,
+        upper_inclusive: false,
+        ascending: true,
+        codec_encoded: false,
+        filters: Vec::new(),
+        offset: 0,
+        sys_cutoff: None,
+        projection: Vec::new(),
     })
 }
 
@@ -290,6 +298,14 @@ fn range_scores(
         limit,
         rls_filters: Vec::new(),
         with_valid_time: false,
+        lower_inclusive: true,
+        upper_inclusive: false,
+        ascending: true,
+        codec_encoded: false,
+        filters: Vec::new(),
+        offset: 0,
+        sys_cutoff: None,
+        projection: Vec::new(),
     });
     let resp = send(ctx, Some(txn), plan);
     assert_eq!(resp.status, Status::Ok, "range scan: {:?}", resp.error_code);

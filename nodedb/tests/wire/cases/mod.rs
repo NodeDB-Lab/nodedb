@@ -358,6 +358,8 @@ mod native_cluster_array;
 mod native_index_ddl_restart;
 mod native_scan_redacted_key;
 mod nested_cte_and_temporal;
+mod non_epic_index_range;
+mod non_epic_top_lateral;
 mod not_operator_boolean_only;
 mod null_comparison_semantics;
 mod object_literal_array_insert;

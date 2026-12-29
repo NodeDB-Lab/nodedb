@@ -106,8 +106,9 @@ fn delete_at(core: &mut CoreLoop, sys_from: i64) -> bool {
 }
 
 fn owners(core: &CoreLoop, city: &str, cut: Option<i64>) -> Vec<StorageKey> {
+    let encoded = crate::engine::sparse::btree_versioned::encode_text(city);
     core.sparse
-        .versioned_index_lookup_as_of(db(), TID, COLL, "city", city, cut)
+        .versioned_index_lookup_as_of(db(), TID, COLL, "city", &encoded, cut)
         .unwrap()
 }
 

@@ -8,6 +8,7 @@ mod core;
 mod join;
 mod join_cost;
 mod join_side;
+mod range;
 mod recursive;
 mod row_tail;
 mod scan_leaf;
@@ -23,6 +24,7 @@ pub(in crate::control::planner::sql_plan_convert) use core::{
     is_provider_relation,
 };
 pub(in crate::control::planner::sql_plan_convert) use join::convert_join;
+pub(in crate::control::planner::sql_plan_convert) use range::convert_document_index_range;
 pub(in crate::control::planner::sql_plan_convert) use recursive::{
     convert_recursive_scan, convert_recursive_value,
 };

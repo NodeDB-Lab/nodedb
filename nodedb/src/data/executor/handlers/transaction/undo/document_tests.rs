@@ -32,7 +32,7 @@ fn seed_index(core: &crate::data::executor::core_loop::CoreLoop, doc: u32, t: i6
             tenant: TID,
             coll: "c",
             field: "status",
-            value: "active",
+            value: "s:active",
             doc_id: &storage_key(doc),
             sys_from: t,
         })
@@ -41,7 +41,7 @@ fn seed_index(core: &crate::data::executor::core_loop::CoreLoop, doc: u32, t: i6
 
 fn index_lookup(core: &crate::data::executor::core_loop::CoreLoop) -> Vec<StorageKey> {
     core.sparse
-        .versioned_index_lookup_as_of(DB, TID, "c", "status", "active", None)
+        .versioned_index_lookup_as_of(DB, TID, "c", "status", "s:active", None)
         .unwrap()
 }
 
@@ -67,7 +67,7 @@ fn bitemporal_put_undo_removes_version_and_index() {
         collection: "c".into(),
         document_id: d1,
         version_sys_from: t,
-        index_tuples: vec![("status".into(), "active".into())],
+        index_tuples: vec![("status".into(), "s:active".into())],
         chain_hash_prior: None,
     };
     core.apply_undo_document(DB, TID, 0, entry).unwrap();
@@ -100,7 +100,7 @@ fn bitemporal_delete_undo_restores_prior_live_version() {
             tenant: TID,
             coll: "c",
             field: "status",
-            value: "active",
+            value: "s:active",
             doc_id: &d1,
             sys_from: 2_000,
         })
@@ -119,7 +119,7 @@ fn bitemporal_delete_undo_restores_prior_live_version() {
         document_id: d1,
         old_value: b"v1".to_vec(),
         version_sys_from: 2_000,
-        index_tuples: vec![("status".into(), "active".into())],
+        index_tuples: vec![("status".into(), "s:active".into())],
         chain_hash_prior: None,
     };
     core.apply_undo_document(DB, TID, 0, entry).unwrap();

@@ -130,6 +130,131 @@ pub(in crate::engine::sparse) fn upper_value_bound(field_prefix: &str, upper: &s
     best
 }
 
+/// Parameters for [`for_each_visible_entry_bounded`].
+pub(in crate::engine::sparse) struct BoundedEntryQuery<'a> {
+    pub coll: &'a str,
+    pub prefix: &'a str,
+    pub start: &'a str,
+    pub end: &'a str,
+    pub lower: Option<(&'a str, bool)>,
+    pub upper: Option<(&'a str, bool)>,
+    pub ascending: bool,
+    pub cutoff: Option<i64>,
+}
+
+/// Streaming bounded walk over `(value, doc_id)` entries visible at `cutoff`,
+/// supporting both forward (`ascending: true`) and reverse (`ascending: false`)
+/// iteration with exact inclusive/exclusive boundary checks and immediate stop
+/// when `visit` returns `ControlFlow::Break(())`.
+///
+/// In forward order, suffixes `\x00{sys_from:020}` arrive oldest-first, so we
+/// track the newest tag `<= cutoff` and emit on group boundary.
+/// In reverse order, suffixes arrive newest-first, so the first entry with
+/// `suffix <= cutoff` is authoritative: emit immediately if `TAG_LIVE` and skip
+/// older entries in the same `(value, doc_id)` group.
+pub(in crate::engine::sparse) fn for_each_visible_entry_bounded<T, F>(
+    table: &T,
+    query: BoundedEntryQuery<'_>,
+    mut visit: F,
+) -> crate::Result<()>
+where
+    T: ReadableTable<&'static str, &'static [u8]>,
+    F: FnMut(StorageKey) -> crate::Result<ControlFlow<()>>,
+{
+    let cutoff_key = query.cutoff.map(format_sys_from);
+    let in_bounds = |value: &str| -> bool {
+        let lower_ok = match query.lower {
+            Some((l, true)) => value >= l,
+            Some((l, false)) => value > l,
+            None => true,
+        };
+        let upper_ok = match query.upper {
+            Some((u, true)) => value <= u,
+            Some((u, false)) => value < u,
+            None => true,
+        };
+        lower_ok && upper_ok
+    };
+    let entries = table
+        .range(query.start..query.end)
+        .map_err(|e| redb_err("index range", e))?;
+
+    if query.ascending {
+        let mut group = String::new();
+        let mut tag: Option<u8> = None;
+        for entry in entries {
+            let (key, value) = entry.map_err(|e| redb_err("index entry", e))?;
+            let key = key.value();
+            let invalid = || invalid_storage_key_err(KeyedTable::IndexesVersioned, query.coll, key);
+            let rest = key.strip_prefix(query.prefix).ok_or_else(invalid)?;
+            let (value_doc, suffix) = rest.rsplit_once('\x00').ok_or_else(invalid)?;
+            if value_doc != group {
+                if tag == Some(TAG_LIVE) {
+                    let (v, doc) = split_value_doc(query.coll, &group, &group)?;
+                    if in_bounds(v) {
+                        let doc_id = StorageKey::parse(doc).ok_or_else(|| {
+                            invalid_storage_key_err(KeyedTable::IndexesVersioned, query.coll, doc)
+                        })?;
+                        if visit(doc_id)?.is_break() {
+                            return Ok(());
+                        }
+                    }
+                }
+                group.clear();
+                group.push_str(value_doc);
+                tag = None;
+            }
+            if cutoff_key.as_deref().is_some_and(|c| suffix > c) {
+                continue;
+            }
+            tag = Some(value.value().first().copied().ok_or_else(invalid)?);
+        }
+        if tag == Some(TAG_LIVE) {
+            let (v, doc) = split_value_doc(query.coll, &group, &group)?;
+            if in_bounds(v) {
+                let doc_id = StorageKey::parse(doc).ok_or_else(|| {
+                    invalid_storage_key_err(KeyedTable::IndexesVersioned, query.coll, doc)
+                })?;
+                let _ = visit(doc_id)?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Reverse order: suffixes arrive newest-first within each `(value, doc_id)`.
+    let mut group = String::new();
+    let mut decided = false;
+    for entry in entries.rev() {
+        let (key, value) = entry.map_err(|e| redb_err("index entry", e))?;
+        let key = key.value();
+        let invalid = || invalid_storage_key_err(KeyedTable::IndexesVersioned, query.coll, key);
+        let rest = key.strip_prefix(query.prefix).ok_or_else(invalid)?;
+        let (value_doc, suffix) = rest.rsplit_once('\x00').ok_or_else(invalid)?;
+        if value_doc != group {
+            group.clear();
+            group.push_str(value_doc);
+            decided = false;
+        }
+        if decided || cutoff_key.as_deref().is_some_and(|c| suffix > c) {
+            continue;
+        }
+        decided = true;
+        let tag = value.value().first().copied().ok_or_else(invalid)?;
+        if tag == TAG_LIVE {
+            let (v, doc) = split_value_doc(query.coll, &group, &group)?;
+            if in_bounds(v) {
+                let doc_id = StorageKey::parse(doc).ok_or_else(|| {
+                    invalid_storage_key_err(KeyedTable::IndexesVersioned, query.coll, doc)
+                })?;
+                if visit(doc_id)?.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "index_visible_tests.rs"]
 mod tests;

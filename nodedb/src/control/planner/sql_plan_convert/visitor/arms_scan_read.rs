@@ -94,6 +94,17 @@ macro_rules! impl_scan_read_arms_for_convert_visitor {
             )
         }
 
+        fn range_scan(
+            &mut self,
+            plan: &nodedb_sql::types::RangeScanPlan,
+        ) -> crate::Result<Vec<nodedb_physical::physical_task::PhysicalTask>> {
+            super::super::scan::convert_document_index_range(
+                plan,
+                self.tenant_id,
+                self.ctx.database_id,
+            )
+        }
+
         fn join(
             &mut self,
             args: nodedb_sql::JoinVisitArgs<'_>,

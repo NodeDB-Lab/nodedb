@@ -66,6 +66,11 @@ impl EngineRules for SchemalessRules {
         {
             return Ok(plan);
         }
+        if let Some(plan) =
+            crate::engine_rules::try_document_index_range(&p, EngineType::DocumentSchemaless)
+        {
+            return Ok(plan);
+        }
         Ok(SqlPlan::Scan {
             collection: p.collection,
             alias: p.alias,
