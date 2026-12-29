@@ -41,8 +41,9 @@ pub(super) type ClaimKey = (String, u32, String, u64);
 pub(super) type WrittenKey = (String, u32);
 /// `(source collection, target collection, surrogate)`.
 pub(super) type FoldKey = (String, String, u32);
-/// A folded target row: its document as MessagePack, and its stored bytes.
-pub(super) type FoldRowBytes = (Vec<u8>, Vec<u8>);
+/// A folded target row: its document as MessagePack, the row its UNIQUE claims
+/// are read from in the native encoding, and its stored bytes.
+pub(super) type FoldRowBytes = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// The spilled indexes of one streamed validate.
 pub(super) struct PostState {

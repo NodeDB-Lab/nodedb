@@ -104,56 +104,6 @@ pub(crate) async fn validate_unique_index_candidates(
     check_unique_rows(&payloads, build, parsed_predicate.as_ref(), &crs)
 }
 
-fn extract_row_index_values(
-    row: &crate::control::server::response_shape::types::ShapedRow,
-    path: &str,
-    is_array: bool,
-) -> Vec<String> {
-    let normalized = path
-        .strip_prefix("$.")
-        .or_else(|| path.strip_prefix('$'))
-        .unwrap_or(path);
-    let mut segments = normalized.split('.').filter(|s| !s.is_empty());
-    let Some(first) = segments.next() else {
-        return Vec::new();
-    };
-    let Some(mut current) = row.get(first) else {
-        return Vec::new();
-    };
-    for segment in segments {
-        let nodedb_types::Value::Object(map) = current else {
-            return Vec::new();
-        };
-        let Some(next) = map.get(segment) else {
-            return Vec::new();
-        };
-        current = next;
-    }
-    match current {
-        nodedb_types::Value::Array(arr) if is_array => {
-            arr.iter().filter_map(row_value_to_index_string).collect()
-        }
-        val => row_value_to_index_string(val).into_iter().collect(),
-    }
-}
-
-fn row_value_to_index_string(val: &nodedb_types::Value) -> Option<String> {
-    match val {
-        nodedb_types::Value::String(s)
-        | nodedb_types::Value::Uuid(s)
-        | nodedb_types::Value::Ulid(s) => Some(s.clone()),
-        nodedb_types::Value::Integer(n) => Some(n.to_string()),
-        nodedb_types::Value::Float(f) => serde_json::Number::from_f64(*f).map(|n| n.to_string()),
-        nodedb_types::Value::Bool(b) => Some(b.to_string()),
-        nodedb_types::Value::Decimal(d) => Some(d.to_string()),
-        nodedb_types::Value::Duration(d) => Some(d.to_string()),
-        nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
-            Some(dt.to_string())
-        }
-        _ => None,
-    }
-}
-
 fn check_unique_rows(
     payloads: &[Vec<u8>],
     build: &SecondaryIndexBuild,
@@ -167,7 +117,7 @@ fn check_unique_rows(
             crate::control::server::shared::ddl::neutral::query_functions::helpers::scan_rows(
                 payload,
             )?;
-        for row in &rows {
+        for row in rows {
             let doc_id = row
                 .get(nodedb_types::DEFAULT_IDENTITY_COLUMN)
                 .and_then(
@@ -175,21 +125,15 @@ fn check_unique_rows(
                 )
                 .unwrap_or_else(|| format!("<row:{row_idx}>"));
             row_idx += 1;
-            let extracted = if let Some(pred) = parsed_predicate {
-                let doc = serde_json::Value::Object(
-                    crate::control::server::response_shape::cell::row_to_wire_json(row),
-                );
-                if !pred.evaluate_json(&doc, crs) {
-                    continue;
-                }
-                crate::engine::document::store::extract_index_values(
-                    &doc,
-                    &build.extraction_path,
-                    build.is_array,
-                )
-            } else {
-                extract_row_index_values(row, &build.extraction_path, build.is_array)
-            };
+            let doc = nodedb_types::Value::Object(row.into_iter().collect());
+            if parsed_predicate.is_some_and(|predicate| !predicate.evaluate(&doc, crs)) {
+                continue;
+            }
+            let extracted = crate::engine::document::store::extract_index_values(
+                &doc,
+                &build.extraction_path,
+                build.is_array,
+            );
             for raw in extracted {
                 let stored = if build.case_insensitive {
                     raw.to_lowercase()

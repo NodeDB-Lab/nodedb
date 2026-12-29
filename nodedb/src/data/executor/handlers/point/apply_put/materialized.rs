@@ -74,7 +74,7 @@ impl CoreLoop {
         let value: &[u8] = &installed.canonical;
         let stored: &[u8] = &installed.stored;
         let projection = self.installed_read_projection(&config_key, &installed)?;
-        let doc = projection.document;
+        let doc = &projection.document;
         // A carried stamp below the row's newest version installs history
         // only. A fresh ordinal is raised above the newest version, so only
         // a carried one can land below it.
@@ -104,7 +104,7 @@ impl CoreLoop {
                     collection,
                     storage_key: &storage_key,
                     installed,
-                    read_projection: doc,
+                    row: projection.row()?,
                     slot,
                 },
             );
@@ -125,7 +125,7 @@ impl CoreLoop {
         let maintains_index = self
             .maintained_indexes
             .maintains_any(database_id, tid, collection);
-        let old_doc_for_index: Option<serde_json::Value> = match old_value.as_ref() {
+        let old_doc_for_index: Option<nodedb_types::Value> = match old_value.as_ref() {
             Some(b) if maintains_index => {
                 Some(self.decode_prior_row_for_index(&config_key, &installed.schema, b)?)
             }
@@ -171,7 +171,7 @@ impl CoreLoop {
         // A collection with no declared text field holds no inverted-index
         // state, so the write skips the index entirely.
         let index_text = index_text && !text_fields.is_empty();
-        let text_content = crate::data::executor::fts_text::extract_fts_fields(&doc, text_fields);
+        let text_content = crate::data::executor::fts_text::extract_fts_fields(doc, text_fields);
         // Empty text is NOT skipped — stripping every declared word
         // must still remove the document from the index.
         if index_text {
@@ -200,7 +200,7 @@ impl CoreLoop {
 
         let stats_prior =
             self.stats_store
-                .observe_document_in_txn(txn, database_id, tid, collection, &doc)?;
+                .observe_document_in_txn(txn, database_id, tid, collection, doc)?;
 
         self.invalidate_aggregate_cache_for_collection(database_id, tid, collection);
 
@@ -220,10 +220,17 @@ impl CoreLoop {
         // A `Row` UNIQUE claim is a verdict, so it reads the judged config's
         // index paths: a pinned write judges by its proposer's UNIQUE
         // indexes, as a committed redo's validate does.
-        if unique == UniqueJudge::Row
-            && let Some(config) = self.judged_doc_config(&config_key)
-            && !config.index_paths.is_empty()
-        {
+        let judged_paths = match self.judged_doc_config(&config_key) {
+            Some(config) if unique == UniqueJudge::Row => config.index_paths.as_slice(),
+            _ => &[],
+        };
+        // Index values read the row in its stored types.
+        let indexed_row = if maintains_index || !judged_paths.is_empty() {
+            projection.row()?
+        } else {
+            nodedb_types::Value::Null
+        };
+        if !judged_paths.is_empty() {
             check_unique_post_state(
                 &UniqueScope {
                     sparse: &self.sparse,
@@ -231,13 +238,13 @@ impl CoreLoop {
                     database_id,
                     tid,
                     collection,
-                    paths: &config.index_paths,
+                    paths: judged_paths,
                     base_visible: true,
                     crs: &self.crs_context(),
                 },
                 &[PostImage {
                     surrogate: storage_key.surrogate().as_u32(),
-                    doc: Some(&doc),
+                    doc: Some(&indexed_row),
                     judged: true,
                 }],
             )?;
@@ -256,7 +263,7 @@ impl CoreLoop {
                     tid,
                     collection,
                     old_doc: old_doc_for_index.as_ref(),
-                    new_doc: &doc,
+                    new_doc: &indexed_row,
                     doc_id: &storage_key,
                     sys_from,
                 },
@@ -302,26 +309,26 @@ impl CoreLoop {
         config_key: &crate::data::executor::core_loop::doc_config_key::DocConfigKey,
         installed_schema: &StorageMode,
         bytes: &[u8],
-    ) -> crate::Result<serde_json::Value> {
+    ) -> crate::Result<nodedb_types::Value> {
         if let Some(config) = self.doc_configs.get(config_key) {
-            return self.decode_stored_document(config, bytes);
+            return self.decode_stored_value(config, bytes);
         }
         let is_tuple =
             crate::data::executor::handlers::transaction::redo_apply::is_binary_tuple(bytes);
         if let Some(dropped) = self.replay_dropped_doc_config(config_key) {
             match (&dropped.storage_mode, installed_schema) {
                 (StorageMode::Strict { schema }, _) if is_tuple => {
-                    return crate::data::executor::doc_format::decode_document_or_binary_tuple(
+                    return crate::data::executor::doc_format::decode_typed_document_or_binary_tuple(
                         bytes,
                         Some(schema),
                         "stored row body",
                     );
                 }
                 (StorageMode::Schemaless, StorageMode::Schemaless) => {
-                    return self.decode_stored_document(dropped, bytes);
+                    return self.decode_stored_value(dropped, bytes);
                 }
                 (StorageMode::Strict { .. }, StorageMode::Schemaless) if !is_tuple => {
-                    return crate::data::executor::doc_format::decode_document_or_binary_tuple(
+                    return crate::data::executor::doc_format::decode_typed_document_or_binary_tuple(
                         bytes,
                         None,
                         "stored row body",
@@ -334,7 +341,7 @@ impl CoreLoop {
             StorageMode::Strict { schema } => Some(super::installed_schema::layout(schema, bytes)?),
             StorageMode::Schemaless => None,
         };
-        crate::data::executor::doc_format::decode_document_or_binary_tuple(
+        crate::data::executor::doc_format::decode_typed_document_or_binary_tuple(
             bytes,
             schema.as_deref(),
             "stored row body",

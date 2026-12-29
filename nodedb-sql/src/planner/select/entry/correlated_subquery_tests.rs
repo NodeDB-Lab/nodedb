@@ -585,3 +585,31 @@ fn correlated_grouped_exists_having_reads_the_group_key_before_an_alias() {
         "HAVING must filter the group key `status`: {having}"
     );
 }
+
+/// A subquery inside an aggregate call joins below the groups, beside the
+/// WHERE scalars. One outside it joins above them. A key can name the item.
+#[test]
+fn a_scalar_inside_an_aggregate_joins_below_the_groups() {
+    for sql in [
+        "SELECT cust_id, count(*) FILTER (WHERE amount > (SELECT min(age) FROM users)) AS c \
+         FROM orders GROUP BY cust_id",
+        "SELECT cust_id, sum(CASE WHEN amount > (SELECT min(age) FROM users) THEN 1 ELSE 0 END) \
+         FROM orders GROUP BY cust_id",
+        "SELECT cust_id, sum(amount) FILTER (WHERE amount > (SELECT min(age) FROM users)) \
+         / count(*) AS r FROM orders GROUP BY cust_id ORDER BY cust_id",
+        "SELECT cust_id, count(*) FILTER (WHERE amount > (SELECT min(age) FROM users)) AS c \
+         FROM orders GROUP BY cust_id \
+         ORDER BY count(*) FILTER (WHERE amount > (SELECT min(age) FROM users)) DESC, cust_id",
+        "SELECT count(*) FILTER (WHERE amount > (SELECT min(age) FROM users)) AS c, \
+         max(amount) + (SELECT count(*) FROM users) AS d \
+         FROM orders WHERE amount < (SELECT max(age) FROM users)",
+    ] {
+        let rendered = format!("{:?}", plan_select_sql(sql));
+        let (groups, scalar) = (
+            rendered.find("Aggregate {"),
+            rendered.find("join_type: ScalarCross"),
+        );
+        assert!(groups.is_some() && scalar.is_some(), "{sql}: {rendered}");
+        assert!(groups < scalar, "{sql}: {rendered}");
+    }
+}

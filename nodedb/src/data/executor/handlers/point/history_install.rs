@@ -70,7 +70,7 @@ pub(in crate::data::executor) struct HistoryIndex<'a> {
     /// The install's ordinal.
     pub sys_from: i64,
     /// The installed version's document. `None` for a tombstone.
-    pub doc: Option<&'a serde_json::Value>,
+    pub doc: Option<&'a nodedb_types::Value>,
     pub slot: &'a HistorySlot,
 }
 
@@ -194,7 +194,7 @@ impl CoreLoop {
         {
             return Ok(writes);
         }
-        let tuples_of = |doc: Option<&serde_json::Value>| -> HashSet<(String, String)> {
+        let tuples_of = |doc: Option<&nodedb_types::Value>| -> HashSet<(String, String)> {
             doc.map(|d| {
                 self.index_tuples_for_doc(h.database_id, h.tid, h.collection, d)
                     .into_iter()
@@ -203,11 +203,11 @@ impl CoreLoop {
             .unwrap_or_default()
         };
         let predecessor_doc = match h.slot.predecessor.as_deref() {
-            Some(body) => Some(self.decode_stored_document(config, body)?),
+            Some(body) => Some(self.decode_stored_value(config, body)?),
             None => None,
         };
         let successor_doc = match h.slot.successor.as_deref() {
-            Some(body) => Some(self.decode_stored_document(config, body)?),
+            Some(body) => Some(self.decode_stored_value(config, body)?),
             None => None,
         };
         let predecessor = tuples_of(predecessor_doc.as_ref());

@@ -285,6 +285,13 @@ pub(super) fn plan_select(
         let plan = if select_scalars.is_some() || !having_joins.is_empty() {
             let scalars = select_scalars
                 .unwrap_or_else(|| SelectListScalars::without_scalars(&select.projection));
+            // Over merged input rows the group rows name each field by its
+            // output name, as the group rows of a join do.
+            let group_scope = if input_joins {
+                scope.clone().with_column_naming(ColumnNaming::OutputRow)
+            } else {
+                scope.clone()
+            };
             crate::planner::group_pk_dep::expand_scalar_outer_deps(
                 &mut plan,
                 &having_joins,
@@ -305,7 +312,7 @@ pub(super) fn plan_select(
                 order_by: tail.order_by,
                 distinct: select_distinct(select)?,
                 functions,
-                scope: &scope,
+                scope: &group_scope,
             })?
         } else {
             plan

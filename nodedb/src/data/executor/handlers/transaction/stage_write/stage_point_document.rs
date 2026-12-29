@@ -23,8 +23,6 @@ use super::constraint::StagedStatement;
 use super::context::StageCtx;
 use crate::bridge::envelope::{ErrorCode, Response};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::doc_format;
-use crate::data::executor::enforcement::unique::evaluate_generated;
 use crate::data::executor::handlers::generated;
 use crate::engine::document::store::StorageKey;
 use crate::types::TenantId;
@@ -334,8 +332,7 @@ impl CoreLoop {
         // An incoming body that will not decode cannot be checked against the
         // UNIQUE indexes at all; skipping the check here would let it stage
         // and commit over a value another row already owns.
-        let mut incoming_doc = doc_format::decode_document(value)?;
-        evaluate_generated(config, &mut incoming_doc, &self.crs_context())?;
+        let incoming_doc = self.unique_image(config, value)?;
         self.stage_unique_check(ctx, config, &incoming_doc)
     }
 

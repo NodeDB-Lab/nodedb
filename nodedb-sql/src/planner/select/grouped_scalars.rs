@@ -67,7 +67,7 @@ pub(crate) fn plan_grouped_scalars(args: GroupedScalars<'_>) -> Result<SqlPlan> 
     } = args;
     let item_scope = scalars.item_scope(scope)?;
     let projection = group_row_projection(&grouped, &scalars.items, functions, &item_scope)?;
-    let mut keys = GroupRowKeys::new(&grouped, &scalars, &projection, functions, scope)?;
+    let mut keys = GroupRowKeys::new(&grouped, &scalars, &projection, functions, &item_scope)?;
     let sort_keys = match order_by {
         Some(order_by) => keys.sort_keys(&grouped, order_by)?,
         None => Vec::new(),

@@ -142,7 +142,7 @@ impl CoreLoop {
                     strict_schema: None,
                 },
                 &mut doc_ids,
-                &|body| self.decode_indexed_body(&coll_key, body),
+                &|body| self.decode_indexed_value(&coll_key, body),
             )?;
         }
         Ok(doc_ids)
@@ -317,7 +317,7 @@ impl CoreLoop {
                         strict_schema: strict_schema.as_ref(),
                     },
                     &mut doc_ids,
-                    &|body| self.decode_indexed_body(&config_key, body),
+                    &|body| self.decode_indexed_value(&config_key, body),
                 ) {
                     return self.response_error(task, e);
                 }

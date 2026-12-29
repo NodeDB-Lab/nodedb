@@ -54,37 +54,13 @@ pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
 /// The text a document secondary index files `v` under, for an index
 /// probe.
 ///
-/// The index files a field by the JSON text of the stored value. Bytes are
-/// the JSON text of the bytes value, its base64, so a probe on a bytea
-/// literal finds the row that stores those bytes. A decimal is its
-/// normalized text, the key a stored decimal files under. Every other value
-/// is [`sql_value_to_string`], which already matches the stored JSON text.
+/// The writers of the index and this probe share one rule,
+/// [`index_value_text`](crate::engine::document::store::index_value_text). A
+/// value the rule names no text for matches no entry, so its own text is a
+/// probe that finds nothing.
 pub(crate) fn sql_value_to_index_text(v: &SqlValue) -> String {
-    sql_value_to_index_text_opt(v).unwrap_or_default()
-}
-
-/// Like [`sql_value_to_index_text`], returning `None` for non-indexable values
-/// such as `NaN` so range/equality probes never collapse them to `""`.
-pub(crate) fn sql_value_to_index_text_opt(v: &SqlValue) -> Option<String> {
-    use crate::engine::sparse::btree_versioned::value_codec;
-    match v {
-        SqlValue::Bool(b) => Some(value_codec::encode_bool(*b)),
-        SqlValue::Int(i) => Some(value_codec::encode_i64(*i)),
-        SqlValue::Float(f) => value_codec::encode_f64(*f),
-        SqlValue::String(s) => Some(value_codec::encode_text(s)),
-        SqlValue::Decimal(d) => value_codec::encode_decimal(d),
-        SqlValue::Bytes(bytes) => {
-            if let Ok(encoded) =
-                nodedb_types::value_to_msgpack(&nodedb_types::Value::Bytes(bytes.clone()))
-                && let Ok(serde_json::Value::String(text)) =
-                    nodedb_types::json_from_msgpack(&encoded)
-            {
-                return Some(value_codec::encode_text(&text));
-            }
-            Some(value_codec::encode_text(&sql_value_to_string(v)))
-        }
-        other => Some(value_codec::encode_text(&sql_value_to_string(other))),
-    }
+    crate::engine::document::store::index_value_text(&sql_value_to_nodedb_value(v))
+        .unwrap_or_else(|| sql_value_to_string(v))
 }
 
 fn format_pg_array(values: &[SqlValue]) -> String {
@@ -153,14 +129,8 @@ pub(crate) fn sql_value_to_msgpack(v: &SqlValue) -> crate::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::document::store::extract::json_scalar_to_string;
+    use crate::engine::document::store::index_value_text;
 
-    /// The read-side stringifier (`sql_value_to_string`, which the index-range
-    /// read-set capture uses) and the write-side index-key stringifier
-    /// (`json_scalar_to_string`) MUST agree on the canonical string for every
-    /// scalar type — otherwise a captured `IndexEq` value will never match the
-    /// index key a write records. This parity is the load-bearing guarantee the
-    /// per-value comparison (a later change) will rest on.
     #[test]
     fn arrays_use_postgresql_text_syntax() {
         assert_eq!(
@@ -171,24 +141,6 @@ mod tests {
                 SqlValue::Null,
             ])),
             "{public,\"two words\",\"NULL\",NULL}"
-        );
-    }
-
-    /// A bytes probe reads the index text the stored bytes are filed under.
-    #[test]
-    fn a_bytes_probe_matches_the_index_text_of_stored_bytes() {
-        let stored = nodedb_types::json_from_msgpack(
-            &nodedb_types::value_to_msgpack(&nodedb_types::Value::Bytes(vec![1, 2]))
-                .expect("encode"),
-        )
-        .expect("json");
-        assert_eq!(
-            json_scalar_to_string(&stored),
-            Some(sql_value_to_index_text(&SqlValue::Bytes(vec![1, 2])))
-        );
-        assert_eq!(
-            sql_value_to_index_text(&SqlValue::Int(7)),
-            crate::engine::sparse::btree_versioned::encode_i64(7)
         );
     }
 
@@ -206,25 +158,36 @@ mod tests {
         }
     }
 
+    /// A literal probes the text its stored value files under, so an index
+    /// lookup finds the rows the value itself equals.
     #[test]
-    fn read_and_write_scalar_stringifiers_agree() {
-        let cases = [
+    fn a_probe_names_the_text_the_stored_value_files_under() {
+        use nodedb_types::Value;
+        let decimal = |text: &str| text.parse::<rust_decimal::Decimal>().expect("decimal");
+        for (literal, stored, text) in [
             (
-                SqlValue::String("a@b.c".to_string()),
-                serde_json::json!("a@b.c"),
+                SqlValue::String("a@b.c".into()),
+                Value::String("a@b.c".into()),
+                "a@b.c",
             ),
-            (SqlValue::Int(42), serde_json::json!(42)),
-            (SqlValue::Float(1.5), serde_json::json!(1.5)),
-            (SqlValue::Bool(true), serde_json::json!(true)),
-            (SqlValue::Bool(false), serde_json::json!(false)),
-        ];
-        for (sql, json) in cases {
-            let read_side = sql_value_to_index_text(&sql);
-            let write_side =
-                json_scalar_to_string(&json).expect("scalar json must stringify to Some");
+            (SqlValue::Int(42), Value::Integer(42), "42"),
+            (SqlValue::Int(2), Value::Float(2.0), "2"),
+            (SqlValue::Int(2), Value::Decimal(decimal("2.00")), "2"),
+            (
+                SqlValue::Decimal(decimal("1.1")),
+                Value::Decimal(decimal("1.10")),
+                "1.1",
+            ),
+            (SqlValue::Decimal(decimal("2.0")), Value::Float(2.0), "2"),
+            (SqlValue::Float(1.5), Value::Decimal(decimal("1.50")), "1.5"),
+            (SqlValue::Bool(true), Value::Bool(true), "true"),
+            (SqlValue::Bytes(vec![1, 2]), Value::Bytes(vec![1, 2]), "AQI"),
+        ] {
+            assert_eq!(sql_value_to_index_text(&literal), text, "{literal:?}");
             assert_eq!(
-                read_side, write_side,
-                "read/write index codecs diverge for {sql:?}"
+                index_value_text(&stored).as_deref(),
+                Some(text),
+                "{stored:?}"
             );
         }
     }

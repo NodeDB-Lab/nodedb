@@ -13,10 +13,11 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nodedb_cluster::calvin::types::{EngineKeySet, SortedVec, TxClass};
 use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan, UpdateValue};
+use nodedb_types::Value;
 
 use crate::control::state::SharedState;
 use crate::engine::document::store::extract_index_values;
@@ -280,7 +281,7 @@ impl Claims {
             for path in paths.iter().filter(|path| touches(path, field)) {
                 let literal = match value {
                     UpdateValue::Literal(bytes) if normalize(&path.path) == field.as_str() => {
-                        nodedb_types::json_from_msgpack(bytes).ok()
+                        nodedb_types::value_from_msgpack(bytes).ok()
                     }
                     UpdateValue::Literal(_) | UpdateValue::Expr(_) => None,
                 };
@@ -299,7 +300,7 @@ impl Claims {
 
     /// Claim the values of `path` in `doc`, canonicalized as the index
     /// judges them.
-    fn claim(&mut self, collection: &str, path: &UniquePath, doc: &serde_json::Value) {
+    fn claim(&mut self, collection: &str, path: &UniquePath, doc: &Value) {
         let values = extract_index_values(doc, &path.path, path.is_array);
         if values.is_empty() {
             return;
@@ -314,6 +315,11 @@ impl Claims {
             } else {
                 value
             };
+            // Text can name the value of a DECIMAL column, which the index
+            // files under the text of the number. Claiming both over-locks.
+            if let Ok(number) = value.parse::<rust_decimal::Decimal>() {
+                claimed.insert(number.normalize().to_string().into_bytes());
+            }
             claimed.insert(value.into_bytes());
         }
     }
@@ -363,31 +369,27 @@ fn touches(path: &UniquePath, field: &str) -> bool {
 }
 
 /// A document holding `value` at the dotted `field`.
-fn nest(field: &str, value: serde_json::Value) -> serde_json::Value {
+fn nest(field: &str, value: Value) -> Value {
     field.rsplit('.').fold(value, |inner, segment| {
-        let mut object = serde_json::Map::new();
-        object.insert(segment.to_owned(), inner);
-        serde_json::Value::Object(object)
+        Value::Object(HashMap::from([(segment.to_owned(), inner)]))
     })
 }
 
 /// Decode a submitted document body: a MessagePack map, a native object, or
 /// JSON. `None` for any other form, such as a tagged non-object value or a
 /// strict Binary Tuple.
-fn decode_body(body: &[u8]) -> Option<serde_json::Value> {
+fn decode_body(body: &[u8]) -> Option<Value> {
     let first = *body.first()?;
     let msgpack_map = matches!(first, 0x80..=0x8f | 0xde | 0xdf);
     let msgpack_array = matches!(first, 0x90..=0x9f | 0xdc | 0xdd);
-    // A native object reads as the plain body of the same values, so its
-    // claims equal the plain body's. Any other array is no document.
-    if msgpack_map || msgpack_array {
-        return crate::data::executor::response_codec::decode_body_plain_json(body)
-            .ok()
-            .filter(serde_json::Value::is_object);
-    }
-    sonic_rs::from_slice::<serde_json::Value>(body)
-        .ok()
-        .filter(serde_json::Value::is_object)
+    // A native object holds the values of its plain body, so the two make
+    // equal claims. Any other array is no document.
+    let doc = if msgpack_map || msgpack_array {
+        nodedb_types::object_msgpack::decode_object(body).ok()?
+    } else {
+        Value::from(sonic_rs::from_slice::<serde_json::Value>(body).ok()?)
+    };
+    matches!(doc, Value::Object(_)).then_some(doc)
 }
 
 #[cfg(test)]

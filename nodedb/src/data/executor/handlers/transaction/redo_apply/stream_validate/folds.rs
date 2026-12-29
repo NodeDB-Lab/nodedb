@@ -71,6 +71,13 @@ impl<'a> SpilledFolds<'a> {
                 .map_err(|error| row_codec(format!("decode a folded document: {error}"))),
         )
     }
+
+    fn decode_claims(&self, bytes: &[u8]) -> crate::Result<nodedb_types::Value> {
+        self.local(
+            zerompk::from_msgpack(bytes)
+                .map_err(|error| row_codec(format!("decode a folded row: {error}"))),
+        )
+    }
 }
 
 impl FoldedStore for SpilledFolds<'_> {
@@ -87,9 +94,10 @@ impl FoldedStore for SpilledFolds<'_> {
         let Some(row) = found else {
             return Ok(None);
         };
-        let (doc, stored) = row.into_owned();
+        let (doc, claims, stored) = row.into_owned();
         Ok(Some(Cow::Owned(FoldedRow {
             doc: self.decode_doc(&doc)?,
+            claims: self.decode_claims(&claims)?,
             stored,
         })))
     }
@@ -100,7 +108,11 @@ impl FoldedStore for SpilledFolds<'_> {
                 .map_err(|error| row_codec(format!("encode a folded document: {error}"))),
         )?;
         let key = self.key(collection, surrogate);
-        self.post.put_fold(key, (doc, row.stored));
+        let claims = self.local(
+            zerompk::to_msgpack_vec(&row.claims)
+                .map_err(|error| row_codec(format!("encode a folded row: {error}"))),
+        )?;
+        self.post.put_fold(key, (doc, claims, row.stored));
         Ok(())
     }
 
@@ -131,8 +143,8 @@ impl FoldedStore for SpilledFolds<'_> {
             if held == surrogate {
                 continue;
             }
-            let doc = self.decode_doc(&row.0)?;
-            for value in claimed_values(&doc, path, crs) {
+            let claims = self.decode_claims(&row.1)?;
+            for value in claimed_values(&claims, path, crs) {
                 if needles.contains(&value) && first.as_ref().is_none_or(|kept| value < *kept) {
                     first = Some(value);
                 }

@@ -151,6 +151,13 @@ pub(super) struct InstalledReadProjection {
     pub document: serde_json::Value,
 }
 
+impl InstalledReadProjection {
+    /// The projected row, each field in its stored type.
+    pub(super) fn row(&self) -> crate::Result<nodedb_types::Value> {
+        doc_format::decode_document_value(&self.native)
+    }
+}
+
 impl CoreLoop {
     /// Derive current read views without changing the accepted stored image.
     pub(super) fn installed_read_projection(

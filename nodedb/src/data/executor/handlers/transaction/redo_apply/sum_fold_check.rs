@@ -93,7 +93,7 @@ impl CoreLoop {
             None => None,
         };
         let new_doc = match op {
-            RedoDocOp::Put { value, .. } => Some(self.unique_image(scope.config, value)?),
+            RedoDocOp::Put { value, .. } => Some(self.derived_document(scope.config, value)?),
             RedoDocOp::Delete { .. } => None,
         };
         let images = match (old_doc.as_ref(), new_doc.as_ref()) {
@@ -223,7 +223,7 @@ impl CoreLoop {
         let stored = stored?;
         drop(prior_stored);
         drop(folded_row);
-        self.check_folded_unique(
+        let claims = self.check_folded_unique(
             scope,
             &*folded,
             step.target_collection,
@@ -235,6 +235,7 @@ impl CoreLoop {
             step.surrogate,
             FoldedRow {
                 doc: target_doc,
+                claims,
                 stored,
             },
         )
@@ -357,6 +358,9 @@ impl CoreLoop {
     /// those rows' images. The check names the first taken value, path by
     /// path, in value order: first among the folded rows, then among the
     /// stored rows.
+    ///
+    /// Answers the row the claims were read from, NULL when `collection`
+    /// judges no UNIQUE path.
     fn check_folded_unique(
         &self,
         scope: &CollectionScope<'_>,
@@ -364,17 +368,17 @@ impl CoreLoop {
         collection: &str,
         surrogate: u32,
         target_doc: &serde_json::Value,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<nodedb_types::Value> {
         let config_key = (
             DatabaseId::new(scope.database_id),
             TenantId::new(scope.tid),
             collection.to_string(),
         );
         let Some(config) = self.judged_doc_config(&config_key) else {
-            return Ok(());
+            return Ok(nodedb_types::Value::Null);
         };
         if !config.index_paths.iter().any(|path| path.unique) {
-            return Ok(());
+            return Ok(nodedb_types::Value::Null);
         }
         // The install indexes the encoded body, with its generated columns.
         let image = self.unique_image(config, &doc_format::encode_to_msgpack(target_doc))?;
@@ -406,7 +410,7 @@ impl CoreLoop {
                 }
             }
         }
-        Ok(())
+        Ok(image)
     }
 }
 

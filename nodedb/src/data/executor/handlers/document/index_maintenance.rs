@@ -10,7 +10,7 @@ use super::index_top_level::TopLevelTarget;
 use crate::bridge::envelope::Response;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::maintained_indexes::PreparedSet;
-use crate::data::executor::handlers::document::read::decode::decode_scanned_document;
+use crate::data::executor::handlers::document::read::decode::decode_scanned_value;
 use crate::data::executor::task::ExecutionTask;
 use crate::engine::sparse::btree::{FenceVerdict, MaintainedOwner};
 
@@ -161,12 +161,12 @@ impl CoreLoop {
             self.for_each_current_row(database_id, tid, collection, |doc_id, bytes| {
                 // A row skipped here is a row the finished index permanently
                 // omits, and the index is then reported as built.
-                let doc = decode_scanned_document(bytes, body_format.as_format_ref())?;
+                let doc = decode_scanned_value(bytes, body_format.as_format_ref())?;
                 // Partial-index predicate: only rows for which the predicate
                 // is explicitly true are indexed (Postgres partial-index
                 // semantics).
                 if let Some(ref p) = parsed_predicate
-                    && !p.evaluate_json(&doc, &crs)
+                    && !p.evaluate(&doc, &crs)
                 {
                     return Ok(std::ops::ControlFlow::Continue(()));
                 }

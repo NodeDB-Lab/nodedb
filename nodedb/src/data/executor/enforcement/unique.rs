@@ -18,12 +18,14 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 
+use nodedb_physical::physical_plan::{DeclaredColumn, StorageMode};
+
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::maintained_indexes::MaintainedIndexes;
-use crate::data::executor::doc_format;
 use crate::data::executor::enforcement::typeguard::GuardScope;
 use crate::data::executor::enforcement::unique_paths::{UniqueTarget, judged_unique_paths};
 use crate::data::executor::handlers::write_body;
+use crate::data::executor::{doc_format, strict_format};
 use crate::engine::document::store::{
     CollectionConfig, DocumentEngine, IndexPath, extract_index_values,
 };
@@ -44,7 +46,8 @@ pub(in crate::data::executor) enum UniqueJudge {
 pub(in crate::data::executor) struct PostImage<'a> {
     pub surrogate: u32,
     /// The row after the unit. `None`: the unit removes the row.
-    pub doc: Option<&'a serde_json::Value>,
+    /// Each field is in its stored type.
+    pub doc: Option<&'a nodedb_types::Value>,
     /// Whether this row's claims are judged. An unjudged row still blocks a
     /// judged row from claiming one of its values.
     pub judged: bool,
@@ -145,12 +148,12 @@ pub(in crate::data::executor) fn check_unique_post_state(
 /// The values `doc` claims under `path`: the stored, case-folded index keys.
 /// A row the partial-index predicate rejects claims none.
 pub(in crate::data::executor) fn claimed_values(
-    doc: &serde_json::Value,
+    doc: &nodedb_types::Value,
     path: &IndexPath,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> BTreeSet<String> {
     if let Some(predicate) = &path.predicate
-        && !predicate.evaluate_json(doc, crs)
+        && !predicate.evaluate(doc, crs)
     {
         return BTreeSet::new();
     }
@@ -251,10 +254,71 @@ impl CoreLoop {
         &self,
         config: &CollectionConfig,
         body: &[u8],
+    ) -> crate::Result<nodedb_types::Value> {
+        let mut image = doc_format::decode_document_value(body)?;
+        let nodedb_types::Value::Object(fields) = &mut image else {
+            return Ok(image);
+        };
+        if write_body::rewrites_body(config) {
+            let written = doc_format::decode_document(body)?;
+            let derived = self.derived_document(config, body)?;
+            take_derived_fields(fields, &written, derived);
+        }
+        type_by_declaration(config, fields);
+        Ok(image)
+    }
+
+    /// The document `body` is stored as, rendered as JSON: typeguards injected
+    /// and generated columns evaluated.
+    pub(in crate::data::executor) fn derived_document(
+        &self,
+        config: &CollectionConfig,
+        body: &[u8],
     ) -> crate::Result<serde_json::Value> {
         let mut doc = doc_format::decode_document(body)?;
         evaluate_generated(config, &mut doc, &self.crs_context())?;
         Ok(doc)
+    }
+}
+
+/// Take each field `derived` changed from `written` into `fields`. A field the
+/// derivation left alone keeps the type it was written in.
+fn take_derived_fields(
+    fields: &mut HashMap<String, nodedb_types::Value>,
+    written: &serde_json::Value,
+    derived: serde_json::Value,
+) {
+    let serde_json::Value::Object(derived) = derived else {
+        return;
+    };
+    fields.retain(|name, _| derived.contains_key(name));
+    for (name, value) in derived {
+        if written.get(&name) != Some(&value) {
+            fields.insert(name, nodedb_types::Value::from(value));
+        }
+    }
+}
+
+/// Re-type each declared field as the put stores it. A value its column
+/// refuses stays as written: the write that stores it reports the refusal.
+fn type_by_declaration(
+    config: &CollectionConfig,
+    fields: &mut HashMap<String, nodedb_types::Value>,
+) {
+    let mut retype = |column: &DeclaredColumn| {
+        if let Some(slot) = fields.get_mut(&column.name)
+            && let Ok(stored) = strict_format::coerce_declared(slot, column)
+        {
+            *slot = stored;
+        }
+    };
+    match &config.storage_mode {
+        StorageMode::Strict { schema } => schema
+            .columns
+            .iter()
+            .filter_map(DeclaredColumn::from_column_def)
+            .for_each(|column| retype(&column)),
+        StorageMode::Schemaless => config.declared_columns.iter().for_each(retype),
     }
 }
 

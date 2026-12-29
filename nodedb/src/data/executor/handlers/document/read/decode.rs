@@ -83,6 +83,35 @@ pub(in crate::data::executor) fn decode_scanned_document(
     decode_scanned_row(value, None, format)
 }
 
+/// The row [`decode_scanned_document`] decodes, each field in its stored
+/// type.
+pub(in crate::data::executor) fn decode_scanned_value(
+    raw: &[u8],
+    format: SparseBodyFormatRef<'_>,
+) -> crate::Result<nodedb_types::Value> {
+    match format {
+        // A row written before the collection became strict is still a
+        // schemaless body.
+        SparseBodyFormatRef::Strict(schema) => {
+            match strict_format::binary_tuple_to_row_value(raw, schema) {
+                Some(row) => Ok(row),
+                None => doc_format::decode_document_value(raw),
+            }
+        }
+        SparseBodyFormatRef::Document => doc_format::decode_document_value(raw),
+        SparseBodyFormatRef::VectorSidecar => {
+            let fields = zerompk::from_msgpack::<
+                std::collections::HashMap<String, nodedb_types::Value>,
+            >(raw)
+            .map_err(|error| crate::Error::Serialization {
+                format: "msgpack".into(),
+                detail: format!("vector sidecar cannot decode: {error}"),
+            })?;
+            Ok(nodedb_types::Value::Object(fields))
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "decode_tests.rs"]
 mod tests;

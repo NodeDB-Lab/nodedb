@@ -287,6 +287,7 @@ mod http_result_projection;
 mod idle_timeout_forms;
 mod in_subquery_expr_lhs_555;
 mod in_subquery_limit_536;
+mod index_equal_numbers;
 mod ingest_valid_time;
 mod inline_plan_rows;
 mod insert_page_conflicts;

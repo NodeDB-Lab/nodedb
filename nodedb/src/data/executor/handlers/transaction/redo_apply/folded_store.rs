@@ -19,6 +19,9 @@ use crate::engine::document::store::IndexPath;
 #[derive(Clone)]
 pub(super) struct FoldedRow {
     pub(super) doc: serde_json::Value,
+    /// The row its UNIQUE claims are read from, each field in its stored
+    /// type. NULL when the collection judges no UNIQUE path.
+    pub(super) claims: nodedb_types::Value,
     pub(super) stored: Vec<u8>,
 }
 
@@ -83,7 +86,7 @@ impl FoldedStore for FoldedTargets {
         let others: BTreeSet<String> = self
             .iter()
             .filter(|((owner, held), _)| owner == collection && *held != surrogate)
-            .flat_map(|(_, row)| claimed_values(&row.doc, path, crs))
+            .flat_map(|(_, row)| claimed_values(&row.claims, path, crs))
             .collect();
         Ok(needles
             .iter()

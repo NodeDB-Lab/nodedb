@@ -140,7 +140,7 @@ impl MaintainedIndexes {
         database_id: u64,
         tenant_id: u64,
         collection: &str,
-        docs: &[&serde_json::Value],
+        docs: &[&nodedb_types::Value],
     ) -> Vec<Cow<'_, IndexPath>> {
         let Some(indexes) = self.collection(database_id, tenant_id, collection) else {
             return Vec::new();
@@ -151,10 +151,12 @@ impl MaintainedIndexes {
         }
         let mut seen: hashbrown::HashSet<String> = hashbrown::HashSet::new();
         for doc in docs {
-            let Some(object) = doc.as_object() else {
+            let nodedb_types::Value::Object(object) = doc else {
                 continue;
             };
-            for key in object.keys() {
+            // Sorted, so every replica writes the entries in one order.
+            let keys: std::collections::BTreeSet<&String> = object.keys().collect();
+            for key in keys {
                 let Some(path) = top_level_path(key) else {
                     continue;
                 };

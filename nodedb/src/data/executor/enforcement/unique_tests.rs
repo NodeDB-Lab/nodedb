@@ -48,8 +48,8 @@ fn seed(core: &mut CoreLoop, surrogate: u32, code: &str) {
     txn.commit().expect("commit");
 }
 
-fn doc(code: &str) -> serde_json::Value {
-    serde_json::json!({ "code": code })
+fn doc(code: &str) -> nodedb_types::Value {
+    nodedb_types::Value::from(serde_json::json!({ "code": code }))
 }
 
 fn judge(core: &CoreLoop, rows: &[PostImage<'_>]) -> crate::Result<()> {

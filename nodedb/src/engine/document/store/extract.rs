@@ -2,6 +2,10 @@
 
 //! JSON / MessagePack conversion and secondary-index value extraction.
 
+use nodedb_types::Value;
+
+use super::index_text::index_value_text;
+
 /// Strip the leading `$.` or `$` prefix from a JSON path expression.
 pub(crate) fn normalize_path(path: &str) -> &str {
     path.strip_prefix("$.")
@@ -9,100 +13,27 @@ pub(crate) fn normalize_path(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// Extract scalar values at a JSON path for secondary indexing.
-pub fn extract_index_values(doc: &serde_json::Value, path: &str, is_array: bool) -> Vec<String> {
+/// The index texts of the scalars `doc` holds at a JSON path.
+///
+/// `doc` holds each field in its stored type. A rendering of the row loses the
+/// type of a decimal, and with it the one text its equal values share.
+pub fn extract_index_values(doc: &Value, path: &str, is_array: bool) -> Vec<String> {
+    let mut current = doc;
     let path = normalize_path(path);
-    let target = navigate_json(doc, path);
-
-    match target {
-        Some(serde_json::Value::Array(arr)) if is_array => {
-            arr.iter().filter_map(json_scalar_to_string).collect()
-        }
-        Some(val) => json_scalar_to_string(val).into_iter().collect(),
-        None => Vec::new(),
-    }
-}
-
-/// Extract values from an rmpv::Value at a path.
-pub(crate) fn extract_index_values_rmpv(
-    value: &rmpv::Value,
-    path: &str,
-    is_array: bool,
-) -> Vec<String> {
-    let path = normalize_path(path);
-    let target = navigate_rmpv(value, path);
-
-    match target {
-        Some(rmpv::Value::Array(arr)) if is_array => {
-            arr.iter().filter_map(rmpv_scalar_to_string).collect()
-        }
-        Some(val) => rmpv_scalar_to_string(val).into_iter().collect(),
-        None => Vec::new(),
-    }
-}
-
-fn navigate_json<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
-    if path.is_empty() {
-        return Some(value);
-    }
-    let mut current = value;
-    for segment in path.split('.') {
-        current = current.get(segment)?;
-    }
-    Some(current)
-}
-
-fn navigate_rmpv<'a>(value: &'a rmpv::Value, path: &str) -> Option<&'a rmpv::Value> {
-    if path.is_empty() {
-        return Some(value);
-    }
-    let mut current = value;
-    for segment in path.split('.') {
-        let map = current.as_map()?;
-        let mut found = false;
-        for (k, v) in map {
-            if k.as_str() == Some(segment) {
-                current = v;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return None;
+    if !path.is_empty() {
+        for segment in path.split('.') {
+            let Value::Object(fields) = current else {
+                return Vec::new();
+            };
+            let Some(next) = fields.get(segment) else {
+                return Vec::new();
+            };
+            current = next;
         }
     }
-    Some(current)
-}
-
-pub(crate) fn json_scalar_to_string(val: &serde_json::Value) -> Option<String> {
-    crate::engine::sparse::btree_versioned::encode_json_scalar(val)
-}
-
-fn rmpv_scalar_to_string(val: &rmpv::Value) -> Option<String> {
-    use crate::engine::sparse::btree_versioned::value_codec;
-    match val {
-        rmpv::Value::String(s) => Some(value_codec::encode_text(s.as_str()?)),
-        rmpv::Value::Integer(i) => {
-            if let Some(v) = i.as_i64() {
-                Some(value_codec::encode_i64(v))
-            } else {
-                i.as_u64().map(value_codec::encode_u64)
-            }
-        }
-        rmpv::Value::Boolean(b) => Some(value_codec::encode_bool(*b)),
-        rmpv::Value::F32(f) => value_codec::encode_f64(f64::from(*f)),
-        rmpv::Value::F64(f) => value_codec::encode_f64(*f),
-        rmpv::Value::Binary(b) => Some(value_codec::encode_text(&base64_encode(b))),
-        // A decimal files under its normalized text, so `1.5` and `1.50`
-        // share one key. A probe on a decimal literal reads the same text.
-        rmpv::Value::Ext(ext_type, payload) => {
-            match nodedb_types::json_msgpack::scalar_from_ext(*ext_type, payload)? {
-                nodedb_types::Value::Decimal(d) => value_codec::encode_decimal(&d),
-                nodedb_types::Value::Uuid(u) => Some(value_codec::encode_text(&u)),
-                _ => None,
-            }
-        }
-        _ => None,
+    match current {
+        Value::Array(items) if is_array => items.iter().filter_map(index_value_text).collect(),
+        scalar => index_value_text(scalar).into_iter().collect(),
     }
 }
 
