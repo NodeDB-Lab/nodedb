@@ -458,3 +458,47 @@ fn qualified_column_in_join_map_never_falls_back_to_bare_type() {
         DdlColType::Int8
     );
 }
+
+#[test]
+fn scalar_vector_spatial_and_fts_functions_report_typed_results() {
+    let t = types_map();
+    let call = |name: &str, args: Vec<SqlExpr>| SqlExpr::Function {
+        name: name.to_string(),
+        args,
+        distinct: false,
+    };
+    assert_eq!(
+        infer_computed_expr_type(
+            &call(
+                "coalesce",
+                vec![column("n"), SqlExpr::Literal(SqlValue::Int(0))]
+            ),
+            &t,
+        ),
+        DdlColType::Int8
+    );
+    assert_eq!(
+        infer_computed_expr_type(&call("length", vec![column("label")]), &t),
+        DdlColType::Int8
+    );
+    for f in [
+        "vector_distance",
+        "ST_Distance",
+        "bm25_score",
+        "sparse_score",
+        "rrf_score",
+    ] {
+        assert_eq!(
+            infer_computed_expr_type(&call(f, vec![column("label")]), &t),
+            DdlColType::Float8,
+            "{f}"
+        );
+    }
+    for f in ["ST_DWithin", "ST_Contains", "ST_Intersects", "ST_Within"] {
+        assert_eq!(
+            infer_computed_expr_type(&call(f, vec![column("label")]), &t),
+            DdlColType::Bool,
+            "{f}"
+        );
+    }
+}

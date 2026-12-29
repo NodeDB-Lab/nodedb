@@ -119,9 +119,56 @@ impl<B: FtsBackend> FtsIndex<B> {
             } else {
                 text.as_str()
             };
-            if let Some((replacement, replacement_blocks)) =
-                self.fuzzy_replacement(database_id, tid, index, raw, staged)?
-            {
+            let raw_len = raw.chars().count();
+            let max_dist = crate::fuzzy::max_distance_for_length(raw_len);
+            // Try the analyzed (stemmed) token first using the unstemmed word's
+            // edit-distance budget so stemming does not shrink allowed edits.
+            // Fall back to `raw` for unstemmed analyzers, and for long stemmed
+            // words (`raw_len >= 10`) where a missing vowel shifts Snowball's
+            // R1/R2 boundary (e.g. `orgnization` -> `orgnize` vs `organ`,
+            // dist 3), retry the stemmed token with budget 3 only when no
+            // closer match exists.
+            let found = if text.as_str() != raw {
+                match self.fuzzy_replacement_with_max_distance(
+                    database_id,
+                    tid,
+                    index,
+                    text,
+                    max_dist,
+                    staged,
+                )? {
+                    Some(hit) => Some(hit),
+                    None => match self.fuzzy_replacement_with_max_distance(
+                        database_id,
+                        tid,
+                        index,
+                        raw,
+                        max_dist,
+                        staged,
+                    )? {
+                        Some(hit) => Some(hit),
+                        None if raw_len >= 10 => self.fuzzy_replacement_with_max_distance(
+                            database_id,
+                            tid,
+                            index,
+                            text,
+                            3,
+                            staged,
+                        )?,
+                        None => None,
+                    },
+                }
+            } else {
+                self.fuzzy_replacement_with_max_distance(
+                    database_id,
+                    tid,
+                    index,
+                    raw,
+                    max_dist,
+                    staged,
+                )?
+            };
+            if let Some((replacement, replacement_blocks)) = found {
                 *text = replacement;
                 *term_blocks = replacement_blocks;
                 fuzzy = true;
@@ -205,16 +252,24 @@ impl<B: FtsBackend> FtsIndex<B> {
     }
 
     /// The closest fuzzy term that matches a live document, with its blocks.
-    fn fuzzy_replacement(
+    fn fuzzy_replacement_with_max_distance(
         &self,
         database_id: u64,
         tid: u64,
         index: IndexScope<'_>,
-        raw: &str,
+        query_term: &str,
+        max_dist: usize,
         staged: Option<&StagedView>,
     ) -> Result<Option<(String, TermBlocks)>, FtsIndexError<B::Error>> {
         let vocabulary = staged.map(StagedView::vocabulary).unwrap_or_default();
-        let candidates = self.fuzzy_candidates(database_id, tid, index, raw, &vocabulary)?;
+        let candidates = self.fuzzy_candidates_with_max_distance(
+            database_id,
+            tid,
+            index,
+            query_term,
+            max_dist,
+            &vocabulary,
+        )?;
         for candidate in candidates {
             let mut blocks =
                 self.term_blocks(database_id, tid, index, std::slice::from_ref(&candidate))?;

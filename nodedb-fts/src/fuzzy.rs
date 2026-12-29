@@ -76,8 +76,18 @@ pub fn fuzzy_match<'a>(
     query_term: &str,
     index_terms: impl Iterator<Item = &'a str>,
 ) -> Vec<(&'a str, usize)> {
+    let max_dist = max_distance_for_length(query_term.chars().count());
+    fuzzy_match_with_max_distance(query_term, max_dist, index_terms)
+}
+
+/// Like [`fuzzy_match`], using an explicit maximum edit distance (e.g. from
+/// the unstemmed query token's length when matching a stemmed token).
+pub(crate) fn fuzzy_match_with_max_distance<'a>(
+    query_term: &str,
+    max_dist: usize,
+    index_terms: impl Iterator<Item = &'a str>,
+) -> Vec<(&'a str, usize)> {
     let q_char_len = query_term.chars().count();
-    let max_dist = max_distance_for_length(q_char_len);
     if max_dist == 0 {
         return Vec::new();
     }

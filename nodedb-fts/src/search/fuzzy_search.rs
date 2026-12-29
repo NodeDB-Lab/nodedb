@@ -12,12 +12,34 @@ impl<B: FtsBackend> FtsIndex<B> {
     /// Terms within fuzzy distance of `query_term`, best first. The
     /// vocabulary is every term of the index plus `extra_vocabulary` (the
     /// tokens of a transaction's staged documents).
+    #[cfg(test)]
     pub(crate) fn fuzzy_candidates(
         &self,
         database_id: u64,
         tid: u64,
         index: IndexScope<'_>,
         query_term: &str,
+        extra_vocabulary: &[&str],
+    ) -> Result<Vec<String>, FtsIndexError<B::Error>> {
+        let max_dist = fuzzy::max_distance_for_length(query_term.chars().count());
+        self.fuzzy_candidates_with_max_distance(
+            database_id,
+            tid,
+            index,
+            query_term,
+            max_dist,
+            extra_vocabulary,
+        )
+    }
+
+    /// Like [`Self::fuzzy_candidates`], using an explicit `max_dist`.
+    pub(crate) fn fuzzy_candidates_with_max_distance(
+        &self,
+        database_id: u64,
+        tid: u64,
+        index: IndexScope<'_>,
+        query_term: &str,
+        max_dist: usize,
         extra_vocabulary: &[&str],
     ) -> Result<Vec<String>, FtsIndexError<B::Error>> {
         let mut all_terms =
@@ -31,12 +53,14 @@ impl<B: FtsBackend> FtsIndex<B> {
         all_terms.sort();
         all_terms.dedup();
 
-        Ok(
-            fuzzy::fuzzy_match(query_term, all_terms.iter().map(String::as_str))
-                .into_iter()
-                .map(|(term, _dist)| term.to_string())
-                .collect(),
+        Ok(fuzzy::fuzzy_match_with_max_distance(
+            query_term,
+            max_dist,
+            all_terms.iter().map(String::as_str),
         )
+        .into_iter()
+        .map(|(term, _dist)| term.to_string())
+        .collect())
     }
 }
 
