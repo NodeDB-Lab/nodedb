@@ -162,7 +162,34 @@ pub fn table_name_from_factor(
     factor: &sqlparser::ast::TableFactor,
 ) -> Result<Option<(String, Option<String>)>> {
     match factor {
-        sqlparser::ast::TableFactor::Table { name, alias, .. } => {
+        sqlparser::ast::TableFactor::Table {
+            name,
+            alias,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            sample,
+            index_hints,
+            ..
+        } => {
+            if sample.is_some() {
+                return Err(SqlError::FeatureNotSupported {
+                    detail: "TABLESAMPLE is not supported".into(),
+                });
+            }
+            if !with_hints.is_empty()
+                || version.is_some()
+                || *with_ordinality
+                || !partitions.is_empty()
+                || json_path.is_some()
+                || !index_hints.is_empty()
+            {
+                return Err(SqlError::FeatureNotSupported {
+                    detail: "table hints, versions, ordinality, partitions, and JSON path modifiers are not supported".into(),
+                });
+            }
             let table = normalize_table_name(name)?;
             let alias_name = alias
                 .as_ref()
@@ -434,5 +461,20 @@ mod tests {
                 Some("c".to_string())
             ))
         );
+    }
+
+    #[test]
+    fn tablesample_is_refused() {
+        for sql in [
+            "SELECT * FROM users TABLESAMPLE BERNOULLI (10)",
+            "SELECT * FROM users TABLESAMPLE SYSTEM (50)",
+        ] {
+            let factor = parse_table_factor(sql);
+            let err = table_name_from_factor(&factor).expect_err("TABLESAMPLE must be refused");
+            assert!(
+                matches!(err, SqlError::FeatureNotSupported { ref detail } if detail.contains("TABLESAMPLE")),
+                "expected FeatureNotSupported for `{sql}`, got {err:?}"
+            );
+        }
     }
 }
