@@ -826,6 +826,7 @@ mod transactional_ddl_visibility;
 mod transactional_ddl_visibility_routines;
 mod transactional_ddl_visibility_sequence;
 mod transactional_sorted_index_reads;
+mod trigger_before_preserves_types;
 mod trigger_e2e;
 mod trigger_predicate_writes;
 mod trigger_statement_granularity;

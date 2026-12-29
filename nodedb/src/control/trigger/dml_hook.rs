@@ -110,11 +110,15 @@ fn classify_document_op(op: &DocumentOp) -> Option<DmlWriteInfo> {
             new_fields: None, // NEW fields computed after applying updates to OLD
             needs_existence_probe: false,
         }),
-        DocumentOp::BatchInsert { collection, .. } => Some(DmlWriteInfo {
+        DocumentOp::BatchInsert { collection, .. }
+        | DocumentOp::InsertSelect {
+            target_collection: collection,
+            ..
+        } => Some(DmlWriteInfo {
             collection: collection.to_string(),
             document_id: None,
             event: DmlEvent::Insert,
-            new_fields: None, // Batch — individual rows not available here
+            new_fields: None,
             needs_existence_probe: false,
         }),
         // Each row inserts or updates by whether its key is stored, so the
@@ -126,54 +130,30 @@ fn classify_document_op(op: &DocumentOp) -> Option<DmlWriteInfo> {
             new_fields: None,
             needs_existence_probe: true,
         }),
-        DocumentOp::BulkUpdate { collection, .. } => Some(DmlWriteInfo {
+        DocumentOp::BulkUpdate { collection, .. }
+        | DocumentOp::UpdateFromJoin {
+            target_collection: collection,
+            ..
+        }
+        | DocumentOp::Merge {
+            target_collection: collection,
+            ..
+        } => Some(DmlWriteInfo {
             collection: collection.to_string(),
             document_id: None,
             event: DmlEvent::Update,
             new_fields: None,
             needs_existence_probe: false,
         }),
-        DocumentOp::BulkDelete { collection, .. } => Some(DmlWriteInfo {
-            collection: collection.to_string(),
-            document_id: None,
-            event: DmlEvent::Delete,
-            new_fields: None,
-            needs_existence_probe: false,
-        }),
-        DocumentOp::Truncate { collection, .. } => Some(DmlWriteInfo {
-            collection: collection.to_string(),
-            document_id: None,
-            event: DmlEvent::Delete,
-            new_fields: None,
-            needs_existence_probe: false,
-        }),
-        DocumentOp::InsertSelect {
-            target_collection, ..
-        } => Some(DmlWriteInfo {
-            collection: target_collection.to_string(),
-            document_id: None,
-            event: DmlEvent::Insert,
-            new_fields: None,
-            needs_existence_probe: false,
-        }),
-        DocumentOp::UpdateFromJoin {
-            target_collection, ..
-        } => Some(DmlWriteInfo {
-            collection: target_collection.to_string(),
-            document_id: None,
-            event: DmlEvent::Update,
-            new_fields: None,
-            needs_existence_probe: false,
-        }),
-        DocumentOp::Merge {
-            target_collection, ..
-        } => Some(DmlWriteInfo {
-            collection: target_collection.to_string(),
-            document_id: None,
-            event: DmlEvent::Update,
-            new_fields: None,
-            needs_existence_probe: false,
-        }),
+        DocumentOp::BulkDelete { collection, .. } | DocumentOp::Truncate { collection, .. } => {
+            Some(DmlWriteInfo {
+                collection: collection.to_string(),
+                document_id: None,
+                event: DmlEvent::Delete,
+                new_fields: None,
+                needs_existence_probe: false,
+            })
+        }
         // Not a write operation.
         DocumentOp::ResolveWrite(_)
         | DocumentOp::PointGet { .. }
@@ -219,12 +199,9 @@ fn deserialize_value_to_fields(value: &[u8]) -> HashMap<String, nodedb_types::Va
 
 /// Patch a `PhysicalTask` with the NEW row a BEFORE trigger left.
 ///
-/// A `PointPut`, `PointInsert` or `Upsert` carries the whole row, so it takes
-/// `mutated` whole. A `PointUpdate`, and an `Upsert` with `ON CONFLICT DO
-/// UPDATE` assignments, keeps its own assignments and gains a literal
-/// assignment for each field the trigger changed: `before` is the NEW row the
-/// trigger bound, so a field equal in both keeps the statement's own
-/// assignment.
+/// Untouched fields keep the original body's typed values, and every mutated
+/// field encodes as a typed document body or typed update literal so
+/// TIMESTAMP, DECIMAL, and UUID fields never flatten to text on disk.
 pub fn patch_task_with_mutated_fields(
     task: &mut nodedb_physical::physical_task::PhysicalTask,
     before: &HashMap<String, nodedb_types::Value>,
@@ -233,20 +210,41 @@ pub fn patch_task_with_mutated_fields(
     use crate::bridge::envelope::PhysicalPlan;
     use nodedb_physical::physical_plan::UpdateValue;
 
-    let encode = |value: &nodedb_types::Value| {
-        nodedb_types::value_to_msgpack(value).map_err(|error| crate::Error::Serialization {
+    let encode_literal = |value: &nodedb_types::Value| {
+        nodedb_types::value_to_typed_msgpack(value).map_err(|error| crate::Error::Serialization {
             format: "msgpack".into(),
-            detail: format!("BEFORE trigger NEW row: {error}"),
+            detail: format!("BEFORE trigger NEW field: {error}"),
         })
     };
-    // Each field the trigger changed, as a literal assignment: a trigger's NEW
-    // field is a fully evaluated value.
+    let patch_body = |original: &[u8]| -> crate::Result<Vec<u8>> {
+        let mut patched = match crate::data::executor::response_codec::decode_row_body(original) {
+            Ok(nodedb_types::Value::Object(map)) => map,
+            _ => mutated.clone(),
+        };
+        for field in before.keys() {
+            if !mutated.contains_key(field) {
+                patched.remove(field);
+            }
+        }
+        for (field, value) in mutated {
+            if before.get(field) != Some(value) || !patched.contains_key(field) {
+                patched.insert(field.clone(), value.clone());
+            }
+        }
+        nodedb_types::value_to_document_body(&nodedb_types::Value::Object(patched)).map_err(
+            |error| crate::Error::Serialization {
+                format: "msgpack".into(),
+                detail: format!("BEFORE trigger NEW row: {error}"),
+            },
+        )
+    };
+    // Each field the trigger changed, as a typed literal assignment.
     let assign_changed = |updates: &mut Vec<(String, UpdateValue)>| -> crate::Result<()> {
         for (field, value) in mutated {
             if before.get(field) == Some(value) {
                 continue;
             }
-            let literal = UpdateValue::Literal(encode(value)?);
+            let literal = UpdateValue::Literal(encode_literal(value)?);
             match updates.iter_mut().find(|(name, _)| name == field) {
                 Some((_, rhs)) => *rhs = literal,
                 None => updates.push((field.clone(), literal)),
@@ -258,14 +256,14 @@ pub fn patch_task_with_mutated_fields(
         PhysicalPlan::Document(
             DocumentOp::PointPut { value, .. } | DocumentOp::PointInsert { value, .. },
         ) => {
-            *value = encode(&nodedb_types::Value::Object(mutated.clone()))?;
+            *value = patch_body(value)?;
         }
         PhysicalPlan::Document(DocumentOp::Upsert {
             value,
             on_conflict_updates,
             ..
         }) => {
-            *value = encode(&nodedb_types::Value::Object(mutated.clone()))?;
+            *value = patch_body(value)?;
             if !on_conflict_updates.is_empty() {
                 assign_changed(on_conflict_updates)?;
             }
