@@ -553,6 +553,7 @@ mod sql_compare_type_errors;
 mod sql_computed_projection_columns;
 mod sql_computed_projection_search_hits;
 mod sql_computed_projection_search_paths;
+mod sql_conditional_timestamp_coercion;
 mod sql_conflict_policy;
 mod sql_convert_column_defs;
 mod sql_copy_from;

@@ -58,6 +58,10 @@ pub(crate) fn type_function_call(
         return Err(undefined_signature(&name_lower, args, scope));
     }
 
+    if matches!(name_lower.as_str(), "greatest" | "least" | "coalesce") {
+        return super::resolve::type_common_exprs(args, scope);
+    }
+
     type_positional_args(&name_lower, args, meta.arg_types, scope)
 }
 
@@ -113,7 +117,6 @@ pub(super) fn function_arg_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> Oper
         {
             return column_type_to_operand(ret);
         }
-        return OperandType::Unknown;
     }
     operand_type(expr, scope)
 }

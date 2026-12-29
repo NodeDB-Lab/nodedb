@@ -169,10 +169,20 @@ pub fn operand_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
                 .chain(else_expr.as_deref()),
             scope,
         ),
-        SqlExpr::Function { .. }
-        | SqlExpr::Subquery(_)
-        | SqlExpr::Wildcard
-        | SqlExpr::ArrayLiteral(_) => OperandType::Unknown,
+        SqlExpr::Function { name, args, .. } => {
+            if name.eq_ignore_ascii_case("coalesce")
+                || name.eq_ignore_ascii_case("greatest")
+                || name.eq_ignore_ascii_case("least")
+            {
+                case_type(args.iter(), scope)
+            } else if name.eq_ignore_ascii_case("nullif") {
+                args.first()
+                    .map_or(OperandType::Unknown, |first| operand_type(first, scope))
+            } else {
+                OperandType::Unknown
+            }
+        }
+        SqlExpr::Subquery(_) | SqlExpr::Wildcard | SqlExpr::ArrayLiteral(_) => OperandType::Unknown,
     }
 }
 
@@ -370,7 +380,7 @@ fn is_float(t: PgType) -> bool {
 /// Widen two types in the same comparison family to their common wider type.
 ///
 /// Returns `None` when the two types belong to different families.
-fn widen_pg_type(a: PgType, b: PgType) -> Option<PgType> {
+pub(super) fn widen_pg_type(a: PgType, b: PgType) -> Option<PgType> {
     if a.class != b.class {
         return None;
     }
