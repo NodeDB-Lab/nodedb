@@ -316,9 +316,14 @@ impl Claims {
                 value
             };
             // Text can name the value of a DECIMAL column, which the index
-            // files under the text of the number. Claiming both over-locks.
+            // files under the canonical number text. Claiming both over-locks.
             if let Ok(number) = value.parse::<rust_decimal::Decimal>() {
-                claimed.insert(number.normalize().to_string().into_bytes());
+                claimed.insert(nodedb_types::canonical_decimal_key_text(number).into_bytes());
+            }
+            // Text can name the value of a UUID column, which the index files
+            // in lowercase hyphenated form. Claiming both over-locks.
+            if let Some(uuid) = nodedb_types::id_gen::canonical_uuid(&value) {
+                claimed.insert(uuid.into_bytes());
             }
             claimed.insert(value.into_bytes());
         }
