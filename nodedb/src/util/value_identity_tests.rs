@@ -47,3 +47,17 @@ fn a_non_object_row_is_an_error() {
         Err(crate::Error::Codec { .. })
     ));
 }
+
+#[test]
+fn stored_null_and_missing_field_share_an_identity() {
+    let with_null = named_row_identity(&native(vec![("s", Value::Null)])).unwrap();
+    let empty = named_row_identity(&native(vec![])).unwrap();
+    assert_eq!(with_null, empty);
+
+    let a_null_b_one =
+        named_row_identity(&native(vec![("a", Value::Null), ("b", Value::Integer(1))])).unwrap();
+    let only_b_one = named_row_identity(&native(vec![("b", Value::Integer(1))])).unwrap();
+    let only_a_one = named_row_identity(&native(vec![("a", Value::Integer(1))])).unwrap();
+    assert_eq!(a_null_b_one, only_b_one);
+    assert_ne!(a_null_b_one, only_a_one);
+}
