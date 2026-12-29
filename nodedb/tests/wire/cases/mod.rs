@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 mod aggregate_cache_delete_invalidation;
+mod aggregate_cache_null_order;
 mod aggregate_dispersion;
 mod aggregate_filter_clause;
 mod aggregate_integer_exactness;

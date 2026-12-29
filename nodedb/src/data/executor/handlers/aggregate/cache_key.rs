@@ -95,7 +95,14 @@ pub(super) fn aggregate_cache_key(
     }
     let sort = sort_keys
         .iter()
-        .map(|k| format!("{:?}:{}", k.expr, u8::from(k.ascending)))
+        .map(|k| {
+            format!(
+                "{:?}:{}:{}",
+                k.expr,
+                u8::from(k.ascending),
+                u8::from(k.nulls_first)
+            )
+        })
         .collect::<Vec<_>>()
         .join(",");
     let _ = write!(rest, "\0limit:{limit}\0sort:{sort}");
