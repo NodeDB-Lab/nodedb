@@ -255,7 +255,7 @@ impl VisitorMut for AggregateBinder<'_> {
         }
         match register_aggregate(expr, self.aggregates, self.functions, self.name, self.scope) {
             Ok(column) => {
-                *expr = ast::Expr::Identifier(ast::Ident::new(column));
+                *expr = ast::Expr::Identifier(ast::Ident::with_quote('"', column));
                 ControlFlow::Continue(())
             }
             Err(error) => {

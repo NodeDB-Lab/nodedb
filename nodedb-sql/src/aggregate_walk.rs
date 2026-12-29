@@ -385,7 +385,7 @@ fn aggregate_filter(f: &ast::Function, scope: &TableScope) -> Result<Option<(Sql
     };
     Ok(Some((
         convert_expr(predicate, &ColumnScope::Relations(scope))?,
-        format!("{predicate}").to_lowercase(),
+        crate::planner::select::helpers::unaliased_item_name(predicate),
     )))
 }
 
@@ -437,7 +437,7 @@ fn computed_arg_text(f: &ast::Function, args: &[SqlExpr]) -> Option<String> {
         .iter()
         .filter_map(|a| match a {
             ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
-                Some(format!("{e}").to_lowercase())
+                Some(crate::planner::select::helpers::unaliased_item_name(e))
             }
             ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => Some("*".to_string()),
             _ => None,
@@ -837,5 +837,50 @@ mod tests {
         .expect("extract p95");
         assert_eq!(aggs_50[0].arg_text.as_deref(), Some("ms, 0.5"));
         assert_eq!(aggs_95[0].arg_text.as_deref(), Some("ms, 0.95"));
+    }
+
+    #[test]
+    fn aggregate_arg_and_filter_text_preserve_string_literal_case() {
+        let sum_case = extract_aggregates(
+            &first_expr("SELECT sum(CASE WHEN st = 'ACTIVE' THEN n ELSE 0 END) FROM t"),
+            "sum(case when st = 'ACTIVE' then n else 0 end)",
+            &functions(),
+            &open_scope(),
+        )
+        .expect("extract sum case");
+        assert_eq!(
+            sum_case[0].arg_text.as_deref(),
+            Some("case when st = 'ACTIVE' then n else 0 end")
+        );
+        assert_eq!(
+            crate::planner::agg_naming::aggregate_output_key(&sum_case[0]),
+            "sum(case when st = 'ACTIVE' then n else 0 end)"
+        );
+
+        let filtered = extract_aggregates(
+            &first_expr("SELECT count(*) FILTER (WHERE st = 'ACTIVE') FROM t"),
+            "count(*) filter (where st = 'ACTIVE')",
+            &functions(),
+            &open_scope(),
+        )
+        .expect("extract filtered count");
+        assert_eq!(filtered[0].filter_text.as_deref(), Some("st = 'ACTIVE'"));
+        assert_eq!(
+            crate::planner::agg_naming::aggregate_output_key(&filtered[0]),
+            "count(*) filter (where st = 'ACTIVE')"
+        );
+
+        let distinct_lit = extract_aggregates(
+            &first_expr("SELECT count(DISTINCT length('B')) FROM t"),
+            "count(distinct length('B'))",
+            &functions(),
+            &open_scope(),
+        )
+        .expect("extract count distinct");
+        assert_eq!(distinct_lit[0].arg_text.as_deref(), Some("length('B')"));
+        assert_eq!(
+            crate::planner::agg_naming::aggregate_output_key(&distinct_lit[0]),
+            "count_distinct(length('B'))"
+        );
     }
 }

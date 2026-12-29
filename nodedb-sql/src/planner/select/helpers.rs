@@ -52,39 +52,41 @@ pub(super) fn plain_table_factor(
 
 /// The generated name an unaliased projection or window item takes: the
 /// expression's own rendered text, case-folded everywhere except inside a
-/// single-quoted string literal. `SELECT ROW_NUMBER() OVER (...)` and a
-/// matching window spec must land on the same name (`extract_window_functions`
-/// calls this too), and two items differing only by a quoted literal's case
-/// (`tag = 'A'` vs `tag = 'a'`) must not collide onto it: `Value::String`
-/// equality is case-sensitive, so folding a literal's case would silently
-/// merge two computations that produce different values.
+/// single-quoted string literal or a double-quoted identifier.
+/// `SELECT ROW_NUMBER() OVER (...)` and a matching window spec must land on
+/// the same name (`extract_window_functions` calls this too), while items
+/// differing only by a quoted literal (`tag = 'A'` vs `tag = 'a'`) or quoted
+/// identifier (`sum("A" + 1)` vs `sum("a" + 1)`) must not collide.
 ///
-/// A doubled quote (`''`) inside a literal is SQL's own escape for one
-/// literal quote, never a literal boundary; this walk tracks that so it
-/// does not toggle out of the quoted span on an escaped quote.
+/// A doubled quote (`''` or `""`) inside a matching quoted span is SQL's own
+/// escape for one literal quote, never a boundary; this walk tracks that so
+/// it does not toggle out of the quoted span on an escaped quote.
 pub(crate) fn unaliased_item_name(expr: &ast::Expr) -> String {
     let text = format!("{expr}");
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
-    let mut in_literal = false;
+    let mut quote: Option<char> = None;
     while let Some(c) = chars.next() {
-        if c == '\'' {
-            if in_literal && chars.peek() == Some(&'\'') {
-                out.push(c);
-                if let Some(c2) = chars.next() {
-                    out.push(c2);
+        if let Some(q) = quote {
+            if c == q {
+                if chars.peek() == Some(&q) {
+                    out.push(c);
+                    if let Some(c2) = chars.next() {
+                        out.push(c2);
+                    }
+                    continue;
                 }
-                continue;
+                quote = None;
             }
-            in_literal = !in_literal;
             out.push(c);
             continue;
         }
-        if in_literal {
+        if c == '\'' || c == '"' {
+            quote = Some(c);
             out.push(c);
-        } else {
-            out.extend(c.to_lowercase());
+            continue;
         }
+        out.extend(c.to_lowercase());
     }
     out
 }
@@ -504,5 +506,17 @@ mod tests {
     fn a_doubled_quote_stays_inside_the_literal() {
         let name = unaliased_item_name(&expr_of("tag = 'A''B'"));
         assert!(name.contains("'A''B'"), "{name}");
+    }
+
+    #[test]
+    fn double_quoted_identifiers_keep_their_case_in_generated_name() {
+        let upper = unaliased_item_name(&expr_of("sum(\"A\" + 1)"));
+        let lower = unaliased_item_name(&expr_of("sum(\"a\" + 1)"));
+        assert_ne!(upper, lower);
+        assert!(upper.contains("\"A\""), "{upper}");
+        assert!(lower.contains("\"a\""), "{lower}");
+
+        let escaped = unaliased_item_name(&expr_of("sum(\"A\"\"B\" + 1)"));
+        assert!(escaped.contains("\"A\"\"B\""), "{escaped}");
     }
 }
