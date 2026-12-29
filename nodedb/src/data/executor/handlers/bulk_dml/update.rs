@@ -170,11 +170,11 @@ impl CoreLoop {
         // — while one that moves both legs by the same amount nets to zero and
         // proceeds.
         let balanced_entries = {
-            let images: Vec<(&serde_json::Value, &serde_json::Value)> = projected
+            let images: Vec<(&nodedb_types::Value, &nodedb_types::Value)> = projected
                 .iter()
-                .map(|row| (&row.old_doc, &row.doc))
+                .map(|row| (&row.old_post, &row.post))
                 .collect();
-            self.balanced_entries_for_json_updates(database_id, tid, collection, &images)
+            self.balanced_entries_for_updates(database_id, tid, collection, &images)
         };
         if let Err(e) = self.settle_balanced_entries(database_id, tid, collection, balanced_entries)
         {

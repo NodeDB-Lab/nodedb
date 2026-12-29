@@ -198,12 +198,14 @@ impl CoreLoop {
         // Gated so a target collection declaring no binding — nearly every one —
         // never decodes a pre-image or clones a post-image for this.
         if self.declares_materialized_sums(&sum_check) {
-            let mut sum_images: Vec<serde_json::Value> = Vec::with_capacity(rows.len() * 2);
+            let mut sum_images: Vec<nodedb_types::Value> = Vec::with_capacity(rows.len() * 2);
             for row in &rows {
                 if let Some(old_doc) = self.decode_source_row(&sum_check, &row.old_body) {
                     sum_images.push(old_doc);
                 }
-                sum_images.push(row.doc.clone());
+                if let Some(new_doc) = self.decode_source_row(&sum_check, &row.body) {
+                    sum_images.push(new_doc);
+                }
             }
             if self.sum_targets_diverged(&sum_check, &sum_images) {
                 return self.response_error(task, ErrorCode::OllpRetryRequired);

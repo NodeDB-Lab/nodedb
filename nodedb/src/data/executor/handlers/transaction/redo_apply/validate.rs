@@ -279,9 +279,9 @@ impl CoreLoop {
         };
         match op {
             RedoDocOp::Put { value, .. } => {
-                let new_doc = doc_format::decode_document(value).ok();
+                let new_doc = doc_format::decode_document_value(value).ok();
                 let old_doc = match prior {
-                    Some(bytes) => Some(self.decode_stored_document(scope.config, bytes)?),
+                    Some(bytes) => Some(self.decode_stored_value(scope.config, bytes)?),
                     None => None,
                 };
                 let images = match (old_doc.as_ref(), new_doc.as_ref()) {
@@ -297,7 +297,7 @@ impl CoreLoop {
                 let Some(bytes) = prior else {
                     return Ok(Vec::new());
                 };
-                let old_doc = self.decode_stored_document(scope.config, bytes)?;
+                let old_doc = self.decode_stored_value(scope.config, bytes)?;
                 Ok(balanced::entries_for(
                     def,
                     &RowImages::Delete { old_doc: &old_doc },

@@ -97,6 +97,7 @@ fn the_local_fixture_is_co_resident() {
 
 /// Drive one source INSERT through the funnel and commit its transaction.
 fn insert_source_row(core: &mut CoreLoop, new_doc: &serde_json::Value) {
+    let new_val = nodedb_types::Value::from(new_doc.clone());
     let txn = core.sparse.begin_write().expect("begin write");
     let outcome: WriteEnforcementOutcome = run_write_enforcement(
         core,
@@ -110,7 +111,7 @@ fn insert_source_row(core: &mut CoreLoop, new_doc: &serde_json::Value) {
             deferred_sum_targets: &[],
             wal_lsn: None,
         },
-        RowImages::Insert { new_doc },
+        RowImages::Insert { new_doc: &new_val },
     )
     .expect("enforcement must apply the materialized sum");
     assert_eq!(
@@ -270,7 +271,8 @@ fn a_delete_subtracts_from_the_target() {
         )
         .expect("seed target row");
 
-    let old_doc = serde_json::json!({"account_id": ACCOUNT, "amount": 30});
+    let old_doc =
+        nodedb_types::Value::from(serde_json::json!({"account_id": ACCOUNT, "amount": 30}));
     let txn = core.sparse.begin_write().expect("begin write");
     run_write_enforcement(
         &mut core,
@@ -326,7 +328,8 @@ fn an_unresolved_target_fails_as_an_internal_shortfall() {
     );
     register_source(&mut core);
 
-    let new_doc = serde_json::json!({"account_id": "a-missing", "amount": 5});
+    let new_doc =
+        nodedb_types::Value::from(serde_json::json!({"account_id": "a-missing", "amount": 5}));
     let txn = core.sparse.begin_write().expect("begin write");
     let error = run_write_enforcement(
         &mut core,
@@ -407,7 +410,8 @@ fn an_unresolved_cross_shard_target_is_deferred_rather_than_refused() {
         )
         .expect("seed target row");
 
-    let new_doc = serde_json::json!({"account_id": ACCOUNT, "amount": 5});
+    let new_doc =
+        nodedb_types::Value::from(serde_json::json!({"account_id": ACCOUNT, "amount": 5}));
     let txn = core.sparse.begin_write().expect("begin write");
     let outcome: WriteEnforcementOutcome = run_write_enforcement(
         &mut core,
@@ -1017,8 +1021,10 @@ fn a_merge_update_arm_that_moves_the_join_key_touches_both_targets() {
     seed_target(&mut core, SURROGATE_A, ACCOUNT_A, "100");
     seed_target(&mut core, SURROGATE_B, ACCOUNT_B, "50");
 
-    let old_doc = serde_json::json!({"account_id": ACCOUNT_A, "amount": 30});
-    let new_doc = serde_json::json!({"account_id": ACCOUNT_B, "amount": 40});
+    let old_doc =
+        nodedb_types::Value::from(serde_json::json!({"account_id": ACCOUNT_A, "amount": 30}));
+    let new_doc =
+        nodedb_types::Value::from(serde_json::json!({"account_id": ACCOUNT_B, "amount": 40}));
     let txn = core.sparse.begin_write().expect("begin write");
     run_write_enforcement(
         &mut core,
@@ -1223,7 +1229,8 @@ fn two_bindings_sharing_a_join_column_each_receive_their_own_total() {
         ResolvedSumTarget::new(&second_target, ACCOUNT_A, SECOND_TARGET_SURROGATE),
     ];
 
-    let inserted = serde_json::json!({"account_id": ACCOUNT_A, "amount": 30});
+    let inserted =
+        nodedb_types::Value::from(serde_json::json!({"account_id": ACCOUNT_A, "amount": 30}));
     fold_images(
         &mut core,
         &resolved,
@@ -1236,7 +1243,8 @@ fn two_bindings_sharing_a_join_column_each_receive_their_own_total() {
         "the second binding must credit its OWN target row, not the first binding's"
     );
 
-    let updated = serde_json::json!({"account_id": ACCOUNT_A, "amount": 50});
+    let updated =
+        nodedb_types::Value::from(serde_json::json!({"account_id": ACCOUNT_A, "amount": 50}));
     fold_images(
         &mut core,
         &resolved,

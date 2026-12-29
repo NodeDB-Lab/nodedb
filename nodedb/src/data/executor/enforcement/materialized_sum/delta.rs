@@ -69,13 +69,15 @@ pub(in crate::data::executor) fn fold_sum_deltas(
         RowImages::Delete { old_doc } => (Some(*old_doc), None),
         RowImages::Update { old_doc, new_doc } => (Some(*old_doc), Some(*new_doc)),
     };
-    Ok(crate::query::binding_image_deltas(binding, old, new, crs)?
-        .into_iter()
-        .map(|entry| SumDelta {
-            join_value: entry.join_value,
-            delta: entry.delta,
-        })
-        .collect())
+    Ok(
+        crate::query::binding_image_deltas_value(binding, old, new, crs)?
+            .into_iter()
+            .map(|entry| SumDelta {
+                join_value: entry.join_value,
+                delta: entry.delta,
+            })
+            .collect(),
+    )
 }
 
 /// Convert a typed `nodedb_types::Value` to `rust_decimal::Decimal`.

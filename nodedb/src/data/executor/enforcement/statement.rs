@@ -135,13 +135,13 @@ impl CoreLoop {
     }
 
     /// The entries a statement's UPDATEs contribute, from image pairs the
-    /// caller already holds as decoded documents.
-    pub(in crate::data::executor) fn balanced_entries_for_json_updates(
+    /// caller already holds as typed documents.
+    pub(in crate::data::executor) fn balanced_entries_for_updates(
         &self,
         database_id: u64,
         tid: u64,
         collection: &str,
-        images: &[(&serde_json::Value, &serde_json::Value)],
+        images: &[(&nodedb_types::Value, &nodedb_types::Value)],
     ) -> Vec<BalancedEntry> {
         let Some(def) = self.balanced_def(database_id, tid, collection) else {
             return Vec::new();
@@ -166,13 +166,13 @@ impl CoreLoop {
         tid: u64,
         collection: &str,
         stored: &[u8],
-    ) -> crate::Result<Option<serde_json::Value>> {
+    ) -> crate::Result<Option<nodedb_types::Value>> {
         // The judged config decodes in the core's current storage mode.
         let Some(config) =
             self.judged_doc_config_of(DatabaseId::new(database_id), TenantId::new(tid), collection)
         else {
             return Ok(None);
         };
-        self.decode_stored_document(config, stored).map(Some)
+        self.decode_stored_value(config, stored).map(Some)
     }
 }

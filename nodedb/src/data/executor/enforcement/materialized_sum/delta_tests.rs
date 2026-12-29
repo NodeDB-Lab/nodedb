@@ -15,8 +15,8 @@ fn binding() -> MaterializedSumBinding {
     }
 }
 
-fn row(account: &str, amount: i64) -> serde_json::Value {
-    serde_json::json!({"account_id": account, "amount": amount})
+fn row(account: &str, amount: i64) -> nodedb_types::Value {
+    nodedb_types::Value::from(serde_json::json!({"account_id": account, "amount": amount}))
 }
 
 /// An INSERT credits its target with the row's whole value.
@@ -125,7 +125,7 @@ fn update_that_moves_the_join_key_yields_two_opposite_deltas() {
 /// A row with no join value does not participate in the binding.
 #[test]
 fn a_row_without_the_join_column_contributes_nothing() {
-    let new_doc = serde_json::json!({"amount": 25});
+    let new_doc = nodedb_types::Value::from(serde_json::json!({"amount": 25}));
     let deltas = fold_sum_deltas(
         &binding(),
         &RowImages::Insert { new_doc: &new_doc },
@@ -140,7 +140,7 @@ fn a_row_without_the_join_column_contributes_nothing() {
 #[test]
 fn clearing_the_join_column_reverses_the_old_contribution() {
     let old_doc = row("a1", 25);
-    let new_doc = serde_json::json!({"amount": 25});
+    let new_doc = nodedb_types::Value::from(serde_json::json!({"amount": 25}));
     let deltas = fold_sum_deltas(
         &binding(),
         &RowImages::Update {

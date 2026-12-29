@@ -53,17 +53,65 @@ pub(in crate::data::executor) fn entries_for(
     images: &RowImages<'_>,
 ) -> Vec<BalancedEntry> {
     match images {
-        RowImages::Insert { new_doc } => extract_entry(def, new_doc).into_iter().collect(),
-        RowImages::Delete { old_doc } => extract_entry(def, old_doc)
+        RowImages::Insert { new_doc } => extract_entry_value(def, new_doc).into_iter().collect(),
+        RowImages::Delete { old_doc } => extract_entry_value(def, old_doc)
             .map(BalancedEntry::negated)
             .into_iter()
             .collect(),
-        RowImages::Update { old_doc, new_doc } => extract_entry(def, old_doc)
+        RowImages::Update { old_doc, new_doc } => extract_entry_value(def, old_doc)
             .map(BalancedEntry::negated)
             .into_iter()
-            .chain(extract_entry(def, new_doc))
+            .chain(extract_entry_value(def, new_doc))
             .collect(),
     }
+}
+
+/// Render a scalar typed group key (`TEXT`, `INT`, `UUID`, `ULID`, `BOOL`) to
+/// its canonical text form, aligned with materialized-sum and period-lock keys.
+fn value_group_key(value: &nodedb_types::Value) -> Option<String> {
+    match value {
+        nodedb_types::Value::String(s)
+        | nodedb_types::Value::Uuid(s)
+        | nodedb_types::Value::Ulid(s) => Some(s.clone()),
+        nodedb_types::Value::Integer(i) => Some(i.to_string()),
+        nodedb_types::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Render a scalar JSON group key (`string`, exact integer, `bool`) to text.
+fn json_group_key(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Extract a balanced entry from a typed document using the constraint definition.
+///
+/// Returns `None` if any required field is missing (the row is not part of
+/// the balanced group and is ignored by the constraint).
+pub fn extract_entry_value(def: &BalancedDef, doc: &nodedb_types::Value) -> Option<BalancedEntry> {
+    let nodedb_types::Value::Object(obj) = doc else {
+        return None;
+    };
+
+    let group_key = obj.get(&def.group_key_column).and_then(value_group_key)?;
+
+    let entry_type = match obj.get(&def.entry_type_column)? {
+        nodedb_types::Value::String(s) => s.clone(),
+        _ => return None,
+    };
+
+    let amount = crate::query::value_to_decimal(obj.get(&def.amount_column)?)?;
+
+    Some(BalancedEntry {
+        group_key,
+        entry_type,
+        amount,
+    })
 }
 
 /// Extract a balanced entry from a JSON document using the constraint definition.
@@ -73,7 +121,7 @@ pub(in crate::data::executor) fn entries_for(
 pub fn extract_entry(def: &BalancedDef, doc: &serde_json::Value) -> Option<BalancedEntry> {
     let obj = doc.as_object()?;
 
-    let group_key = obj.get(&def.group_key_column)?.as_str().map(String::from)?;
+    let group_key = obj.get(&def.group_key_column).and_then(json_group_key)?;
 
     let entry_type = obj
         .get(&def.entry_type_column)?

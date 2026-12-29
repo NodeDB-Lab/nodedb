@@ -174,12 +174,52 @@ fn extract_entry_missing_field() {
     assert!(extract_entry(&test_def(), &doc).is_none());
 }
 
-fn leg(entry_type: &str, amount: &str) -> serde_json::Value {
-    serde_json::json!({
+fn leg(entry_type: &str, amount: &str) -> nodedb_types::Value {
+    nodedb_types::Value::from(serde_json::json!({
         "journal_id": "j-001",
         "entry_type": entry_type,
         "amount": amount,
-    })
+    }))
+}
+
+#[test]
+fn extract_entry_value_handles_integer_uuid_and_decimal() {
+    use std::collections::HashMap;
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let int_row = nodedb_types::Value::Object(HashMap::from([
+        ("journal_id".into(), nodedb_types::Value::Integer(101)),
+        (
+            "entry_type".into(),
+            nodedb_types::Value::String("DEBIT".into()),
+        ),
+        (
+            "amount".into(),
+            nodedb_types::Value::Decimal(d("123456789012345678.95")),
+        ),
+    ]));
+    let e_int = extract_entry_value(&test_def(), &int_row).expect("integer group key");
+    assert_eq!(e_int.group_key, "101");
+    assert_eq!(e_int.amount, d("123456789012345678.95"));
+
+    let uuid_row = nodedb_types::Value::Object(HashMap::from([
+        ("journal_id".into(), nodedb_types::Value::Uuid(uuid.into())),
+        (
+            "entry_type".into(),
+            nodedb_types::Value::String("CREDIT".into()),
+        ),
+        ("amount".into(), nodedb_types::Value::Decimal(d("50.25"))),
+    ]));
+    let e_uuid = extract_entry_value(&test_def(), &uuid_row).expect("uuid group key");
+    assert_eq!(e_uuid.group_key, uuid);
+    assert_eq!(e_uuid.amount, d("50.25"));
+
+    let json_int = serde_json::json!({"journal_id": 101, "entry_type": "DEBIT", "amount": "50.00"});
+    assert_eq!(
+        extract_entry(&test_def(), &json_int)
+            .expect("json int key")
+            .group_key,
+        "101"
+    );
 }
 
 #[test]

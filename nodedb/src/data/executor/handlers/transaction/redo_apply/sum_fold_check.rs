@@ -89,11 +89,11 @@ impl CoreLoop {
         let key = StorageKey::for_surrogate(nodedb_types::Surrogate::new(op.surrogate()));
         let prior = self.current_row_body(scope.database_id, scope.tid, scope.collection, &key)?;
         let old_doc = match &prior {
-            Some(bytes) => Some(self.decode_stored_document(scope.config, bytes)?),
+            Some(bytes) => Some(self.decode_stored_value(scope.config, bytes)?),
             None => None,
         };
         let new_doc = match op {
-            RedoDocOp::Put { value, .. } => Some(self.derived_document(scope.config, value)?),
+            RedoDocOp::Put { value, .. } => Some(self.derived_typed_document(scope.config, value)?),
             RedoDocOp::Delete { .. } => None,
         };
         let images = match (old_doc.as_ref(), new_doc.as_ref()) {
@@ -415,6 +415,24 @@ impl CoreLoop {
             }
         }
         Ok(image)
+    }
+
+    /// Decode `body` as a typed row and inject typeguard defaults / evaluate
+    /// generated columns without downgrading fields through JSON.
+    fn derived_typed_document(
+        &self,
+        config: &crate::engine::document::store::CollectionConfig,
+        body: &[u8],
+    ) -> crate::Result<nodedb_types::Value> {
+        let mut doc = doc_format::decode_document_value(body)?;
+        crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
+            config,
+            &mut doc,
+            GuardScope::InjectOnly,
+            &self.crs_context(),
+        )
+        .map_err(crate::Error::DataPlane)?;
+        Ok(doc)
     }
 }
 

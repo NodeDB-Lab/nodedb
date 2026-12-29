@@ -47,7 +47,7 @@
 use nodedb_physical::physical_plan::{ResolvedSumTarget, UpdateValue};
 
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::document::read::decode::decode_scanned_document;
+use crate::data::executor::handlers::document::read::decode::decode_scanned_value;
 use crate::types::{DatabaseId, TenantId};
 
 /// Scope of one divergence check.
@@ -76,7 +76,7 @@ impl CoreLoop {
     pub(in crate::data::executor) fn sum_targets_diverged(
         &self,
         check: &SumTargetCheck<'_>,
-        rows: &[serde_json::Value],
+        rows: &[nodedb_types::Value],
     ) -> bool {
         let crs = self.crs_context();
         let key = (
@@ -117,7 +117,8 @@ impl CoreLoop {
             // write path, on the same row and with the same typed error. It is
             // not a prediction drift, so it must not be reported as one — a
             // retry would re-run the same failing expression forever.
-            let Ok(required) = crate::query::binding_join_keys(binding, check.updates, rows, &crs)
+            let Ok(required) =
+                crate::query::binding_join_keys_value(binding, check.updates, rows, &crs)
             else {
                 continue;
             };
@@ -156,7 +157,7 @@ impl CoreLoop {
         if !self.declares_materialized_sums(check) {
             return false;
         }
-        let mut rows: Vec<serde_json::Value> = Vec::with_capacity(doc_ids.len());
+        let mut rows: Vec<nodedb_types::Value> = Vec::with_capacity(doc_ids.len());
         for key in doc_ids {
             let Ok(Some(bytes)) =
                 self.current_row_body(check.database_id, check.tid, check.collection, key)
@@ -179,13 +180,13 @@ impl CoreLoop {
         &self,
         check: &SumTargetCheck<'_>,
         body: &[u8],
-    ) -> Option<serde_json::Value> {
+    ) -> Option<nodedb_types::Value> {
         let format = self.sparse_body_format(
             DatabaseId::new(check.database_id),
             TenantId::new(check.tid),
             check.collection,
         );
-        decode_scanned_document(body, format.as_format_ref()).ok()
+        decode_scanned_value(body, format.as_format_ref()).ok()
     }
 
     /// Whether the checked collection drives any materialized-sum binding.

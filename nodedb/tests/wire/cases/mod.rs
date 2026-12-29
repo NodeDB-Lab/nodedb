@@ -39,6 +39,7 @@ mod array_reducers;
 mod array_slice_limit_zero;
 mod backup_restore_audit_event;
 mod backup_support;
+mod balanced_typed_group_keys;
 mod bitemporal_array_sql;
 mod bitemporal_array_statement_cut;
 mod bitemporal_asof_scan_parity;
