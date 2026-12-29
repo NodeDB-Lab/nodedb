@@ -260,7 +260,7 @@ pub(in crate::engine::graph::pattern::executor) fn execute_triple(
                     triple_idx,
                     neighbor.outgoing,
                     collection,
-                    state.collection_filter == expansion::CollectionFilter::All,
+                    state.collection_filter == expansion::CollectionFilter::Unscoped,
                 );
                 if let Some(ref edge_name) = triple.edge.name {
                     row.insert(

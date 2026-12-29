@@ -153,7 +153,7 @@ pub(super) fn expand_triple_overlay(
                 triple_idx,
                 neighbor.outgoing,
                 neighbor.collection.as_deref(),
-                collection_filter == super::expansion::CollectionFilter::All,
+                collection_filter == super::expansion::CollectionFilter::Unscoped,
             );
             if let Some(ref edge_name) = triple.edge.name {
                 row.insert(
