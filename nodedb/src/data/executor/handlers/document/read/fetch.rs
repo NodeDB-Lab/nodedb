@@ -188,22 +188,42 @@ impl CoreLoop {
                         field,
                     )
                 });
-                let defer_predicates = references_audit_temporal(rls_predicates, filter_predicates);
+                let defer_rls = references_audit_temporal(rls_predicates, &[]);
+                let defer_filters = references_audit_temporal(&[], filter_predicates);
+                let defer_predicates = defer_rls || defer_filters;
                 let held = HeldEvalError::default();
                 let predicate = |doc_id: &StorageKey, body: &[u8]| {
-                    admitted(doc_id)
-                        && (filters_read_vector
-                            || defer_predicates
-                            || held.check(|| {
-                                stored.matches_governed(
-                                    rls_predicates,
-                                    filter_predicates,
-                                    doc_id,
-                                    body,
-                                    &identity_column,
-                                    &crs,
-                                )
-                            }))
+                    if !admitted(doc_id) {
+                        return false;
+                    }
+                    if filters_read_vector {
+                        return true;
+                    }
+                    if !defer_predicates {
+                        return held.check(|| {
+                            stored.matches_governed(
+                                rls_predicates,
+                                filter_predicates,
+                                doc_id,
+                                body,
+                                &identity_column,
+                                &crs,
+                            )
+                        });
+                    }
+                    if !defer_rls && !rls_predicates.is_empty() {
+                        return held.check(|| {
+                            stored.matches_governed(
+                                rls_predicates,
+                                &[],
+                                doc_id,
+                                body,
+                                &identity_column,
+                                &crs,
+                            )
+                        });
+                    }
+                    true
                 };
                 let scan_limit = if defer_predicates { usize::MAX } else { keep };
                 let audit_budget = if keep == usize::MAX { budget_bytes } else { 0 };
@@ -312,18 +332,34 @@ impl CoreLoop {
                     );
                     let staged_held = HeldEvalError::default();
                     let matches = |doc_id: &StorageKey, body: &[u8]| {
-                        admitted(doc_id)
-                            && (defer_predicates
-                                || staged_held.check(|| {
-                                    stored.matches_governed(
-                                        rls_predicates,
-                                        filter_predicates,
-                                        doc_id,
-                                        body,
-                                        &identity_column,
-                                        &crs,
-                                    )
-                                }))
+                        if !admitted(doc_id) {
+                            return false;
+                        }
+                        if !defer_predicates {
+                            return staged_held.check(|| {
+                                stored.matches_governed(
+                                    rls_predicates,
+                                    filter_predicates,
+                                    doc_id,
+                                    body,
+                                    &identity_column,
+                                    &crs,
+                                )
+                            });
+                        }
+                        if !defer_rls && !rls_predicates.is_empty() {
+                            return staged_held.check(|| {
+                                stored.matches_governed(
+                                    rls_predicates,
+                                    &[],
+                                    doc_id,
+                                    body,
+                                    &identity_column,
+                                    &crs,
+                                )
+                            });
+                        }
+                        true
                     };
                     let render = |body: &[u8]| match schema {
                         Some(schema) => strict_audit_body(body, schema),
@@ -360,6 +396,9 @@ impl CoreLoop {
                         }
                         post_staged.finish::<_, crate::Error>(())?;
                         rows.extend(kept_staged);
+                        if rows.len() > keep {
+                            rows.truncate(keep);
+                        }
                     }
                     for (_, body) in &rows[before_staged..] {
                         budget

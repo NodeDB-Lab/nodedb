@@ -144,3 +144,92 @@ async fn all_versions_where_filters_on_injected_temporal_columns() {
         assert_eq!(live, vec!["1"], "{engine}: live version count");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_versions_rls_hides_rows_before_temporal_where_and_limit() {
+    let srv = TestServer::start().await;
+    let pw = "bt-audit-rls-secret";
+    srv.create_user("alice", pw, "readwrite").await;
+    srv.create_user("bob", pw, "readwrite").await;
+
+    for (engine, coll) in [
+        ("document_strict", "bt_audit_rls_st"),
+        ("document_schemaless", "bt_audit_rls_sl"),
+    ] {
+        srv.exec(&format!(
+            "CREATE COLLECTION {coll} (id TEXT PRIMARY KEY, owner TEXT, v INT) \
+             WITH (engine='{engine}', bitemporal=true)"
+        ))
+        .await
+        .expect("create bitemporal collection");
+        srv.exec(&format!(
+            "INSERT INTO {coll} (id, owner, v) VALUES \
+             ('a_bob', 'bob', 1), ('z_alice', 'alice', 2)"
+        ))
+        .await
+        .expect("insert");
+        srv.exec(&format!("DELETE FROM {coll} WHERE id = 'a_bob'"))
+            .await
+            .expect("delete bob");
+        srv.exec(&format!("DELETE FROM {coll} WHERE id = 'z_alice'"))
+            .await
+            .expect("delete alice");
+        srv.exec(&format!(
+            "CREATE RLS POLICY {coll}_owner ON {coll} FOR READ USING (owner = $auth.username)"
+        ))
+        .await
+        .expect("create RLS policy");
+
+        let (alice_client, handle) = srv.connect_as("alice", pw).await.expect("connect alice");
+        let query_col0 = |sql: String| {
+            let client = &alice_client;
+            async move {
+                let msgs = client.simple_query(&sql).await.expect("alice query");
+                msgs.into_iter()
+                    .filter_map(|m| match m {
+                        tokio_postgres::SimpleQueryMessage::Row(r) => {
+                            Some(r.get(0).unwrap_or("").to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let del_limit = query_col0(format!(
+            "SELECT id FROM {coll} WHERE _ts_valid_from = _ts_valid_until \
+             AS OF SYSTEM TIME NULL LIMIT 1"
+        ))
+        .await;
+        assert_eq!(
+            del_limit,
+            vec!["z_alice"],
+            "{engine}: hidden bob delete must not consume LIMIT 1"
+        );
+
+        let live_limit = query_col0(format!(
+            "SELECT id FROM {coll} WHERE _ts_valid_from < _ts_valid_until \
+             AS OF SYSTEM TIME NULL LIMIT 1"
+        ))
+        .await;
+        assert_eq!(
+            live_limit,
+            vec!["z_alice"],
+            "{engine}: hidden bob live version must not consume LIMIT 1"
+        );
+
+        let del_count = query_col0(format!(
+            "SELECT count(*) FROM {coll} WHERE _ts_valid_from = _ts_valid_until \
+             AS OF SYSTEM TIME NULL"
+        ))
+        .await;
+        assert_eq!(
+            del_count,
+            vec!["1"],
+            "{engine}: alice sees only her own delete version"
+        );
+
+        drop(alice_client);
+        handle.abort();
+    }
+}
