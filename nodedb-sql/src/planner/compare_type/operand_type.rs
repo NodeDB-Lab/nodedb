@@ -184,11 +184,19 @@ pub fn operand_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
             } else if name.eq_ignore_ascii_case("nullif") {
                 args.first()
                     .map_or(OperandType::Unknown, |first| operand_type(first, scope))
+            } else if name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max") {
+                args.first().map_or(OperandType::Unknown, |first| {
+                    match operand_type(first, scope) {
+                        typed @ OperandType::Typed(_) => typed,
+                        OperandType::Untyped | OperandType::Unknown => OperandType::Unknown,
+                    }
+                })
             } else {
                 OperandType::Unknown
             }
         }
-        SqlExpr::Subquery(_) | SqlExpr::Wildcard | SqlExpr::ArrayLiteral(_) => OperandType::Unknown,
+        SqlExpr::ArrayLiteral(_) => ARRAY,
+        SqlExpr::Subquery(_) | SqlExpr::Wildcard => OperandType::Unknown,
     }
 }
 

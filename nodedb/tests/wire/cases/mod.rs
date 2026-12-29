@@ -366,6 +366,7 @@ mod merge_insert_cross_engine_visibility;
 mod merge_insert_renamed_source_column;
 mod merge_insert_surrogate_stability;
 mod merge_update_from_spill;
+mod min_max_array_operand_type;
 mod missing_vector_index_error_587;
 mod mixed_number_branches_binary;
 mod move_tenant_idempotent;
