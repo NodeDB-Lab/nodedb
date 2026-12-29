@@ -144,6 +144,49 @@ impl NdbDuration {
         }
     }
 
+    /// Format in PostgreSQL `IntervalStyle = postgres` (`9 days`, `1 day 02:30:00`,
+    /// `00:00:01.5`, `00:00:00`).
+    pub fn to_pg_interval(&self) -> String {
+        const MICROS_PER_DAY: i128 = 86_400_000_000;
+        let total = i128::from(self.micros);
+        if total == 0 {
+            return "00:00:00".to_string();
+        }
+        let days = total / MICROS_PER_DAY;
+        let rem = total % MICROS_PER_DAY;
+        let day_part = if days == 0 {
+            None
+        } else if days == 1 {
+            Some("1 day".to_string())
+        } else {
+            Some(format!("{days} days"))
+        };
+        let time_part = if rem == 0 {
+            None
+        } else {
+            let sign = if rem < 0 { "-" } else { "" };
+            let abs_rem = rem.unsigned_abs();
+            let total_secs = abs_rem / 1_000_000;
+            let frac_us = abs_rem % 1_000_000;
+            let hours = total_secs / 3600;
+            let mins = (total_secs % 3600) / 60;
+            let secs = total_secs % 60;
+            if frac_us == 0 {
+                Some(format!("{sign}{hours:02}:{mins:02}:{secs:02}"))
+            } else {
+                let frac = format!("{frac_us:06}");
+                let trimmed = frac.trim_end_matches('0');
+                Some(format!("{sign}{hours:02}:{mins:02}:{secs:02}.{trimmed}"))
+            }
+        };
+        match (day_part, time_part) {
+            (Some(d), Some(t)) => format!("{d} {t}"),
+            (Some(d), None) => d,
+            (None, Some(t)) => t,
+            (None, None) => "00:00:00".to_string(),
+        }
+    }
+
     /// Parse from human-readable string: "1h30m", "500ms", "30s", "2d".
     ///
     /// Returns `None` if the string is malformed or any multiplication overflows.
@@ -375,5 +418,39 @@ mod tests {
         );
         assert!(NdbDuration::parse("-9223372036854775808ms").is_none());
         assert!(NdbDuration::parse("-9223372036854775808d").is_none());
+    }
+
+    #[test]
+    fn duration_pg_interval_format() {
+        assert_eq!(NdbDuration::from_micros(0).to_pg_interval(), "00:00:00");
+        assert_eq!(
+            NdbDuration::from_days(9).unwrap().to_pg_interval(),
+            "9 days"
+        );
+        assert_eq!(NdbDuration::from_days(1).unwrap().to_pg_interval(), "1 day");
+        assert_eq!(
+            NdbDuration::from_days(-1).unwrap().to_pg_interval(),
+            "-1 days"
+        );
+        assert_eq!(
+            NdbDuration::from_hours(2).unwrap().to_pg_interval(),
+            "02:00:00"
+        );
+        assert_eq!(
+            NdbDuration::from_micros(1_500_000).to_pg_interval(),
+            "00:00:01.5"
+        );
+        assert_eq!(
+            NdbDuration::from_secs(86_400 + 9_000)
+                .unwrap()
+                .to_pg_interval(),
+            "1 day 02:30:00"
+        );
+        assert_eq!(
+            NdbDuration::from_secs(-(86_400 + 9_000))
+                .unwrap()
+                .to_pg_interval(),
+            "-1 days -02:30:00"
+        );
     }
 }

@@ -33,6 +33,7 @@ pub fn value_to_wire_json(cell: &Value) -> serde_json::Value {
                 .map(|(k, v)| (k.clone(), value_to_wire_json(v)))
                 .collect(),
         ),
+        Value::Duration(d) => serde_json::Value::String(d.to_pg_interval()),
         Value::Null
         | Value::Bool(_)
         | Value::Integer(_)
@@ -42,7 +43,6 @@ pub fn value_to_wire_json(cell: &Value) -> serde_json::Value {
         | Value::Ulid(_)
         | Value::DateTime(_)
         | Value::NaiveDateTime(_)
-        | Value::Duration(_)
         | Value::Decimal(_)
         | Value::Geometry(_)
         | Value::Regex(_)
