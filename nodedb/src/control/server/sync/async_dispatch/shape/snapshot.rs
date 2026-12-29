@@ -222,6 +222,7 @@ pub(super) async fn document_snapshot(
             // Each envelope's id is the entry's own key, the identity its
             // row push names.
             sync_envelopes: true,
+            include_cursor: false,
         })
     } else {
         PhysicalPlan::Document(DocumentOp::RangeScan {

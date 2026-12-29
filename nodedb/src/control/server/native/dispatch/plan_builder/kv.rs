@@ -109,6 +109,7 @@ pub(crate) async fn build_scan(
         surrogate_ceiling: None,
         system_time: SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: false,
     });
     // Fail closed at plan construction when the key column (or its declared
     // primary-key alias) is redacted for the caller's roles.

@@ -219,6 +219,10 @@ pub enum KvOp {
         /// computed column or sort key.
         #[serde(default)]
         sync_envelopes: bool,
+        /// Return a msgpack map `{"cursor": "<decimal>", "entries": [...]}`
+        /// carrying the engine's next-page cursor alongside the scanned rows.
+        #[serde(default)]
+        include_cursor: bool,
     },
 
     /// Set or update TTL on an existing key.

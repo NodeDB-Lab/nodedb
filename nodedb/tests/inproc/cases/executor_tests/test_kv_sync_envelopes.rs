@@ -50,6 +50,7 @@ fn scan(sync_envelopes: bool, sort_keys: Vec<SortKeySpec>) -> PhysicalPlan {
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
         sync_envelopes,
+        include_cursor: false,
     })
 }
 

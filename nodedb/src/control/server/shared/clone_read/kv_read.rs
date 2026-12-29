@@ -79,6 +79,7 @@ pub(super) fn kv_read(op: &KvOp) -> KvRead<'_> {
             surrogate_ceiling,
             system_time,
             sync_envelopes: false,
+            include_cursor: _,
         } => KvRead::PlainScan(PlainKvScan {
             collection,
             cursor,

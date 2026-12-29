@@ -275,6 +275,7 @@ async fn handle_dbsize(session: &RespSession, state: &SharedState) -> RespValue 
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: false,
     });
 
     match dispatch_kv(state, session, plan).await {

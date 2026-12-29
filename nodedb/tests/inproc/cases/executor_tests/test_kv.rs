@@ -266,6 +266,7 @@ fn kv_scan_returns_entries() {
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
             sync_envelopes: false,
+            include_cursor: false,
         }),
     );
 
@@ -325,6 +326,7 @@ fn kv_scan_with_match_pattern() {
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
             sync_envelopes: false,
+            include_cursor: false,
         }),
     );
 

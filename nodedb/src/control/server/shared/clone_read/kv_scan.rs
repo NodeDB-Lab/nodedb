@@ -183,6 +183,7 @@ fn envelope_leaf(scan: PlainKvScan<'_>) -> crate::Result<(PhysicalPlan, KvScanTa
         surrogate_ceiling: scan.surrogate_ceiling,
         system_time: scan.system_time,
         sync_envelopes: true,
+        include_cursor: false,
     });
     Ok((plan, tail))
 }

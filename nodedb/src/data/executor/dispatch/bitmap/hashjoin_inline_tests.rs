@@ -170,6 +170,7 @@ fn kv_scan(system_time: nodedb_types::SystemTimeScope) -> PhysicalPlan {
         surrogate_ceiling: None,
         system_time,
         sync_envelopes: false,
+        include_cursor: false,
     })
 }
 

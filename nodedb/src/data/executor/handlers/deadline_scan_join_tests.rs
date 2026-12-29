@@ -103,6 +103,7 @@ fn kv_scan_respects_deadline() {
                 surrogate_ceiling: None,
                 system_time: SystemTimeScope::Current,
                 sync_envelopes: false,
+                include_cursor: false,
             },
         )
     };

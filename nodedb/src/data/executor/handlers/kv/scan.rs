@@ -32,6 +32,8 @@ pub(in crate::data::executor) struct KvScanHandlerParams<'a> {
     pub system_time: nodedb_types::SystemTimeScope,
     /// Answer stamped sync envelopes keyed by each entry's own key.
     pub sync_envelopes: bool,
+    /// Wrap the scanned entries with the engine's next-page cursor.
+    pub include_cursor: bool,
 }
 
 impl CoreLoop {
@@ -56,6 +58,7 @@ impl CoreLoop {
             surrogate_ceiling,
             system_time,
             sync_envelopes,
+            include_cursor,
         } = params;
 
         debug!(core = self.core_id, %collection, count, "kv scan");
@@ -145,6 +148,7 @@ impl CoreLoop {
             rows: mut result_entries,
             keys: result_keys,
             surrogates: _,
+            next_cursor,
         } = kept;
 
         if deadline.expired_now() {
@@ -181,14 +185,18 @@ impl CoreLoop {
         // The one row cut, after every stage that picks or orders rows.
         result_entries.truncate(count);
 
-        // Build response as flat msgpack array — same format as document/columnar scan.
-        // RESP SCAN handles cursor pagination at its own handler layer.
-        let mut payload =
-            Vec::with_capacity(result_entries.iter().map(|e| e.len()).sum::<usize>() + 64);
-        nodedb_query::msgpack_scan::write_array_header(&mut payload, result_entries.len());
-        for entry in &result_entries {
-            payload.extend_from_slice(entry);
-        }
+        let payload = if include_cursor && sort_keys.is_empty() {
+            encode_cursor_page_payload(&next_cursor, &result_entries)
+        } else {
+            // Build response as flat msgpack array — same format as document/columnar scan.
+            let mut payload =
+                Vec::with_capacity(result_entries.iter().map(|e| e.len()).sum::<usize>() + 64);
+            nodedb_query::msgpack_scan::write_array_header(&mut payload, result_entries.len());
+            for entry in &result_entries {
+                payload.extend_from_slice(entry);
+            }
+            payload
+        };
         if let Some(ref m) = self.metrics {
             m.record_kv_scan();
         }
@@ -378,6 +386,51 @@ pub(in crate::data::executor) fn eq_index_probe(filters: &[ScanFilter]) -> Optio
         }
         crate::engine::kv::index::kv_probe_key(&f.value).map(|key| (f.field.as_str(), key))
     })
+}
+
+/// Encode the engine's raw cursor bytes as a Redis decimal integer cursor.
+fn encode_kv_cursor(cursor: &[u8]) -> String {
+    if cursor.len() >= 8 {
+        u64::from_be_bytes([
+            cursor[0], cursor[1], cursor[2], cursor[3], cursor[4], cursor[5], cursor[6], cursor[7],
+        ])
+        .to_string()
+    } else if cursor.len() >= 4 {
+        u32::from_be_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]).to_string()
+    } else {
+        "0".to_string()
+    }
+}
+
+/// Encode a cursor-bearing scan response as a msgpack map:
+/// `{"cursor": "<decimal>", "entries": [row0, row1, ...]}`.
+fn encode_cursor_page_payload(next_cursor: &[u8], entries: &[Vec<u8>]) -> Vec<u8> {
+    let cursor_str = encode_kv_cursor(next_cursor);
+    let mut payload =
+        Vec::with_capacity(entries.iter().map(|e| e.len()).sum::<usize>() + cursor_str.len() + 64);
+    payload.push(0x82); // fixmap(2)
+    write_msgpack_small_str(&mut payload, "cursor");
+    write_msgpack_small_str(&mut payload, &cursor_str);
+    write_msgpack_small_str(&mut payload, "entries");
+    nodedb_query::msgpack_scan::write_array_header(&mut payload, entries.len());
+    for entry in entries {
+        payload.extend_from_slice(entry);
+    }
+    payload
+}
+
+fn write_msgpack_small_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 31 {
+        buf.push(0xA0 | bytes.len() as u8);
+    } else if bytes.len() <= u8::MAX as usize {
+        buf.push(0xD9);
+        buf.push(bytes.len() as u8);
+    } else {
+        buf.push(0xDA);
+        buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    }
+    buf.extend_from_slice(bytes);
 }
 
 #[cfg(test)]

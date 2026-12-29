@@ -15,6 +15,7 @@ fn scan(sync_envelopes: bool) -> PhysicalPlan {
         surrogate_ceiling: None,
         system_time: SystemTimeScope::Current,
         sync_envelopes,
+        include_cursor: false,
     })
 }
 

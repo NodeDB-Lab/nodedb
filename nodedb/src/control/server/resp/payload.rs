@@ -69,7 +69,49 @@ pub(super) fn redacted_scan_keys(
     store: &RedactionStore,
     pk_col: &str,
 ) -> Option<Vec<Vec<u8>>> {
-    let mut entries = scan_entries(payload)?;
+    let entries = scan_entries(payload)?;
+    Some(redact_scan_entries(entries, redaction, store, pk_col))
+}
+
+/// Decode a cursor-bearing KV scan payload (`{"cursor": "<decimal>", "entries": [...]}`)
+/// or a plain scan array payload (falling back to cursor `"0"`), applying
+/// column redaction to every entry before extracting keys.
+pub(super) fn redacted_scan_page(
+    payload: &[u8],
+    redaction: Option<&QueryRedaction>,
+    store: &RedactionStore,
+    pk_col: &str,
+) -> Option<(String, Vec<Vec<u8>>)> {
+    match payload_json(payload) {
+        serde_json::Value::Object(mut obj) => {
+            let cursor = obj
+                .remove("cursor")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "0".to_string());
+            let entries = match obj.remove("entries") {
+                Some(serde_json::Value::Array(entries)) => entries,
+                _ => return None,
+            };
+            Some((
+                cursor,
+                redact_scan_entries(entries, redaction, store, pk_col),
+            ))
+        }
+        serde_json::Value::Array(entries) => Some((
+            "0".to_string(),
+            redact_scan_entries(entries, redaction, store, pk_col),
+        )),
+        serde_json::Value::Null if payload.is_empty() => Some(("0".to_string(), Vec::new())),
+        _ => None,
+    }
+}
+
+fn redact_scan_entries(
+    mut entries: Vec<serde_json::Value>,
+    redaction: Option<&QueryRedaction>,
+    store: &RedactionStore,
+    pk_col: &str,
+) -> Vec<Vec<u8>> {
     for entry in &mut entries {
         if pk_col != DEFAULT_KV_KEY_COLUMN
             && let serde_json::Value::Object(map) = entry
@@ -96,17 +138,15 @@ pub(super) fn redacted_scan_keys(
     } else {
         pk_col
     };
-    Some(
-        entries
-            .iter()
-            .filter_map(|entry| match entry.get(extract_field)? {
-                serde_json::Value::String(s) => Some(s.as_bytes().to_vec()),
-                serde_json::Value::Number(n) => Some(n.to_string().into_bytes()),
-                serde_json::Value::Null => None,
-                _ => None,
-            })
-            .collect(),
-    )
+    entries
+        .iter()
+        .filter_map(|entry| match entry.get(extract_field)? {
+            serde_json::Value::String(s) => Some(s.as_bytes().to_vec()),
+            serde_json::Value::Number(n) => Some(n.to_string().into_bytes()),
+            serde_json::Value::Null => None,
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

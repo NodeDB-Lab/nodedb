@@ -74,6 +74,8 @@ pub(super) struct KeptRows {
     /// The surrogate of each kept row version, in step with `rows`. `None`
     /// for a row bound to none. Empty unless the read asked for surrogates.
     pub surrogates: Vec<Option<Surrogate>>,
+    /// Engine cursor for the next page, empty when the scan reached the end.
+    pub next_cursor: Vec<u8>,
 }
 
 /// The filter and the bound every row offered to the read passes through.
@@ -188,6 +190,7 @@ impl CoreLoop {
                 rows: Vec::new(),
                 keys: Vec::new(),
                 surrogates: Vec::new(),
+                next_cursor: Vec::new(),
             },
         };
         let coll_key = (
@@ -218,7 +221,7 @@ impl CoreLoop {
         // A `Current` scan reads the live rows, with index pushdown for one
         // equality conjunct. A past cut or an all-versions scan reads the
         // versions there. The sink checks every predicate on every row.
-        if system_time.is_temporal() {
+        let next_cursor = if system_time.is_temporal() {
             let all_versions = system_time.is_all_versions();
             self.kv_engine.scan_at_visit(
                 KvVersionedScan {
@@ -240,7 +243,7 @@ impl CoreLoop {
                         row.surrogate,
                     )
                 },
-            )?;
+            )?
         } else {
             let probe = eq_index_probe(filters);
             self.kv_engine.scan_visit(
@@ -257,8 +260,9 @@ impl CoreLoop {
                     surrogate_ceiling,
                 },
                 |key, value, surrogate| offer_base(key, value, None, surrogate),
-            )?;
-        }
+            )?
+        };
+        sink.out.next_cursor = next_cursor;
 
         // Staged puts for keys the base read never visited. A full sink
         // already holds the answer, and its seen set is partial.

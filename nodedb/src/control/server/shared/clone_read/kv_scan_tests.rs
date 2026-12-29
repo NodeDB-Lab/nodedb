@@ -17,6 +17,7 @@ fn plain_scan(count: usize, sort_keys: Vec<SortKeySpec>) -> PhysicalPlan {
         surrogate_ceiling: Some(9),
         system_time: SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: false,
     })
 }
 
@@ -103,6 +104,7 @@ fn an_envelope_scan_does_not_split() {
         surrogate_ceiling: None,
         system_time: SystemTimeScope::Current,
         sync_envelopes: true,
+        include_cursor: false,
     });
     assert!(split_kv_scan(&envelope).expect("split").is_none());
 }

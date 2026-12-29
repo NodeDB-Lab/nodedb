@@ -129,7 +129,12 @@ impl KvEngine {
             });
         }
 
-        let cursor_idx = if cursor.len() >= 4 {
+        let cursor_idx = if cursor.len() >= 8 {
+            u64::from_be_bytes([
+                cursor[0], cursor[1], cursor[2], cursor[3], cursor[4], cursor[5], cursor[6],
+                cursor[7],
+            ]) as usize
+        } else if cursor.len() >= 4 {
             u32::from_be_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]) as usize
         } else {
             0

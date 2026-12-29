@@ -49,6 +49,7 @@ fn scan_plan(
         surrogate_ceiling: None,
         system_time: SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: false,
     })
 }
 

@@ -1017,6 +1017,7 @@ fn kv_variants_match_oracle() {
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
             sync_envelopes: false,
+            include_cursor: false,
         }),
         PhysicalPlan::Kv(KvOp::Expire {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
