@@ -8,7 +8,143 @@
 //! it becomes a CTE definition, a derived table in FROM, or a derived JOIN
 //! side. A LATERAL join is a join body too.
 
+use crate::error::{Result, SqlError};
 use crate::types::*;
+
+/// The rows of the body of relation `name`, keyed by its output names once
+/// the alias column list `declared` renames them by position.
+///
+/// `output` holds the columns the body's rows carry, in order. An empty list
+/// renames nothing.
+pub(crate) fn body_under_column_list(
+    body: SqlPlan,
+    name: &str,
+    output: &[ColumnInfo],
+    declared: &[String],
+) -> Result<SqlPlan> {
+    if declared.is_empty() {
+        return Ok(rekey_join_output(body));
+    }
+    if output.is_empty() {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "relation '{name}' has a column alias list, and its body selects no named \
+                 column. Name the columns in the body SELECT"
+            ),
+        });
+    }
+    if declared.len() > output.len() {
+        return Err(SqlError::InvalidColumnReference {
+            detail: format!(
+                "table \"{name}\" has {} columns available but {} columns specified",
+                output.len(),
+                declared.len()
+            ),
+            secondary: None,
+        });
+    }
+    let names: Vec<String> = output
+        .iter()
+        .enumerate()
+        .map(|(index, column)| declared.get(index).unwrap_or(&column.name).clone())
+        .collect();
+    // A join body tells two columns of one name apart by their relation, so
+    // its own projection takes the new names.
+    let body = match renamed_join(body, &names) {
+        Ok(renamed) => return Ok(renamed),
+        Err(body) => rekey_join_output(*body),
+    };
+    // Any other body keys a value by its name alone, so two columns of one
+    // name hold one value there.
+    if let Some(twice) = output
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| output[..i].iter().any(|b| b.name == c.name).then_some(c))
+    {
+        return Err(SqlError::Unsupported {
+            detail: format!(
+                "relation '{name}' has a column alias list, and its body gives two columns the \
+                 name '{}'. Alias one of them in the body SELECT",
+                twice.name
+            ),
+        });
+    }
+    let projection = output
+        .iter()
+        .zip(names)
+        .map(|(column, alias)| Projection::Computed {
+            expr: SqlExpr::Column {
+                table: None,
+                name: column.name.clone(),
+            },
+            alias,
+        })
+        .collect();
+    Ok(tail(body, projection))
+}
+
+/// The join `body` with its projection renamed to `names` by position. The
+/// body comes back unchanged when it is no join, or when its projection does
+/// not list each output column, as a `*` does not.
+fn renamed_join(body: SqlPlan, names: &[String]) -> std::result::Result<SqlPlan, Box<SqlPlan>> {
+    let renamed = match &body {
+        SqlPlan::Join { projection, .. } if projection.len() == names.len() => projection
+            .iter()
+            .zip(names)
+            .map(|(item, name)| renamed_item(item, name))
+            .collect::<Option<Vec<_>>>(),
+        _ => None,
+    };
+    match (body, renamed) {
+        (
+            SqlPlan::Join {
+                left,
+                right,
+                on,
+                join_type,
+                condition,
+                limit,
+                filters,
+                ..
+            },
+            Some(projection),
+        ) => Ok(SqlPlan::Join {
+            left,
+            right,
+            on,
+            join_type,
+            condition,
+            limit,
+            projection,
+            filters,
+        }),
+        (body, _) => Err(Box::new(body)),
+    }
+}
+
+/// `item` emitted as `name`. `None` for an item that is no single column.
+fn renamed_item(item: &Projection, name: &str) -> Option<Projection> {
+    let expr = match item {
+        Projection::Column(column) => match column.rsplit_once('.') {
+            Some((table, column)) => SqlExpr::Column {
+                table: Some(table.to_string()),
+                name: column.to_string(),
+            },
+            None => SqlExpr::Column {
+                table: None,
+                name: column.clone(),
+            },
+        },
+        Projection::Computed { expr, .. } => expr.clone(),
+        Projection::Star | Projection::QualifiedStar(_) | Projection::CpComputed { .. } => {
+            return None;
+        }
+    };
+    Some(Projection::Computed {
+        expr,
+        alias: name.to_string(),
+    })
+}
 
 /// A body's rows keyed by its output column names.
 ///

@@ -115,6 +115,7 @@ pub fn rename_star_columns(star: Vec<ColumnInfo>, names: &[String]) -> Vec<Colum
             },
             None => synthetic_column(name),
         })
+        .chain(star.iter().skip(names.len()).cloned())
         .collect()
 }
 
@@ -161,7 +162,8 @@ pub(crate) fn check_materialized_column_aliases(
 ///
 /// `WITH c(a, b) AS (...)` and `FROM (...) AS t(a, b)` name the output
 /// positionally. The declared names replace the inferred ones; a type the
-/// inferred column carried survives at the same position.
+/// inferred column carried survives at the same position. A list shorter than
+/// the output renames the first columns, and the others keep their names.
 pub fn rename_output_columns(mut info: CollectionInfo, names: &[String]) -> CollectionInfo {
     if names.is_empty() {
         return info;
@@ -177,6 +179,7 @@ pub fn rename_output_columns(mut info: CollectionInfo, names: &[String]) -> Coll
             },
             None => synthetic_column(name),
         })
+        .chain(inferred.iter().skip(names.len()).cloned())
         .collect();
     info
 }
@@ -612,6 +615,13 @@ mod tests {
         let names: Vec<&str> = info.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["p", "q"]);
         assert_eq!(info.columns[0].data_type, SqlDataType::Int64);
+    }
+
+    #[test]
+    fn a_short_alias_column_list_keeps_the_other_columns() {
+        let info = rename_output_columns(infer("SELECT a, b FROM src"), &["p".into()]);
+        let names: Vec<&str> = info.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["p", "b"]);
     }
 
     #[test]
