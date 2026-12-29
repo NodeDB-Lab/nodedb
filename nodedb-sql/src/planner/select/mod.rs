@@ -9,6 +9,7 @@
 mod aggregate_placement;
 mod array_cell_geom;
 mod array_from;
+mod column_list_rename;
 mod constant_select;
 mod cte_catalog;
 mod derived_from;

@@ -8,167 +8,9 @@
 //! it becomes a CTE definition, a derived table in FROM, or a derived JOIN
 //! side. A LATERAL join is a join body too.
 
-use crate::error::{Result, SqlError};
 use crate::types::*;
 
-/// The rows of the body of relation `name`, keyed by its output names once
-/// the alias column list `declared` renames them by position.
-///
-/// `output` holds the columns the body's rows carry, in order. An empty list
-/// renames nothing.
-pub(crate) fn body_under_column_list(
-    body: SqlPlan,
-    name: &str,
-    output: &[ColumnInfo],
-    declared: &[String],
-) -> Result<SqlPlan> {
-    if declared.is_empty() {
-        return Ok(rekey_join_output(body));
-    }
-    if output.is_empty() {
-        return Err(SqlError::Unsupported {
-            detail: format!(
-                "relation '{name}' has a column alias list, and its body selects no named \
-                 column. Name the columns in the body SELECT"
-            ),
-        });
-    }
-    if declared.len() > output.len() {
-        return Err(SqlError::InvalidColumnReference {
-            detail: format!(
-                "table \"{name}\" has {} columns available but {} columns specified",
-                output.len(),
-                declared.len()
-            ),
-            secondary: None,
-        });
-    }
-    let names: Vec<String> = output
-        .iter()
-        .enumerate()
-        .map(|(index, column)| declared.get(index).unwrap_or(&column.name).clone())
-        .collect();
-    // A join body tells two columns of one name apart by their relation, so
-    // its own projection takes the new names.
-    let body = match renamed_join(body, &names) {
-        Ok(renamed) => return Ok(renamed),
-        Err(body) => rekey_join_output(*body),
-    };
-    // Any other body keys a value by its name alone, so two columns of one
-    // name hold one value there.
-    if let Some(twice) = output
-        .iter()
-        .enumerate()
-        .find_map(|(i, c)| output[..i].iter().any(|b| b.name == c.name).then_some(c))
-    {
-        return Err(SqlError::Unsupported {
-            detail: format!(
-                "relation '{name}' has a column alias list, and its body gives two columns the \
-                 name '{}'. Alias one of them in the body SELECT",
-                twice.name
-            ),
-        });
-    }
-    let emitted = emitted_names(&body)
-        .filter(|emitted| emitted.len() == output.len())
-        .unwrap_or_else(|| output.iter().map(|column| column.name.clone()).collect());
-    let projection = emitted
-        .into_iter()
-        .zip(names)
-        .map(|(name, alias)| Projection::Computed {
-            expr: SqlExpr::Column { table: None, name },
-            alias,
-        })
-        .collect();
-    Ok(tail(body, projection))
-}
-
-/// The key each output column of `body` is emitted under, in order. `None`
-/// for a body with no SELECT list of its own, or with a star in it.
-///
-/// An unaliased expression is keyed by its text over the relation, `n + 1`,
-/// while the output column is named by its text as written, `x.n + 1`.
-fn emitted_names(body: &SqlPlan) -> Option<Vec<String>> {
-    if let SqlPlan::Subquery {
-        input, projection, ..
-    } = body
-        && projection.is_empty()
-    {
-        return emitted_names(input);
-    }
-    let mut body = body.clone();
-    let projection = super::post_process::body_projection_mut(&mut body)?;
-    if projection.is_empty() {
-        return None;
-    }
-    projection
-        .iter()
-        .map(|item| output_name(item).map(str::to_string))
-        .collect()
-}
-
-/// The join `body` with its projection renamed to `names` by position. The
-/// body comes back unchanged when it is no join, or when its projection does
-/// not list each output column, as a `*` does not.
-fn renamed_join(body: SqlPlan, names: &[String]) -> std::result::Result<SqlPlan, Box<SqlPlan>> {
-    let renamed = match &body {
-        SqlPlan::Join { projection, .. } if projection.len() == names.len() => projection
-            .iter()
-            .zip(names)
-            .map(|(item, name)| renamed_item(item, name))
-            .collect::<Option<Vec<_>>>(),
-        _ => None,
-    };
-    match (body, renamed) {
-        (
-            SqlPlan::Join {
-                left,
-                right,
-                on,
-                join_type,
-                condition,
-                limit,
-                filters,
-                ..
-            },
-            Some(projection),
-        ) => Ok(SqlPlan::Join {
-            left,
-            right,
-            on,
-            join_type,
-            condition,
-            limit,
-            projection,
-            filters,
-        }),
-        (body, _) => Err(Box::new(body)),
-    }
-}
-
-/// `item` emitted as `name`. `None` for an item that is no single column.
-fn renamed_item(item: &Projection, name: &str) -> Option<Projection> {
-    let expr = match item {
-        Projection::Column(column) => match column.rsplit_once('.') {
-            Some((table, column)) => SqlExpr::Column {
-                table: Some(table.to_string()),
-                name: column.to_string(),
-            },
-            None => SqlExpr::Column {
-                table: None,
-                name: column.clone(),
-            },
-        },
-        Projection::Computed { expr, .. } => expr.clone(),
-        Projection::Star | Projection::QualifiedStar(_) | Projection::CpComputed { .. } => {
-            return None;
-        }
-    };
-    Some(Projection::Computed {
-        expr,
-        alias: name.to_string(),
-    })
-}
+pub(crate) use super::column_list_rename::body_under_column_list;
 
 /// A body's rows keyed by its output column names.
 ///
@@ -302,7 +144,7 @@ fn rekey_branch(branch: SqlPlan) -> SqlPlan {
 }
 
 /// The bare name `item` emits. `None` for a star.
-fn output_name(item: &Projection) -> Option<&str> {
+pub(super) fn output_name(item: &Projection) -> Option<&str> {
     match item {
         Projection::Column(qualified) => Some(
             qualified
@@ -413,7 +255,7 @@ pub fn with_side_stars(projection: &[Projection]) -> std::borrow::Cow<'_, [Proje
         .collect()
 }
 
-fn is_star(item: &Projection) -> bool {
+pub(super) fn is_star(item: &Projection) -> bool {
     matches!(item, Projection::Star | Projection::QualifiedStar(_))
 }
 
@@ -423,7 +265,7 @@ fn holds_named_entry(projection: &[Projection]) -> bool {
 }
 
 /// `projection` over the rows of `input`.
-fn tail(input: SqlPlan, projection: Vec<Projection>) -> SqlPlan {
+pub(super) fn tail(input: SqlPlan, projection: Vec<Projection>) -> SqlPlan {
     SqlPlan::Subquery {
         input: Box::new(input),
         filters: Vec::new(),

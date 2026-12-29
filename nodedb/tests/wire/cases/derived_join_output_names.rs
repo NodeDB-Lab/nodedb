@@ -171,7 +171,7 @@ async fn a_join_branch_of_a_set_operation_is_read_by_its_output_names() {
 async fn a_column_alias_list_names_the_values_of_the_body() {
     let server = TestServer::start().await;
     for engine in ENGINES {
-        let (_, b) = people_and_books(&server, engine).await;
+        let (p, b) = people_and_books(&server, engine).await;
         check(
             &server,
             engine,
@@ -208,6 +208,53 @@ async fn a_column_alias_list_names_the_values_of_the_body() {
                          SELECT a FROM q"
                     ),
                     vec![vec!["100"]],
+                ),
+                // Nested derived tables with column alias lists over unnamed expressions.
+                (
+                    format!(
+                        "SELECT u, v FROM (SELECT z.u + 10, z.v + 20 \
+                         FROM (SELECT x.n + 1, x.id FROM {b} x) AS z(u, v)) AS q(u, v) \
+                         ORDER BY v"
+                    ),
+                    vec![vec!["21", "27"], vec!["61", "28"]],
+                ),
+                // Duplicate body column names renamed to distinct aliases.
+                (
+                    format!(
+                        "WITH q(u, v) AS (SELECT x.n, x.n FROM {b} x) \
+                         SELECT u, v FROM q ORDER BY u"
+                    ),
+                    vec![vec!["10", "10"], vec!["50", "50"]],
+                ),
+                (
+                    format!(
+                        "WITH q(u, v) AS (SELECT x.n, x.n FROM {b} x WHERE x.id = 7) \
+                         SELECT u, v FROM q"
+                    ),
+                    vec![vec!["10", "10"]],
+                ),
+                (
+                    format!(
+                        "WITH q(u, v) AS (SELECT x.id AS c, x.n AS c FROM {b} x) \
+                         SELECT u, v FROM q ORDER BY u"
+                    ),
+                    vec![vec!["7", "10"], vec!["8", "50"]],
+                ),
+                (
+                    format!(
+                        "WITH q(u, v) AS (SELECT x.name, y.name FROM {p} x JOIN {b} y \
+                         ON x.id = y.tid ORDER BY y.n DESC) \
+                         SELECT u, v FROM q"
+                    ),
+                    vec![vec!["ali", "pen"], vec!["ali", "buku"]],
+                ),
+                (
+                    format!(
+                        "WITH q(u, v) AS (SELECT x.name, y.name FROM {p} x JOIN {b} y \
+                         ON x.id = y.tid ORDER BY y.name ASC) \
+                         SELECT u, v FROM q"
+                    ),
+                    vec![vec!["ali", "buku"], vec!["ali", "pen"]],
                 ),
             ],
         )
