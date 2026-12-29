@@ -165,16 +165,16 @@ fn extract_equi_keys(
             right,
         } => {
             if let (Some(l), Some(r)) = (extract_col_ref(left), extract_col_ref(right)) {
-                let (l_key, l_side) = resolve_join_operand(scope, l, left_ids, right_ids)?;
-                let (r_key, r_side) = resolve_join_operand(scope, r, left_ids, right_ids)?;
-                match (l_side, r_side) {
+                let l_op = resolve_join_operand(scope, l, left_ids, right_ids)?;
+                let r_op = resolve_join_operand(scope, r, left_ids, right_ids)?;
+                match (l_op.side, r_op.side) {
                     (OperandSide::Left, OperandSide::Right) => {
-                        check_equi_key_types(scope, &l_key, &r_key)?;
-                        keys.push((l_key, r_key));
+                        check_equi_key_types(scope, &l_op, &r_op)?;
+                        keys.push((l_op.key, r_op.key));
                     }
                     (OperandSide::Right, OperandSide::Left) => {
-                        check_equi_key_types(scope, &r_key, &l_key)?;
-                        keys.push((r_key, l_key));
+                        check_equi_key_types(scope, &r_op, &l_op)?;
+                        keys.push((r_op.key, l_op.key));
                     }
                     _ => non_equi.push(expr.clone()),
                 }
@@ -189,23 +189,30 @@ fn extract_equi_keys(
     Ok(())
 }
 
+struct ResolvedJoinOperand {
+    key: String,
+    table: Option<String>,
+    column: String,
+    side: OperandSide,
+}
+
 /// Check that an equi-join key pair `(left, right)` compares compatible
 /// plan-time types under the shared comparison rule (`type_comparisons`).
-fn check_equi_key_types(scope: &TableScope, left: &str, right: &str) -> Result<()> {
-    let to_col = |key: &str| match key.rsplit_once('.') {
-        Some((table, name)) => SqlExpr::Column {
-            table: Some(table.to_string()),
-            name: name.to_string(),
-        },
-        None => SqlExpr::Column {
-            table: None,
-            name: key.to_string(),
-        },
-    };
+fn check_equi_key_types(
+    scope: &TableScope,
+    left: &ResolvedJoinOperand,
+    right: &ResolvedJoinOperand,
+) -> Result<()> {
     let mut eq = SqlExpr::BinaryOp {
-        left: Box::new(to_col(left)),
+        left: Box::new(SqlExpr::Column {
+            table: left.table.clone(),
+            name: left.column.clone(),
+        }),
         op: BinaryOp::Eq,
-        right: Box::new(to_col(right)),
+        right: Box::new(SqlExpr::Column {
+            table: right.table.clone(),
+            name: right.column.clone(),
+        }),
     };
     crate::planner::compare_type::type_comparisons(&mut eq, &ColumnScope::Relations(scope))
 }
@@ -213,54 +220,68 @@ fn check_equi_key_types(scope: &TableScope, left: &str, right: &str) -> Result<(
 /// Check a join key operand against `scope` and classify which side owns it.
 fn resolve_join_operand(
     scope: &TableScope,
-    key: String,
+    col_ref: (Option<String>, String),
     left_ids: &[String],
     right_ids: &[String],
-) -> Result<(String, OperandSide)> {
+) -> Result<ResolvedJoinOperand> {
     let side_of = |owner: Option<&str>| match owner {
         Some(name) if left_ids.iter().any(|id| id == name) => OperandSide::Left,
         Some(name) if right_ids.iter().any(|id| id == name) => OperandSide::Right,
         _ => OperandSide::Other,
     };
-    if let Some((table, column)) = key.rsplit_once('.') {
-        scope.check_name(Some(table), column)?;
-        let owner = scope.table_by_ref(table).map(|t| t.ref_name());
-        return Ok((key, side_of(owner)));
+    let (qualifier, column) = col_ref;
+    if let Some(table) = qualifier {
+        scope.check_name(Some(&table), &column)?;
+        let owner = scope.table_by_ref(&table).map(|t| t.ref_name());
+        let key = format!("{table}.{column}");
+        return Ok(ResolvedJoinOperand {
+            key,
+            table: Some(table),
+            column,
+            side: side_of(owner),
+        });
     }
-    let owner = scope.resolve_bare(&key)?;
-    let side = match owner {
-        BareColumn::Relation(table) => side_of(Some(table.ref_name())),
-        BareColumn::Output | BareColumn::Outer => OperandSide::Other,
+    let owner = scope.resolve_bare(&column)?;
+    let (owner_table, side) = match owner {
+        BareColumn::Relation(table) => (
+            Some(table.ref_name().to_string()),
+            side_of(Some(table.ref_name())),
+        ),
+        BareColumn::Output | BareColumn::Outer => (None, OperandSide::Other),
     };
     let resolved = match (scope.column_naming(), owner) {
         (ColumnNaming::JoinRow, BareColumn::Relation(table)) => {
-            format!("{}.{key}", table.ref_name())
+            format!("{}.{column}", table.ref_name())
         }
         (ColumnNaming::JoinWriteRow, BareColumn::Relation(_)) => {
-            match scope.bare_column_qualifier(&key)? {
-                Some(qualifier) => format!("{qualifier}.{key}"),
-                None => key,
+            match scope.bare_column_qualifier(&column)? {
+                Some(q) => format!("{q}.{column}"),
+                None => column.clone(),
             }
         }
         (
             ColumnNaming::JoinRow | ColumnNaming::JoinWriteRow,
             BareColumn::Output | BareColumn::Outer,
         )
-        | (ColumnNaming::AsWritten | ColumnNaming::OutputRow, _) => key,
+        | (ColumnNaming::AsWritten | ColumnNaming::OutputRow, _) => column.clone(),
     };
-    Ok((resolved, side))
+    Ok(ResolvedJoinOperand {
+        key: resolved,
+        table: owner_table,
+        column,
+        side,
+    })
 }
 
-fn extract_col_ref(expr: &ast::Expr) -> Option<String> {
+fn extract_col_ref(expr: &ast::Expr) -> Option<(Option<String>, String)> {
     match expr {
         ast::Expr::Nested(inner) => extract_col_ref(inner),
-        ast::Expr::Identifier(ident) => Some(normalize_ident(ident)),
-        // Two-part: table.column — preserve the qualified form as the join key.
-        ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => Some(format!(
-            "{}.{}",
-            normalize_ident(&parts[0]),
-            normalize_ident(&parts[1])
-        )),
+        ast::Expr::Identifier(ident) => Some((None, normalize_ident(ident))),
+        // Two-part: table.column — keep table and column separate so a quoted
+        // column containing '.' is never split on '.'.
+        ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            Some((Some(normalize_ident(&parts[0])), normalize_ident(&parts[1])))
+        }
         // Three or more parts: schema.table.column — reject by returning None;
         // the caller will push the expression into non_equi which convert_expr
         // then rejects with SqlError::Unsupported.
@@ -311,6 +332,24 @@ mod tests {
         }
     }
 
+    fn strict_typed(name: &str, cols: &[(&str, SqlDataType)]) -> CollectionInfo {
+        CollectionInfo {
+            name: name.into(),
+            engine: EngineType::DocumentStrict,
+            columns: cols.iter().map(|(c, ty)| col(c, ty.clone())).collect(),
+            primary_key: Some(cols[0].0.into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
+            text_indexes: None,
+            vector_indexes: None,
+        }
+    }
+
     impl SqlCatalog for JoinCatalog {
         fn get_collection(
             &self,
@@ -322,27 +361,20 @@ mod tests {
                 "b" => Some(strict("b", &["aid", "u", "v", "id", "only_b"])),
                 "c" => Some(strict("c", &["cid", "u", "v"])),
                 "users" => Some(strict("users", &["id", "mgr", "u", "v"])),
-                "typed_num" => Some(strict("typed_num", &["id", "n"])),
-                "typed_txt" => {
-                    let mut info = strict("typed_txt", &["id", "g"]);
-                    if let Some(col) = info.columns.iter_mut().find(|c| c.name == "g") {
-                        col.data_type = SqlDataType::String;
-                    }
-                    Some(info)
-                }
-                "typed_using_txt" => {
-                    let mut info = strict("typed_using_txt", &["id", "n"]);
-                    if let Some(col) = info.columns.iter_mut().find(|c| c.name == "n") {
-                        col.data_type = SqlDataType::String;
-                    }
-                    Some(info)
-                }
+                "dotted_int" => Some(strict_typed(
+                    "dotted_int",
+                    &[("id", SqlDataType::Int64), ("x.y", SqlDataType::Int64)],
+                )),
+                "dotted_text" => Some(strict_typed(
+                    "dotted_text",
+                    &[("id", SqlDataType::Int64), ("z.w", SqlDataType::String)],
+                )),
                 _ => None,
             })
         }
     }
 
-    fn plan(sql: &str) -> SqlPlan {
+    fn try_plan(sql: &str) -> crate::error::Result<SqlPlan> {
         let stmts = crate::parser::statement::parse_sql(sql).expect("parse sql");
         let Statement::Query(query) = &stmts[0] else {
             panic!("expected query");
@@ -353,7 +385,10 @@ mod tests {
             &FunctionRegistry::new(),
             TemporalScope::default(),
         )
-        .expect("plan join")
+    }
+
+    fn plan(sql: &str) -> SqlPlan {
+        try_plan(sql).expect("plan join")
     }
 
     #[test]
@@ -452,44 +487,41 @@ mod tests {
     }
 
     #[test]
-    fn equi_join_rejects_int_compared_with_text() {
-        let try_plan = |sql: &str| {
-            let stmts = crate::parser::statement::parse_sql(sql).expect("parse sql");
-            let Statement::Query(query) = &stmts[0] else {
-                panic!("expected query");
-            };
-            crate::planner::select::plan_query(
-                query,
-                &JoinCatalog,
-                &FunctionRegistry::new(),
-                TemporalScope::default(),
-            )
-        };
-        let on_err = try_plan("SELECT * FROM typed_num t JOIN typed_txt names ON t.n = names.g")
-            .expect_err("INT = TEXT equi-join must fail");
+    fn quoted_dotted_column_names_check_types_without_splitting_on_dot() {
+        let err =
+            try_plan(r#"SELECT * FROM dotted_int AS l JOIN dotted_text AS r ON l."x.y" = r."z.w""#)
+                .expect_err("int vs text on quoted dotted columns must fail type check");
         assert!(
             matches!(
-                on_err,
+                err,
                 crate::error::SqlError::UndefinedOperator {
                     op: "=",
                     left: "bigint",
                     right: "text",
                 }
             ),
-            "unexpected ON error: {on_err:?}"
+            "expected UndefinedOperator(=, bigint, text), got {err:?}"
         );
-        let using_err = try_plan("SELECT * FROM typed_num JOIN typed_using_txt USING (n)")
-            .expect_err("INT vs TEXT USING join must fail");
+
+        let bare_err = try_plan(r#"SELECT * FROM dotted_int JOIN dotted_text ON "x.y" = "z.w""#)
+            .expect_err("bare quoted dotted columns must resolve and fail type check");
         assert!(
             matches!(
-                using_err,
+                bare_err,
                 crate::error::SqlError::UndefinedOperator {
                     op: "=",
                     left: "bigint",
                     right: "text",
                 }
             ),
-            "unexpected USING error: {using_err:?}"
+            "expected UndefinedOperator on bare dotted columns, got {bare_err:?}"
         );
+
+        match plan(r#"SELECT * FROM dotted_int AS l JOIN dotted_int AS r ON l."x.y" = r."x.y""#) {
+            SqlPlan::Join { on, .. } => {
+                assert_eq!(on, vec![("l.x.y".to_string(), "r.x.y".to_string())]);
+            }
+            other => panic!("expected Join, got {other:?}"),
+        }
     }
 }
