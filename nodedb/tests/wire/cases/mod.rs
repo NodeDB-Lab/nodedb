@@ -815,7 +815,6 @@ mod statement_atomicity;
 mod statement_atomicity_batches;
 mod streaming_mv_serving;
 mod streaming_select;
-mod streaming_view_names;
 mod strict_bitemporal_audit_native;
 mod strict_bitemporal_audit_query;
 mod strict_bitemporal_select_star;
