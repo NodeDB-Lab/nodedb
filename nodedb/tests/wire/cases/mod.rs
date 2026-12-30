@@ -356,6 +356,7 @@ mod merge_insert_renamed_source_column;
 mod merge_insert_surrogate_stability;
 mod merge_update_from_spill;
 mod missing_vector_index_error_587;
+mod mixed_number_branches_binary;
 mod move_tenant_idempotent;
 mod move_tenant_round_trip;
 mod native_api_key_dropped_user;

@@ -502,3 +502,85 @@ fn scalar_vector_spatial_and_fts_functions_report_typed_results() {
         );
     }
 }
+
+#[test]
+fn conditional_functions_and_case_preserve_and_widen_safe_types() {
+    let mut t = types_map();
+    t.insert("ts".to_string(), DdlColType::Timestamp);
+    t.insert("tstz".to_string(), DdlColType::Timestamptz);
+    t.insert("price".to_string(), DdlColType::Numeric);
+    t.insert("i4".to_string(), DdlColType::Int4);
+    t.insert("u".to_string(), DdlColType::Uuid);
+
+    let call = |name: &str, args: Vec<SqlExpr>| SqlExpr::Function {
+        name: name.to_string(),
+        args,
+        distinct: false,
+    };
+    let ts_lit = SqlExpr::Literal(SqlValue::Timestamp(nodedb_types::NdbDateTime::from_micros(
+        0,
+    )));
+    let tstz_lit = SqlExpr::Literal(SqlValue::Timestamptz(
+        nodedb_types::NdbDateTime::from_micros(0),
+    ));
+    let uuid_lit = SqlExpr::Literal(SqlValue::Uuid(
+        "00000000-0000-0000-0000-000000000000".to_string(),
+    ));
+
+    assert_eq!(
+        infer_computed_expr_type(&call("coalesce", vec![column("ts"), ts_lit.clone()]), &t),
+        DdlColType::Timestamp
+    );
+    assert_eq!(
+        infer_computed_expr_type(&call("coalesce", vec![column("tstz"), tstz_lit]), &t),
+        DdlColType::Timestamptz
+    );
+    assert_eq!(
+        infer_computed_expr_type(&call("greatest", vec![column("ts"), column("tstz")]), &t),
+        DdlColType::Timestamptz
+    );
+    assert_eq!(
+        infer_computed_expr_type(
+            &call(
+                "least",
+                vec![column("n"), SqlExpr::Literal(SqlValue::Int(0))]
+            ),
+            &t
+        ),
+        DdlColType::Int8
+    );
+    assert_eq!(
+        infer_computed_expr_type(&call("coalesce", vec![column("u"), uuid_lit]), &t),
+        DdlColType::Uuid
+    );
+    assert_eq!(
+        infer_computed_expr_type(&call("nullif", vec![column("ts"), ts_lit]), &t),
+        DdlColType::Timestamp
+    );
+    assert_eq!(
+        infer_computed_expr_type(
+            &call(
+                "nullif",
+                vec![SqlExpr::Literal(SqlValue::Null), column("ts")]
+            ),
+            &t
+        ),
+        DdlColType::Text
+    );
+    // A pair with no common type stays Text. Numbers widen as PostgreSQL does.
+    assert_eq!(
+        infer_computed_expr_type(&call("coalesce", vec![column("ts"), column("label")]), &t),
+        DdlColType::Text
+    );
+    assert_eq!(
+        infer_computed_expr_type(
+            &call("coalesce", vec![column("price"), column("amount")]),
+            &t
+        ),
+        DdlColType::Float8
+    );
+    assert_eq!(
+        infer_computed_expr_type(&call("coalesce", vec![column("i4"), column("n")]), &t),
+        DdlColType::Int8
+    );
+}

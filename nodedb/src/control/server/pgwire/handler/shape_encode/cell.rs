@@ -20,6 +20,7 @@ use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::types::ToSqlText;
 use pgwire::types::format::FormatOptions;
 use postgres_types::{IsNull, ToSql, accepts, to_sql_checked};
+use rust_decimal::prelude::ToPrimitive;
 
 use nodedb_types::columnar::{FloatWidth, IntWidth};
 use nodedb_types::error::NodeDbError;
@@ -141,7 +142,9 @@ pub(in crate::control::server::pgwire) fn encode_cell(
         // PostgreSQL's `float8out` text: `7`, not `7.0`.
         DdlColType::Float8 => match v {
             Value::Float(f) => encoder.encode_field(&float8_text(*f)),
-            Value::Integer(i) => encoder.encode_field(&float8_text(*i as f64)),
+            Value::Integer(_) | Value::Decimal(_) => {
+                encoder.encode_field(&float8_text(float_of(column, v)?))
+            }
             other => encoder.encode_field(&cell_text(other)),
         },
         // Same overflow guard as the binary arm: the text rendering of a
@@ -150,7 +153,9 @@ pub(in crate::control::server::pgwire) fn encode_cell(
         // PostgreSQL's `float4out` text: shortest `f32` digits.
         DdlColType::Float4 => match v {
             Value::Float(f) => encoder.encode_field(&float4_text(checked_narrow_f32(*f)?)),
-            Value::Integer(i) => encoder.encode_field(&float4_text(checked_narrow_f32(*i as f64)?)),
+            Value::Integer(_) | Value::Decimal(_) => {
+                encoder.encode_field(&float4_text(checked_narrow_f32(float_of(column, v)?)?))
+            }
             other => encoder.encode_field(&cell_text(other)),
         },
         DdlColType::Bytea => encoder.encode_field(&bytea_text(v)),
@@ -207,12 +212,16 @@ fn integer_of(column: &str, v: &Value) -> PgWireResult<i64> {
 }
 
 /// The float a binary float column transmits, or the shape error. An
-/// integer cell widens losslessly up to 2^53, as it does under the text
-/// format.
+/// integer or a decimal cell widens to the nearest `f64` under both formats:
+/// `coalesce(numeric, double precision)` is a float column whose rows keep
+/// the type of the branch they took.
 fn float_of(column: &str, v: &Value) -> PgWireResult<f64> {
     match v {
         Value::Float(f) => Ok(*f),
         Value::Integer(i) => Ok(*i as f64),
+        Value::Decimal(d) => d
+            .to_f64()
+            .ok_or_else(|| to_pg_error(shape_mismatch(column, "a float", v))),
         other => Err(to_pg_error(shape_mismatch(column, "a float", other))),
     }
 }
