@@ -59,9 +59,12 @@ pub fn flatten_vector_hits_to_relational_rows(
             Some(Value::Object(map)) => map,
             _ => std::collections::HashMap::new(),
         };
-        fields
-            .entry("distance".to_string())
-            .or_insert(Value::Float(h.distance as f64));
+        let distance = if h.distance.is_nan() {
+            Value::Null
+        } else {
+            Value::Float(h.distance as f64)
+        };
+        fields.entry("distance".to_string()).or_insert(distance);
         // `None` for a headless hit (no surrogate binding) — never
         // resolvable to a user PK.
         let surrogate = h.id.storage_key().map(|k| k.surrogate().as_u32());

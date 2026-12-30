@@ -192,6 +192,7 @@ impl CoreLoop {
                 !skip_payload_fetch || has_residual_bytes,
                 rls_filters,
                 filters,
+                filter_bitmap,
             );
         }
 
@@ -450,6 +451,7 @@ impl CoreLoop {
                     attach_body: attach,
                     rls: &rls,
                     residual: &residual,
+                    filter_bitmap,
                 },
                 &mut hits,
             )
