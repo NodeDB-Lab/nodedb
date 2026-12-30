@@ -16,9 +16,9 @@ use nodedb_physical::physical_plan::DocumentOp;
 /// Whether a task is a `PointPut` this coalescing path may absorb.
 ///
 /// A put carrying a `RETURNING` projection is excluded: this path answers every
-/// batched task with a bare OK, which carries no row payload, so absorbing one
-/// would drop the rows the statement asked for. It falls through to `poll_one`
-/// and the single-put handler, which projects the stored post-image.
+/// batched task with `affected: 1`, which carries no row payload, so absorbing
+/// one would drop the rows the statement asked for. It falls through to
+/// `poll_one` and the single-put handler, which projects the stored post-image.
 ///
 /// A put whose body is over the row image limit is excluded too, and runs
 /// alone. A put whose body is within the limit can still install images
@@ -315,7 +315,7 @@ impl CoreLoop {
             let response = match (&commit_result, &fatal, result, prepared_image) {
                 (Err(_), Some(code), _, _) => self.response_error(task, code.clone()),
                 (Ok(()), _, Ok(_), Some((write_set, event))) => {
-                    let mut response = self.response_ok(task);
+                    let mut response = self.response_affected(task, 1);
                     // Emit write event for each successful batched PointPut.
                     // The Insert vs Update tag is derived from the prior
                     // bytes captured per row above.
