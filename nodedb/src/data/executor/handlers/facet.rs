@@ -367,7 +367,7 @@ fn facet_value(
     if let Some(nodedb_types::Value::Decimal(d)) = nodedb_query::msgpack_scan::read_value(value, 0)
     {
         return Ok(Some(FacetValue {
-            identity: nodedb_types::canonical_decimal_key_text(*d),
+            identity: nodedb_types::canonical_decimal_key_text(d),
             rendered: d.to_string(),
         }));
     }

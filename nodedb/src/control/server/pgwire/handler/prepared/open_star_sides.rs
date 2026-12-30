@@ -105,10 +105,7 @@ pub(super) fn expand_span_sides_from_ordered_keys(
             None => true,
             Some(p) => k.split_once('.').is_some_and(|(pref, _)| pref == p),
         };
-        let display = |k: &str| match q {
-            None => k,
-            Some(_) => k.split_once('.').map_or(k, |(_, c)| c),
-        };
+        let qualified = q.is_some();
         let mut emitted_id: Option<&str> = None;
         if let Some(id_key) = side.identity_key.as_deref().filter(|_| q.is_some())
             && ordered_keys.iter().any(|k| k == id_key)
@@ -121,7 +118,7 @@ pub(super) fn expand_span_sides_from_ordered_keys(
                 .or_else(|| discovered_types.get(id_key).copied())
                 .unwrap_or(DdlColType::Text);
             out.push(ResultColumn {
-                name: computed_display_name(display(id_key)).into_owned(),
+                name: computed_display_name(display_key(id_key, qualified)).into_owned(),
                 lookup_key: id_key.to_string(),
                 ty,
             });
@@ -139,11 +136,20 @@ pub(super) fn expand_span_sides_from_ordered_keys(
                     .or_else(|| discovered_types.get(key).copied())
                     .unwrap_or(DdlColType::Text);
                 out.push(ResultColumn {
-                    name: computed_display_name(display(key)).into_owned(),
+                    name: computed_display_name(display_key(key, qualified)).into_owned(),
                     lookup_key: key.clone(),
                     ty,
                 });
             }
         }
+    }
+}
+
+/// The name a star shows for row key `key`: its column part under a
+/// `qualified` side, else the key itself.
+fn display_key(key: &str, qualified: bool) -> &str {
+    match key.split_once('.') {
+        Some((_, column)) if qualified => column,
+        _ => key,
     }
 }
