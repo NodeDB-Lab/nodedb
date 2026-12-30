@@ -338,6 +338,20 @@ fn binary_type(
                 }
             }
             let (Some(a), Some(b)) = (numeric_of(lt), numeric_of(rt)) else {
+                // `%` is strictly numeric (never overloaded for instants or
+                // intervals). Infer a numeric result when one side is known
+                // numeric and the other is `Unknown` (e.g. schemaless field).
+                if op == BinaryOp::Mod {
+                    match (lt, rt) {
+                        (OperandType::Typed(n), OperandType::Unknown)
+                        | (OperandType::Unknown, OperandType::Typed(n))
+                            if n.class == CompareClass::Numeric =>
+                        {
+                            return if is_float(n) { FLOAT8 } else { NUMERIC };
+                        }
+                        _ => {}
+                    }
+                }
                 return OperandType::Unknown;
             };
             if is_float(a) || is_float(b) {

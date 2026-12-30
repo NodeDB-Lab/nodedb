@@ -152,8 +152,8 @@ mod tests {
         assert_eq!(route(Value::Decimal("5.00".parse().unwrap())), five);
         assert_eq!(route(Value::Float(-0.0)), route(Value::Integer(0)));
         assert_eq!(route(Value::Null), route(Value::Null));
-        assert_eq!(route(Value::String("5".into())), five);
-        assert_eq!(route(Value::String("5.0".into())), five);
+        assert_ne!(route(Value::String("5".into())), five);
+        assert_ne!(route(Value::String("5.0".into())), five);
     }
 
     #[test]

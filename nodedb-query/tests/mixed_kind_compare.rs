@@ -266,8 +266,8 @@ fn the_mixed_kind_rows_decide_as_the_rule_says() {
     let gt_number = binary(column("n"), BinaryOp::Gt, literal(&Value::Integer(9)));
     assert!(!n.row_keeps(&gt_text), "'10' > '9' compares as text");
     assert!(
-        n.row_keeps(&gt_number),
-        "'10' > 9 reads the text as a number"
+        !n.row_keeps(&gt_number),
+        "'10' > 9 is incomparable across text and int"
     );
 }
 

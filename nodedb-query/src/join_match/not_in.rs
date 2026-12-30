@@ -277,12 +277,12 @@ mod tests {
     #[test]
     fn single_column_follows_three_valued_logic() {
         let set = index(1, vec![vec![text("5")], vec![I(7)]]);
-        assert!(set.possibly_matches(&[I(5)]), "5 = '5'");
+        assert!(set.possibly_matches(&[I(5)]), "5 = '5' is unknown");
         assert!(
-            !set.possibly_matches(&[text("5.0")]),
-            "'5.0' <> '5' as text and '5.0' <> 7 as a number"
+            set.possibly_matches(&[text("5.0")]),
+            "'5.0' <> '5' as text and '5.0' = 7 is unknown"
         );
-        assert!(!set.possibly_matches(&[I(6)]));
+        assert!(set.possibly_matches(&[I(6)]), "6 = '5' is unknown");
         assert!(set.possibly_matches(&[Null]), "NULL NOT IN a non-empty set");
         assert!(set.possibly_matches(&[text("abc")]), "'abc' = 7 is unknown");
 
@@ -325,7 +325,7 @@ mod tests {
         let mut ids = Vec::new();
         set.possible_matches_into(&[text("5.0")], &mut ids);
         ids.sort_unstable();
-        assert_eq!(ids, vec![0]);
+        assert_eq!(ids, vec![0, 2]);
         set.possible_matches_into(&[I(5)], &mut ids);
         ids.sort_unstable();
         assert_eq!(ids, vec![0, 1]);

@@ -121,9 +121,9 @@ mod tests {
             buckets.insert(id, vec![value]);
         }
         assert_eq!(buckets.len(), 5);
-        assert_eq!(matched(&buckets, &[Value::Integer(5)]), vec![0, 1, 2, 3]);
-        assert_eq!(matched(&buckets, &[text("5")]), vec![0, 1, 2]);
-        assert_eq!(matched(&buckets, &[text("5.0")]), vec![1, 2, 3]);
+        assert_eq!(matched(&buckets, &[Value::Integer(5)]), vec![1, 2]);
+        assert_eq!(matched(&buckets, &[text("5")]), vec![0]);
+        assert_eq!(matched(&buckets, &[text("5.0")]), vec![3]);
         assert_eq!(matched(&buckets, &[text("abc")]), vec![4]);
         assert!(matched(&buckets, &[Value::Null]).is_empty());
         assert!(matched(&buckets, &[Value::Bool(true)]).is_empty());

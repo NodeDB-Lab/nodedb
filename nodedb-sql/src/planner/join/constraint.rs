@@ -83,6 +83,9 @@ fn extract_join_constraint(
             let mut keys = Vec::new();
             let mut non_equi = Vec::new();
             extract_equi_keys(expr, &mut keys, &mut non_equi, scope, left_ids, right_ids)?;
+            for (l_key, r_key) in &keys {
+                check_equi_key_types(l_key, r_key, scope)?;
+            }
             let cond = if non_equi.is_empty() {
                 None
             } else {
@@ -110,6 +113,13 @@ fn extract_join_constraint(
                 .map(|c| {
                     let name = crate::parser::normalize::normalize_object_name_checked(c)?;
                     scope.check_using_column(right_ref, &name)?;
+                    let r_qual = right_ref
+                        .map(|r| format!("{r}.{name}"))
+                        .unwrap_or_else(|| name.clone());
+                    for left_id in left_ids {
+                        let l_qual = format!("{left_id}.{name}");
+                        check_equi_key_types(&l_qual, &r_qual, scope)?;
+                    }
                     Ok((name.clone(), name))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -166,6 +176,28 @@ fn extract_equi_keys(
         }
     }
     Ok(())
+}
+
+/// Verify an equi-join key pair `(l_key, r_key)` obeys the same comparison
+/// type rules as `WHERE` and non-equi `ON` predicates (preserving the text PK
+/// allowance handled by `compare_type`).
+fn check_equi_key_types(l_key: &str, r_key: &str, scope: &TableScope) -> Result<()> {
+    let col_expr = |key: &str| match key.rsplit_once('.') {
+        Some((table, name)) => SqlExpr::Column {
+            table: Some(table.to_string()),
+            name: name.to_string(),
+        },
+        None => SqlExpr::Column {
+            table: None,
+            name: key.to_string(),
+        },
+    };
+    let mut eq = SqlExpr::BinaryOp {
+        left: Box::new(col_expr(l_key)),
+        op: crate::types::BinaryOp::Eq,
+        right: Box::new(col_expr(r_key)),
+    };
+    crate::planner::compare_type::type_comparisons(&mut eq, &ColumnScope::Relations(scope))
 }
 
 /// Check a join key operand against `scope` and classify which side owns it.
@@ -280,6 +312,21 @@ mod tests {
                 "b" => Some(strict("b", &["aid", "u", "v", "id", "only_b"])),
                 "c" => Some(strict("c", &["cid", "u", "v"])),
                 "users" => Some(strict("users", &["id", "mgr", "u", "v"])),
+                "typed_num" => Some(strict("typed_num", &["id", "n"])),
+                "typed_txt" => {
+                    let mut info = strict("typed_txt", &["id", "g"]);
+                    if let Some(col) = info.columns.iter_mut().find(|c| c.name == "g") {
+                        col.data_type = SqlDataType::String;
+                    }
+                    Some(info)
+                }
+                "typed_using_txt" => {
+                    let mut info = strict("typed_using_txt", &["id", "n"]);
+                    if let Some(col) = info.columns.iter_mut().find(|c| c.name == "n") {
+                        col.data_type = SqlDataType::String;
+                    }
+                    Some(info)
+                }
                 _ => None,
             })
         }
@@ -392,5 +439,47 @@ mod tests {
             }
             other => panic!("expected Join, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn equi_join_rejects_int_compared_with_text() {
+        let try_plan = |sql: &str| {
+            let stmts = crate::parser::statement::parse_sql(sql).expect("parse sql");
+            let Statement::Query(query) = &stmts[0] else {
+                panic!("expected query");
+            };
+            crate::planner::select::plan_query(
+                query,
+                &JoinCatalog,
+                &FunctionRegistry::new(),
+                TemporalScope::default(),
+            )
+        };
+        let on_err = try_plan("SELECT * FROM typed_num t JOIN typed_txt names ON t.n = names.g")
+            .expect_err("INT = TEXT equi-join must fail");
+        assert!(
+            matches!(
+                on_err,
+                crate::error::SqlError::UndefinedOperator {
+                    op: "=",
+                    left: "bigint",
+                    right: "text",
+                }
+            ),
+            "unexpected ON error: {on_err:?}"
+        );
+        let using_err = try_plan("SELECT * FROM typed_num JOIN typed_using_txt USING (n)")
+            .expect_err("INT vs TEXT USING join must fail");
+        assert!(
+            matches!(
+                using_err,
+                crate::error::SqlError::UndefinedOperator {
+                    op: "=",
+                    left: "bigint",
+                    right: "text",
+                }
+            ),
+            "unexpected USING error: {using_err:?}"
+        );
     }
 }

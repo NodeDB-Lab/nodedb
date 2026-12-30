@@ -174,14 +174,13 @@ pub enum EqCoercedBucket {
 }
 
 /// The number a value denotes for coerced comparison: an integer, a float,
-/// a decimal, or a string that parses as a number. A bool has no numeric
-/// reading here. `None` for anything else.
+/// or a decimal. Strings and bools have no numeric reading here so `1` and
+/// `'1'` never compare equal. `None` for anything else.
 pub(super) fn numeric_reading(v: &Value) -> Option<Numeric> {
     match v {
         Value::Integer(i) => Some(Numeric::Int(i128::from(*i))),
         Value::Float(f) => Some(Numeric::Float(*f)),
         Value::Decimal(d) => Some(decimal_reading(d)),
-        Value::String(s) => parse_numeric_str(s),
         _ => None,
     }
 }
@@ -281,10 +280,10 @@ mod tests {
 
     #[test]
     fn eq_coerced_string_number() {
-        assert!(Value::String("5".into()).eq_coerced(&Value::Integer(5)));
-        assert!(Value::Integer(5).eq_coerced(&Value::String("5".into())));
-        assert!(Value::String("2.78".into()).eq_coerced(&Value::Float(2.78)));
-        assert!(Value::Float(2.78).eq_coerced(&Value::String("2.78".into())));
+        assert!(!Value::String("5".into()).eq_coerced(&Value::Integer(5)));
+        assert!(!Value::Integer(5).eq_coerced(&Value::String("5".into())));
+        assert!(!Value::String("2.78".into()).eq_coerced(&Value::Float(2.78)));
+        assert!(!Value::Float(2.78).eq_coerced(&Value::String("2.78".into())));
         assert!(!Value::String("abc".into()).eq_coerced(&Value::Integer(5)));
         assert!(!Value::Integer(5).eq_coerced(&Value::String("abc".into())));
     }
@@ -296,14 +295,11 @@ mod tests {
     fn equal_values_share_a_bucket() {
         let dec = |s: &str| Value::Decimal(rust_decimal::Decimal::from_str_exact(s).expect("dec"));
         let equal_pairs = [
-            (Value::Integer(1), Value::String("1".into())),
-            (Value::Integer(1), Value::String("1.0".into())),
             (Value::Integer(1), Value::Float(1.0)),
             (Value::Integer(1), dec("1.00")),
             (dec("2.5"), Value::Float(2.5)),
-            (dec("2.50"), Value::String("2.5".into())),
             (Value::Float(0.0), Value::Float(-0.0)),
-            (Value::Float(f64::NAN), Value::String("NaN".into())),
+            (Value::Float(f64::NAN), Value::Float(f64::NAN)),
             (Value::String("abc".into()), Value::String("abc".into())),
             (Value::Bool(true), Value::Bool(true)),
         ];
@@ -327,10 +323,14 @@ mod tests {
             Value::Bool(true).eq_coerced_bucket(),
             Value::String("true".into()).eq_coerced_bucket()
         );
-        // Same bucket, different text: the confirming `eq_coerced` refuses.
+        assert_ne!(
+            Value::Integer(1).eq_coerced_bucket(),
+            Value::String("1".into()).eq_coerced_bucket()
+        );
+        // Different text stays in different text buckets.
         let a = Value::String("1.0".into());
         let b = Value::String("1".into());
-        assert_eq!(a.eq_coerced_bucket(), b.eq_coerced_bucket());
+        assert_ne!(a.eq_coerced_bucket(), b.eq_coerced_bucket());
         assert!(!a.eq_coerced(&b));
     }
 
@@ -366,12 +366,20 @@ mod tests {
             Ordering::Greater
         );
         assert_eq!(
-            Value::String("90".into()).cmp_coerced(&Value::Integer(80)),
-            Ordering::Greater
+            Value::Integer(1).sql_order(&Value::Float(1.0)),
+            Some(Ordering::Equal)
         );
         assert_eq!(
-            Value::Float(2.78).cmp_coerced(&Value::String("2.78".into())),
-            Ordering::Equal
+            Value::Integer(1).sql_order(&Value::Decimal("1.0".parse().expect("decimal"))),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            Value::String("90".into()).sql_order(&Value::Integer(80)),
+            None
+        );
+        assert_eq!(
+            Value::Float(2.78).sql_order(&Value::String("2.78".into())),
+            None
         );
     }
 
@@ -417,7 +425,9 @@ mod tests {
         let one = Value::String("1".into());
         assert_eq!(one_point_zero.sql_order(&one), Some(Ordering::Greater));
         assert!(!one_point_zero.eq_coerced(&one));
-        assert_eq!(ten.sql_order(&Value::Integer(9)), Some(Ordering::Greater));
+        assert_eq!(ten.sql_order(&Value::Integer(9)), None);
+        assert!(!one.eq_coerced(&Value::Integer(1)));
+        assert!(!one.eq_coerced(&Value::Float(1.0)));
     }
 
     /// A bool compares only with a bool. Text that reads as no number is
@@ -470,8 +480,8 @@ mod tests {
         );
         assert_eq!(ints(&[]).sql_order(&ints(&[])), Some(Ordering::Equal));
         let text = Value::Array(vec![Value::String("1".into()), Value::String("2".into())]);
-        assert!(text.eq_coerced(&ints(&[1, 2])));
-        assert_eq!(text.eq_coerced_bucket(), ints(&[1, 2]).eq_coerced_bucket());
+        assert!(!text.eq_coerced(&ints(&[1, 2])));
+        assert_ne!(text.eq_coerced_bucket(), ints(&[1, 2]).eq_coerced_bucket());
         assert_eq!(
             ints(&[1, 2]).eq_coerced_bucket(),
             ints(&[1, 2]).eq_coerced_bucket()
@@ -601,10 +611,7 @@ mod tests {
             nan.sql_order(&Value::Float(f64::NAN)),
             Some(Ordering::Equal)
         );
-        assert_eq!(
-            nan.sql_order(&Value::String("NaN".into())),
-            Some(Ordering::Equal)
-        );
+        assert_eq!(nan.sql_order(&Value::String("NaN".into())), None);
         assert!(nan.eq_coerced(&Value::Float(f64::NAN)));
         assert!(!nan.eq_coerced(&Value::Float(1.0)));
         let mut values = [
@@ -631,8 +638,8 @@ mod tests {
         assert_eq!(high.cmp_coerced(&low), Ordering::Greater);
         assert!(!low.eq_coerced(&high));
         let high_text = Value::String("12345678901234567.02".into());
-        assert_eq!(low.sql_order(&high_text), Some(Ordering::Less));
-        assert!(high.eq_coerced(&high_text));
+        assert_eq!(low.sql_order(&high_text), None);
+        assert!(!high.eq_coerced(&high_text));
         assert!(!low.eq_coerced(&high_text));
         let half = Value::Decimal(dec("9007199254740993.5"));
         assert_eq!(
