@@ -7,6 +7,26 @@ NodeDB uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.7.3] - 2026-12-30
+
+Reliability, performance, SQL correctness, and client transaction release.
+
+### Added
+
+- **Indexed document range scans and `ORDER BY ... LIMIT`:** range filters (`<`, `<=`, `>`, `>=`, `BETWEEN`) and ascending or descending `ORDER BY ... LIMIT` queries on indexed document columns now stream directly from the secondary index in true numeric, decimal, boolean, or text order and stop as soon as the requested limit is reached. Existing stores upgrade their secondary indexes in place on startup while preserving bitemporal history.
+- **Shared transactions across server and embedded clients:** the shared Rust client interface now supports atomic multi-statement transactions with automatic rollback on drop, uniform detection of retryable serialization conflicts (`40001`), and a built-in conflict retry helper with jittered backoff.
+- **Nested CTEs and `LATERAL` `FETCH FIRST` support:** nested `WITH` clauses and standard SQL `FETCH FIRST` / `FETCH NEXT` row bounds inside `LATERAL` subqueries now work consistently with `LIMIT`.
+
+### Fixed
+
+- **Transactions and cluster reliability:** resolved a cross-shard commit deadlock under concurrent mixed transactions; eliminated quadratic slowdown on multi-row inserts into collections with `UNIQUE` indexes inside a transaction; fixed concurrent native document writes returning spurious missing-count errors; separated the default cluster bootstrap listener port from the failure-detector port so `[cluster]` configs start cleanly without extra port overrides; and lowered native client latency by eliminating Nagle delays and keeping connections reusable after clean conflict aborts.
+- **Vector search and full-text search:** stopped primary-key-filtered vector queries and deletes from returning or removing rows with `NULL` vectors; returned SQL `NULL` instead of `NaN` for distances on `NULL`-vector rows; preserved the vector column and nearest-neighbor ranking when combining `text_match` with `engine='vector'`; fixed stemmed fuzzy full-text search matching; and wired full-text search indexing on vector-primary collections.
+- **SQL, joins, and PostgreSQL compatibility:** rejected unsupported `SELECT TOP`, `SELECT INTO`, `TABLESAMPLE`, and duplicate column declarations instead of silently ignoring them; stopped matching numbers against text strings in schemaless comparisons and refused `INT = TEXT` equi-joins on strict collections with `42883`; fixed non-superuser `JOIN` queries inside transactions; sent column descriptions before rows on parameterized `GRAPH ALGO` queries; fixed scalar subqueries in `WHERE`, `HAVING`, and `LATERAL`, PostgreSQL interval formatting, quoted column names with `SERIAL`, and type coercion in `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`, and `CASE`.
+- **Security, governance, and recovery:** enforced two-party approvals and strict syntax checks across admin commands and API key scopes; fixed CRDT rollback isolation, backup/restore edge cases, and atomic error recovery.
+- **Release packaging:** pinned crates.io publishing to a single validated release tag commit with a post-publish registry build check so published crates stay consistent.
+
+---
+
 ## [0.7.2] - 2026-12-21
 
 Feature, performance, security, and reliability release.
