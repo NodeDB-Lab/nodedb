@@ -53,3 +53,67 @@ fn builtin_function_evaluates_and_unknown_function_errors() {
         Err(ConstEvalError::UndefinedFunction(name)) if name == "no_such_udf_652"
     ));
 }
+
+#[test]
+fn decimal_literals_and_arithmetic_preserve_precision() {
+    use nodedb_types::Value;
+    use rust_decimal::Decimal;
+
+    let dec = |s: &str| Value::Decimal(Decimal::from_str_exact(s).expect("decimal"));
+
+    assert_eq!(
+        eval_ops::parse_numeric_literal("123456789012345678.95"),
+        Some(dec("123456789012345678.95"))
+    );
+    assert_eq!(
+        eval_ops::parse_numeric_literal("-123456789012345678.95"),
+        Some(dec("-123456789012345678.95"))
+    );
+    assert_eq!(
+        eval_ops::parse_numeric_literal("+123456789012345678.95"),
+        Some(dec("123456789012345678.95"))
+    );
+    assert_eq!(
+        eval_ops::parse_numeric_literal("1.5e2"),
+        Some(Value::Float(150.0))
+    );
+    assert_eq!(eval_ops::parse_numeric_literal("inf"), None);
+    assert_eq!(eval_ops::parse_numeric_literal("NaN"), None);
+
+    assert_eq!(
+        try_eval_constant("123456789012345678.95 + 1"),
+        Ok(Some(dec("123456789012345679.95")))
+    );
+    assert_eq!(
+        try_eval_constant("123456789012345678.90 + 0.05"),
+        Ok(Some(dec("123456789012345678.95")))
+    );
+    assert_eq!(
+        try_eval_constant("-123456789012345678.95"),
+        Ok(Some(dec("-123456789012345678.95")))
+    );
+    assert_eq!(
+        try_eval_constant("-(-123456789012345678.95)"),
+        Ok(Some(dec("123456789012345678.95")))
+    );
+    assert_eq!(
+        try_eval_constant("123456789012345678.95 = 123456789012345678.94"),
+        Ok(Some(Value::Bool(false)))
+    );
+    assert_eq!(
+        try_eval_constant("123456789012345678.95 > 123456789012345678.94"),
+        Ok(Some(Value::Bool(true)))
+    );
+    assert_eq!(
+        try_eval_constant("1e2 + 0.5"),
+        Ok(Some(Value::Float(100.5)))
+    );
+    assert_eq!(
+        try_eval_constant("1e1 / 0e0"),
+        Err(ConstEvalError::DivisionByZero)
+    );
+    assert_eq!(
+        try_eval_constant("10.5 % 0"),
+        Err(ConstEvalError::DivisionByZero)
+    );
+}

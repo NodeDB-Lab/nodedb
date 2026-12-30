@@ -12,6 +12,10 @@
 use std::collections::HashMap;
 
 use nodedb_query::{Edge, EvalError, Truth};
+use rust_decimal::prelude::ToPrimitive;
+
+#[path = "eval_ops.rs"]
+mod eval_ops;
 
 use crate::control::state::SharedState;
 use crate::types::{DatabaseId, TenantId};
@@ -79,6 +83,7 @@ pub async fn evaluate_condition(
         Some(nodedb_types::Value::Bool(b)) => Truth::from_bool(b),
         Some(nodedb_types::Value::Null) => Truth::Unknown,
         Some(nodedb_types::Value::Integer(i)) => Truth::from_bool(i != 0),
+        Some(nodedb_types::Value::Decimal(d)) => Truth::from_bool(!d.is_zero()),
         Some(nodedb_types::Value::Float(f)) => Truth::from_bool(f != 0.0),
         Some(_) => Truth::False,
         None => {
@@ -106,6 +111,11 @@ pub async fn evaluate_int(
     let ctx = Some((state, database_id, tenant_id));
     match try_eval_constant_with_ctx(sql, ctx, &HashMap::new(), 0)? {
         Some(nodedb_types::Value::Integer(i)) => Ok(i),
+        Some(nodedb_types::Value::Decimal(d)) => {
+            d.trunc().to_i64().ok_or_else(|| crate::Error::PlanError {
+                detail: format!("could not evaluate '{sql}' as integer"),
+            })
+        }
         Some(nodedb_types::Value::Float(f)) => Ok(f as i64),
         _ => Err(crate::Error::PlanError {
             detail: format!("could not evaluate '{sql}' as integer"),
@@ -136,8 +146,8 @@ pub async fn evaluate_to_value(
     if let Ok(n) = trimmed.parse::<i64>() {
         return Ok(nodedb_types::Value::Integer(n));
     }
-    if let Ok(n) = trimmed.parse::<f64>() {
-        return Ok(nodedb_types::Value::Float(n));
+    if let Some(val) = eval_ops::parse_numeric_literal(trimmed) {
+        return Ok(val);
     }
     if let Some(literal) = parse_single_quoted_literal(trimmed) {
         return Ok(nodedb_types::Value::String(literal));
@@ -234,15 +244,7 @@ fn eval_expr(
     match expr {
         Expr::Identifier(ident) => Ok(params.get(&ident.value.to_ascii_lowercase()).cloned()),
         Expr::Value(v) => Ok(match &v.value {
-            Value::Number(n, _) => {
-                if let Ok(i) = n.parse::<i64>() {
-                    Some(nodedb_types::Value::Integer(i))
-                } else if let Ok(f) = n.parse::<f64>() {
-                    Some(nodedb_types::Value::Float(f))
-                } else {
-                    None
-                }
-            }
+            Value::Number(n, _) => eval_ops::parse_numeric_literal(n),
             Value::SingleQuotedString(s) => Some(nodedb_types::Value::String(s.clone())),
             Value::Boolean(b) => Some(nodedb_types::Value::Bool(*b)),
             Value::Null => Some(nodedb_types::Value::Null),
@@ -252,10 +254,22 @@ fn eval_expr(
             op: UnaryOperator::Minus,
             expr: inner,
         } => Ok(match eval_expr(inner, ctx, params, depth)? {
-            Some(nodedb_types::Value::Integer(i)) => Some(nodedb_types::Value::Integer(-i)),
+            Some(nodedb_types::Value::Integer(i)) => i
+                .checked_neg()
+                .map(nodedb_types::Value::Integer)
+                .or_else(|| {
+                    Some(nodedb_types::Value::Decimal(-rust_decimal::Decimal::from(
+                        i,
+                    )))
+                }),
+            Some(nodedb_types::Value::Decimal(d)) => Some(nodedb_types::Value::Decimal(-d)),
             Some(nodedb_types::Value::Float(f)) => Some(nodedb_types::Value::Float(-f)),
             _ => None,
         }),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr: inner,
+        } => eval_expr(inner, ctx, params, depth),
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr: inner,
@@ -277,7 +291,7 @@ fn eval_expr(
             ) {
                 // The planner's folder knows the operators this walk does
                 // not, such as an instant plus an interval.
-                (Some(l), Some(r)) => match eval_binary_op(&l, op, &r)? {
+                (Some(l), Some(r)) => match eval_ops::eval_binary_op(&l, op, &r)? {
                     Some(value) => Ok(Some(value)),
                     None => Ok(planner_constant(expr, ctx).ok()),
                 },
@@ -398,162 +412,6 @@ fn eval_function_call(
         .zip(arg_vals)
         .collect();
     try_eval_constant_with_ctx(body, ctx, &inner_params, depth + 1)
-}
-
-fn eval_binary_op(
-    l: &nodedb_types::Value,
-    op: &sqlparser::ast::BinaryOperator,
-    r: &nodedb_types::Value,
-) -> Result<Option<nodedb_types::Value>, ConstEvalError> {
-    use nodedb_types::Value;
-    use sqlparser::ast::BinaryOperator::*;
-
-    if matches!(op, And | Or) {
-        let (Some(lt), Some(rt)) = (Truth::from_value(l), Truth::from_value(r)) else {
-            return Ok(None);
-        };
-        let truth = if matches!(op, And) {
-            lt.and(rt)
-        } else {
-            lt.or(rt)
-        };
-        return Ok(Some(truth.to_value()));
-    }
-
-    if (l.is_null() || r.is_null()) && matches!(op, Gt | GtEq | Lt | LtEq | Eq | NotEq) {
-        return Ok(Some(Value::Null));
-    }
-
-    match (l, r) {
-        (Value::Integer(a), Value::Integer(b)) => match op {
-            Plus => Ok(a.checked_add(*b).map(Value::Integer)),
-            Minus => Ok(a.checked_sub(*b).map(Value::Integer)),
-            Multiply => Ok(a.checked_mul(*b).map(Value::Integer)),
-            Divide if *b != 0 => Ok(a.checked_div(*b).map(Value::Integer)),
-            Divide => Err(ConstEvalError::DivisionByZero),
-            Modulo if *b != 0 => Ok(a.checked_rem(*b).map(Value::Integer)),
-            Modulo => Err(ConstEvalError::DivisionByZero),
-            Gt => Ok(Some(Value::Bool(a > b))),
-            GtEq => Ok(Some(Value::Bool(a >= b))),
-            Lt => Ok(Some(Value::Bool(a < b))),
-            LtEq => Ok(Some(Value::Bool(a <= b))),
-            Eq => Ok(Some(Value::Bool(a == b))),
-            NotEq => Ok(Some(Value::Bool(a != b))),
-            _ => Ok(None),
-        },
-        (Value::Float(a), Value::Float(b)) => match op {
-            Plus => Ok(Some(Value::Float(a + b))),
-            Minus => Ok(Some(Value::Float(a - b))),
-            Multiply => Ok(Some(Value::Float(a * b))),
-            // Non-finite divisor (NaN/Infinity) is unsupported input, not a
-            // zero-divisor — keeps folding to `None` as before.
-            Divide if !b.is_finite() => Ok(None),
-            Divide if *b == 0.0 => Err(ConstEvalError::DivisionByZero),
-            Divide => {
-                let result = a / b;
-                if result.is_finite() {
-                    Ok(Some(Value::Float(result)))
-                } else {
-                    Ok(None)
-                }
-            }
-            Gt => Ok(Some(Value::Bool(a > b))),
-            GtEq => Ok(Some(Value::Bool(a >= b))),
-            Lt => Ok(Some(Value::Bool(a < b))),
-            LtEq => Ok(Some(Value::Bool(a <= b))),
-            Eq => Ok(Some(Value::Bool(a == b))),
-            NotEq => Ok(Some(Value::Bool(a != b))),
-            _ => Ok(None),
-        },
-        (Value::Integer(a), Value::Float(b)) => {
-            eval_binary_op(&Value::Float(*a as f64), op, &Value::Float(*b))
-        }
-        (Value::Float(a), Value::Integer(b)) => {
-            eval_binary_op(&Value::Float(*a), op, &Value::Float(*b as f64))
-        }
-        (Value::Bool(a), Value::Bool(b)) => Ok(match op {
-            And => Some(Value::Bool(*a && *b)),
-            Or => Some(Value::Bool(*a || *b)),
-            Eq => Some(Value::Bool(a == b)),
-            NotEq => Some(Value::Bool(a != b)),
-            _ => None,
-        }),
-        (Value::String(a), Value::String(b)) => Ok(match op {
-            StringConcat => Some(Value::String(format!("{a}{b}"))),
-            Eq => Some(Value::Bool(a == b)),
-            NotEq => Some(Value::Bool(a != b)),
-            _ => None,
-        }),
-        (Value::DateTime(dt), Value::Integer(m)) => Ok(match op {
-            Plus => dt
-                .micros
-                .checked_add(*m)
-                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))),
-            Minus => dt
-                .micros
-                .checked_sub(*m)
-                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))),
-            _ => None,
-        }),
-        (Value::NaiveDateTime(dt), Value::Integer(m)) => {
-            Ok(match op {
-                Plus => dt.micros.checked_add(*m).map(|r| {
-                    Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))
-                }),
-                Minus => dt.micros.checked_sub(*m).map(|r| {
-                    Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))
-                }),
-                _ => None,
-            })
-        }
-        (Value::DateTime(dt), Value::Duration(d)) => Ok(match op {
-            Plus => dt
-                .micros
-                .checked_add(d.micros)
-                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))),
-            Minus => dt
-                .micros
-                .checked_sub(d.micros)
-                .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))),
-            _ => None,
-        }),
-        (Value::NaiveDateTime(dt), Value::Duration(d)) => {
-            Ok(match op {
-                Plus => dt.micros.checked_add(d.micros).map(|r| {
-                    Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))
-                }),
-                Minus => dt.micros.checked_sub(d.micros).map(|r| {
-                    Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r))
-                }),
-                _ => None,
-            })
-        }
-        (Value::Integer(m), Value::DateTime(dt)) if matches!(op, Plus) => Ok(dt
-            .micros
-            .checked_add(*m)
-            .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))),
-        (Value::Integer(m), Value::NaiveDateTime(dt)) if matches!(op, Plus) => Ok(dt
-            .micros
-            .checked_add(*m)
-            .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))),
-        (Value::Duration(d), Value::DateTime(dt)) if matches!(op, Plus) => Ok(dt
-            .micros
-            .checked_add(d.micros)
-            .map(|r| Value::DateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))),
-        (Value::Duration(d), Value::NaiveDateTime(dt)) if matches!(op, Plus) => Ok(dt
-            .micros
-            .checked_add(d.micros)
-            .map(|r| Value::NaiveDateTime(nodedb_types::datetime::NdbDateTime::from_micros(r)))),
-        (Value::DateTime(a), Value::DateTime(b))
-        | (Value::NaiveDateTime(a), Value::NaiveDateTime(b))
-            if matches!(op, Minus) =>
-        {
-            Ok(a.micros
-                .checked_sub(b.micros)
-                .map(|d| Value::Duration(nodedb_types::NdbDuration::from_micros(d))))
-        }
-        _ => Ok(None),
-    }
 }
 
 #[cfg(test)]

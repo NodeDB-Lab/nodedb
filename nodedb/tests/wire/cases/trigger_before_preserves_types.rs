@@ -105,3 +105,76 @@ async fn before_trigger_preserves_types_strict() {
     let server = TestServer::start().await;
     check_before_trigger_preserves_types(&server, "document_strict", "tr_bef_st").await;
 }
+
+async fn check_before_trigger_decimal_arithmetic(server: &TestServer, engine: &str, prefix: &str) {
+    let table = format!("{prefix}_dec");
+    run(
+        server,
+        &[
+            &format!(
+                "CREATE COLLECTION {table} (id INT PRIMARY KEY, amount DECIMAL(28,2), tag TEXT) \
+                 WITH (engine='{engine}')"
+            ),
+            &format!(
+                "CREATE TRIGGER {prefix}_lit BEFORE INSERT ON {table} FOR EACH ROW \
+                 BEGIN IF NEW.id = 1 THEN NEW.amount := 123456789012345678.95; END IF; END"
+            ),
+            &format!(
+                "CREATE TRIGGER {prefix}_add1 BEFORE INSERT ON {table} FOR EACH ROW \
+                 BEGIN IF NEW.id = 2 THEN NEW.amount := NEW.amount + 1; END IF; END"
+            ),
+            &format!(
+                "CREATE TRIGGER {prefix}_add05 BEFORE INSERT ON {table} FOR EACH ROW \
+                 BEGIN IF NEW.id = 3 THEN NEW.amount := NEW.amount + 0.05; END IF; END"
+            ),
+            &format!(
+                "CREATE TRIGGER {prefix}_neg BEFORE INSERT ON {table} FOR EACH ROW \
+                 BEGIN IF NEW.id = 4 THEN NEW.amount := -NEW.amount; END IF; END"
+            ),
+            &format!(
+                "CREATE TRIGGER {prefix}_cmp BEFORE INSERT ON {table} FOR EACH ROW \
+                 BEGIN IF NEW.id = 5 THEN \
+                 IF NEW.amount = 123456789012345678.94 THEN NEW.tag := 'rounded'; \
+                 ELSE NEW.tag := 'exact'; END IF; END IF; END"
+            ),
+            &format!(
+                "INSERT INTO {table} (id, amount, tag) VALUES \
+                 (1, 0.00, 'lit'), \
+                 (2, 123456789012345678.95, 'add1'), \
+                 (3, 123456789012345678.90, 'add05'), \
+                 (4, 123456789012345678.95, 'neg'), \
+                 (5, 123456789012345678.95, 'init')"
+            ),
+            &format!(
+                "CREATE PROCEDURE {prefix}_proc() AS BEGIN \
+                 DECLARE v DECIMAL := 123456789012345678.90; \
+                 v := v + 0.05; \
+                 INSERT INTO {table} (id, amount, tag) VALUES (6, v, 'proc'); END"
+            ),
+            &format!("CALL {prefix}_proc()"),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        server
+            .query_rows(&format!("SELECT id, amount, tag FROM {table} ORDER BY id"))
+            .await
+            .expect("select exact trigger and procedure decimals"),
+        [
+            ["1", "123456789012345678.95", "lit"],
+            ["2", "123456789012345679.95", "add1"],
+            ["3", "123456789012345678.95", "add05"],
+            ["4", "-123456789012345678.95", "neg"],
+            ["5", "123456789012345678.95", "exact"],
+            ["6", "123456789012345678.95", "proc"],
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn before_trigger_and_procedure_decimal_assignments_stay_exact() {
+    let server = TestServer::start().await;
+    check_before_trigger_decimal_arithmetic(&server, "document_strict", "tr_dec_st").await;
+    check_before_trigger_decimal_arithmetic(&server, "document_schemaless", "tr_dec_sl").await;
+}
