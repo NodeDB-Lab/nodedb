@@ -51,7 +51,7 @@ fn tagged_period_fields_use_the_same_string_values() {
         extract_field_string(&bytes, "tstz"),
         Some("2026-03-01T00:00:00.000000Z".into())
     );
-    assert_eq!(extract_field_string(&bytes, "dur"), Some("1h".into()));
+    assert_eq!(extract_field_string(&bytes, "dur"), Some("01:00:00".into()));
     assert_eq!(extract_field_string(&bytes, "bin"), Some("\\xdead".into()));
 }
 

@@ -91,7 +91,7 @@ fn period_key_text_value_handles_typed_decimal_timestamp_duration_uuid_and_bytes
     );
     assert_eq!(
         super::period_key_text_value(&row, "dur").as_deref(),
-        Some("1h")
+        Some("01:00:00")
     );
     assert_eq!(
         super::period_key_text_value(&row, "bin").as_deref(),

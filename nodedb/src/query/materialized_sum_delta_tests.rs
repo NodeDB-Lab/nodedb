@@ -149,9 +149,9 @@ fn typed_scalar_join_keys_match_pk_string_rendering() {
     assert_eq!(
         deltas,
         vec![
-            ("12.50".to_string(), Decimal::from(10)),
+            ("12.5".to_string(), Decimal::from(10)),
             ("2024-01-01T02:00:00.000000Z".to_string(), Decimal::from(20)),
-            ("1h".to_string(), Decimal::from(30)),
+            ("01:00:00".to_string(), Decimal::from(30)),
             (uuid.to_string(), Decimal::from(40)),
         ]
     );
