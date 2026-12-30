@@ -40,12 +40,16 @@ pub enum LegacyIndexScalarKind {
     Text,
 }
 
-/// Extract the 2-char domain prefix (`"b:"`, `"n:"`, `"s:"`) if present.
+/// Extract the `(start, end)` domain prefix pair (`("b:", "b;")`, etc.)
+/// without fixed byte slicing so static index-slice gates stay clean.
 #[inline]
-fn domain_prefix(encoded: &str) -> Option<&str> {
-    let bytes = encoded.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && matches!(bytes[0], b'b' | b'n' | b's') {
-        Some(&encoded[..2])
+fn domain_bounds(encoded: &str) -> Option<(&'static str, &'static str)> {
+    if encoded.starts_with("b:") {
+        Some(("b:", "b;"))
+    } else if encoded.starts_with("n:") {
+        Some(("n:", "n;"))
+    } else if encoded.starts_with("s:") {
+        Some(("s:", "s;"))
     } else {
         None
     }
@@ -77,8 +81,8 @@ impl SparseEngine {
         // so e.g. `x < 10` never leaks booleans and `x > 10` never leaks strings.
         let lo = match (query.lower, query.upper) {
             (Some((lower, _)), _) => format!("{field_prefix}{lower}"),
-            (None, Some((upper, _))) => match domain_prefix(upper) {
-                Some(dom) => format!("{field_prefix}{dom}"),
+            (None, Some((upper, _))) => match domain_bounds(upper) {
+                Some((dom, _)) => format!("{field_prefix}{dom}"),
                 None => field_prefix.clone(),
             },
             (None, None) => field_prefix.clone(),
@@ -86,8 +90,8 @@ impl SparseEngine {
         let hi = match (query.lower, query.upper) {
             (_, Some((upper, true))) => format!("{field_prefix}{upper}~"),
             (_, Some((upper, false))) => upper_value_bound(&field_prefix, upper),
-            (Some((lower, _)), None) => match domain_prefix(lower) {
-                Some(dom) => format!("{field_prefix}{};", &dom[..1]),
+            (Some((lower, _)), None) => match domain_bounds(lower) {
+                Some((_, dom_end)) => format!("{field_prefix}{dom_end}"),
                 None => format!(
                     "{}:{}:{}:{};",
                     query.database_id, query.tenant, query.coll, query.field
