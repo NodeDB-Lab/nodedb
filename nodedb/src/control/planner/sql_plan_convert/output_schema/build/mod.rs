@@ -10,5 +10,6 @@ mod schema;
 mod set_operation;
 mod tail_star;
 mod whole_row;
+mod window;
 
 pub use schema::build_output_schema;

@@ -272,6 +272,20 @@ fn infer_projection(
     infer_body(&cte_catalog, &query.body, functions, temporal)
 }
 
+/// The columns `body` returns, in order, with the types the plan knows.
+/// `None` when the list is open or not readable from the text.
+pub(crate) fn listed_columns(
+    catalog: &dyn SqlCatalog,
+    body: &SetExpr,
+    functions: &FunctionRegistry,
+    temporal: TemporalScope,
+) -> Option<Vec<ColumnInfo>> {
+    match infer_body(catalog, body, functions, temporal) {
+        Ok((columns, false)) => Some(columns.into_iter().map(|c| c.info).collect()),
+        Ok((_, true)) | Err(_) => None,
+    }
+}
+
 fn infer_body(
     catalog: &dyn SqlCatalog,
     body: &SetExpr,

@@ -163,6 +163,15 @@ impl CoreLoop {
             return self.kv_sync_envelope_response(task, result_keys, result_entries);
         }
 
+        // A sort key reads the stored row. A computed entry can take the name of
+        // a stored column, so the sort runs before the entries are written.
+        if !sort_keys.is_empty()
+            && let Err(e) =
+                super::super::sort_utils::sort_msgpack_rows(&mut result_entries, sort_keys, &crs)
+        {
+            return self.response_error(task, e);
+        }
+
         result_entries = match self.apply_kv_projection_and_computed(
             task,
             result_entries,
@@ -175,13 +184,6 @@ impl CoreLoop {
 
         if deadline.expired_now() {
             return self.response_error(task, ErrorCode::DeadlineExceeded);
-        }
-
-        if !sort_keys.is_empty()
-            && let Err(e) =
-                super::super::sort_utils::sort_msgpack_rows(&mut result_entries, sort_keys, &crs)
-        {
-            return self.response_error(task, e);
         }
 
         // The one row cut, after every stage that picks or orders rows. The

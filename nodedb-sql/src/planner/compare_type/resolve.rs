@@ -363,6 +363,36 @@ fn resolve_pair_with_pk(
     }
 }
 
+/// `instant + interval` and `instant - interval`, in either order, with the
+/// interval operand cast to its type. The type of a column is known here and
+/// not where the result column is announced, and the cast names it there.
+pub(crate) fn mark_interval_operand(
+    left: SqlExpr,
+    op: BinaryOp,
+    right: SqlExpr,
+    scope: &ColumnScope<'_>,
+) -> (SqlExpr, SqlExpr) {
+    if !matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+        return (left, right);
+    }
+    let class = |expr: &SqlExpr| match operand_type(expr, scope) {
+        OperandType::Typed(pg) => Some(pg.class),
+        OperandType::Untyped | OperandType::Unknown => None,
+    };
+    let mark = |expr: SqlExpr| match expr {
+        SqlExpr::Column { .. } => SqlExpr::Cast {
+            expr: Box::new(expr),
+            to_type: "DURATION".into(),
+        },
+        other => other,
+    };
+    match (class(&left), class(&right)) {
+        (Some(CompareClass::Instant), Some(CompareClass::Interval)) => (left, mark(right)),
+        (Some(CompareClass::Interval), Some(CompareClass::Instant)) => (mark(left), right),
+        _ => (left, right),
+    }
+}
+
 /// Refuse `number + interval` and `number - interval`, in either order: no
 /// such operator exists. A number of epoch units has no unit the interval
 /// can convert to.
@@ -390,7 +420,7 @@ pub(crate) fn refuse_number_with_interval(
     Ok(())
 }
 
-fn undefined(op: &'static str, left: PgType, right: PgType) -> SqlError {
+pub(super) fn undefined(op: &'static str, left: PgType, right: PgType) -> SqlError {
     SqlError::UndefinedOperator {
         op,
         left: left.name,

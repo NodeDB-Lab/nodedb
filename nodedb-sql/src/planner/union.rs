@@ -35,6 +35,14 @@ pub fn plan_set_operation(
         right,
         quantifier,
     } = set;
+    crate::planner::compare_type::refuse_unlike_branches(
+        &op.to_string(),
+        left,
+        right,
+        catalog,
+        functions,
+        temporal,
+    )?;
     let left_plan = plan_set_expr(left, catalog, functions, temporal, statement_output)?;
     let right_plan = plan_set_expr(right, catalog, functions, temporal, statement_output)?;
 

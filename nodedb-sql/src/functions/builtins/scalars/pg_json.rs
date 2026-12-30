@@ -57,6 +57,15 @@ pub(super) fn pg_json_functions() -> Vec<FunctionMeta> {
             arg_types::PG_JSON_BOOL_2_ARGS,
         ),
         m(
+            "pg_json_concat",
+            Scalar,
+            2,
+            2,
+            no_trigger(),
+            Some(ColumnType::Json),
+            arg_types::PG_JSON_2_ARGS,
+        ),
+        m(
             "pg_json_contained_by",
             Scalar,
             2,

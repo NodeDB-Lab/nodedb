@@ -92,6 +92,14 @@ pub(super) fn try_plan_equi_subquery(args: EquiSubquery<'_>) -> Result<SubqueryJ
         temporal,
     } = args;
     let op = if negated { BinaryOp::Ne } else { BinaryOp::Eq };
+    // `NOT IN` negates the `=` operator. `<> ALL` runs the `<>` operator.
+    let symbol = match (negated, form) {
+        (true, SubqueryForm::In) | (false, _) => "=",
+        (true, _) => "<>",
+    };
+    crate::planner::compare_type::refuse_unlike_subquery(
+        symbol, outer_expr, subquery, outer, catalog, functions, temporal,
+    )?;
 
     if let Some((outer_col, outer_qualifier)) = outer_operand(outer_expr, outer)? {
         let outer_field =

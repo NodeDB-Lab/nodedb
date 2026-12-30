@@ -238,6 +238,8 @@ fn datetime_arith(left: &Value, op: BinaryOp, right: &Value) -> Option<Result<Va
                 .map(|r| Value::NaiveDateTime(NdbDateTime::from_micros(r))),
         ),
         (Value::DateTime(a), BinaryOp::Sub, Value::DateTime(b))
+        | (Value::DateTime(a), BinaryOp::Sub, Value::NaiveDateTime(b))
+        | (Value::NaiveDateTime(a), BinaryOp::Sub, Value::DateTime(b))
         | (Value::NaiveDateTime(a), BinaryOp::Sub, Value::NaiveDateTime(b)) => Some(
             a.micros
                 .checked_sub(b.micros)

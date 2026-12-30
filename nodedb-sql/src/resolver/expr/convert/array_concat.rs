@@ -17,7 +17,8 @@ use crate::types::{BinaryOp, SqlDataType, SqlExpr, SqlValue};
 
 /// The expression `left || right` plans to: `array_append(left, right)` or
 /// `array_prepend(left, right)` when it pairs a known array operand with a
-/// known scalar operand, else the `||` operator itself.
+/// known scalar operand, `pg_json_concat(left, right)` for two `jsonb`
+/// operands, else the `||` operator itself.
 pub(super) fn lower_concat(left: SqlExpr, right: SqlExpr, scope: &ColumnScope<'_>) -> SqlExpr {
     let left_arr = is_array_expr(&left, scope);
     let right_arr = is_array_expr(&right, scope);
@@ -35,11 +36,26 @@ pub(super) fn lower_concat(left: SqlExpr, right: SqlExpr, scope: &ColumnScope<'_
             distinct: false,
         };
     }
+    if !left_arr && !right_arr && is_json(&left, scope) && is_json(&right, scope) {
+        return SqlExpr::Function {
+            name: "pg_json_concat".into(),
+            args: vec![left, right],
+            distinct: false,
+        };
+    }
     SqlExpr::BinaryOp {
         left: Box::new(left),
         op: BinaryOp::Concat,
         right: Box::new(right),
     }
+}
+
+/// Whether `expr` is a `jsonb` value. `||` joins two of them as documents.
+fn is_json(expr: &SqlExpr, scope: &ColumnScope<'_>) -> bool {
+    matches!(
+        operand_type(expr, scope),
+        OperandType::Typed(pg) if pg.class == CompareClass::Json
+    )
 }
 
 fn is_array_raw_type(raw: &str) -> bool {

@@ -29,13 +29,14 @@ use crate::control::server::response_shape::schema::{
 use crate::control::server::response_shape::types::DdlColType;
 
 use super::super::alias_keys::key_by_alias;
-use super::super::columns::schema_from_star_sides;
+use super::super::columns::{column_types_for, schema_from_star_sides};
 use super::super::cte_types::{CatalogRef, CteTypesCatalog};
 use super::super::lateral_star::{LateralInner, lateral_star_sides};
 use super::super::returning::build_returning_schema;
 use super::aggregate::{AggregateShape, aggregate_schema, timeseries_group_schema};
 use super::constant::constant_schema;
 use super::set_operation::set_operation_schema;
+use super::window::{body_types, type_window_columns};
 
 /// Derives the planner-authoritative output schema of a compiled plan list.
 ///
@@ -73,20 +74,45 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
         SqlPlan::Scan {
             collection,
             projection,
+            window_functions,
             temporal,
             ..
         } => {
             let has_star = projection
                 .iter()
                 .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
-            super::whole_row::collection_star_for_scope(
+            let mut schema = super::whole_row::collection_star_for_scope(
                 collection,
                 projection,
                 catalog,
                 database_id,
                 temporal.system_time.is_all_versions(),
                 !has_star,
-            )?
+            )?;
+            if !window_functions.is_empty() {
+                let types = column_types_for(catalog, database_id, collection)?;
+                type_window_columns(&mut schema, projection, window_functions, types, false);
+            }
+            schema
+        }
+        SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+            collection,
+            projection,
+            window_functions,
+            ..
+        }) if !window_functions.is_empty() => {
+            let has_star = has_star(projection);
+            let mut schema = super::whole_row::collection_star_for_scope(
+                collection,
+                projection,
+                catalog,
+                database_id,
+                false,
+                !has_star,
+            )?;
+            let types = column_types_for(catalog, database_id, collection)?;
+            type_window_columns(&mut schema, projection, window_functions, types, false);
+            schema
         }
         SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
             collection,
@@ -287,7 +313,10 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
         // the body's columns. A body that keeps every field under no SELECT
         // list announces the columns a star over it announces.
         SqlPlan::Subquery {
-            input, projection, ..
+            input,
+            projection,
+            window_functions,
+            ..
         } => {
             let body = match super::whole_row::whole_row_schema(input, catalog, database_id)? {
                 Some(body) => body,
@@ -303,11 +332,18 @@ pub fn build_output_schema<C: SqlCatalog + ?Sized>(
             } else {
                 // The rows of a join body keep their table prefix.
                 let qualified = is_merged_body(input);
-                key_by_alias(
+                let types = if window_functions.is_empty() {
+                    HashMap::new()
+                } else {
+                    body_types(&body)
+                };
+                let mut schema = key_by_alias(
                     super::tail_star::tail_schema(projection, body, qualified),
                     projection,
                     qualified,
-                )
+                );
+                type_window_columns(&mut schema, projection, window_functions, types, qualified);
+                schema
             }
         }
         // No single source collection spans both outer and inner rows, so

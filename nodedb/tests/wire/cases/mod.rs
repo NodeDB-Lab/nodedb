@@ -411,6 +411,7 @@ mod object_literal_array_insert;
 mod object_literal_dml_row_level_security;
 mod object_literal_trailing_clause;
 mod oidc_catalog_provider_boot;
+mod operator_operand_types;
 mod orchestrated_returning_atomic;
 mod orchestrated_returning_paged;
 mod order_by_dual_exists;
