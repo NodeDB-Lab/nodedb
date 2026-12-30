@@ -155,3 +155,117 @@ async fn in_flight_guard_skips_replayed_txn_already_in_flight() {
         "guard must not have dispatched (no pending entry created)"
     );
 }
+
+#[tokio::test]
+async fn release_reservation_ignores_owner_of_blocked_txn() {
+    use crate::control::cluster::calvin::scheduler::lock::{LockKey, LockMode};
+    use nodedb_cluster::calvin::types::ReleaseReason;
+
+    let (mut scheduler, _dir) = build_test_scheduler(0);
+    let blocker = TxnId::new(10, 0);
+    let reservation_owner = TxnId::new(9, 1);
+    let key = LockKey::Surrogate {
+        collection: Arc::from("p"),
+        surrogate: 1,
+    };
+
+    {
+        let mut lm = scheduler
+            .lock_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            lm.acquire(
+                blocker,
+                BTreeMap::from([(key.clone(), LockMode::Exclusive)])
+            )
+            .outcome,
+            AcquireOutcome::Ready
+        );
+        assert_eq!(
+            lm.acquire(
+                reservation_owner,
+                BTreeMap::from([(key.clone(), LockMode::Exclusive)])
+            )
+            .outcome,
+            AcquireOutcome::Blocked
+        );
+    }
+
+    let mut txn = make_sequenced_txn(11, 0);
+    let owner_wire = nodedb_cluster::calvin::types::TxnIdWire {
+        epoch: reservation_owner.epoch,
+        position: reservation_owner.position,
+    };
+    txn.lock_owner = Some(owner_wire);
+    scheduler.blocked.insert(
+        reservation_owner,
+        crate::control::cluster::calvin::scheduler::driver::types::BlockedTxn {
+            txn,
+            keys: BTreeMap::from([(key.clone(), LockMode::Exclusive)]),
+            // no-determinism: test-only timestamp on synthetic BlockedTxn fixture.
+            blocked_at: Instant::now(),
+        },
+    );
+
+    // Release arrives for the reservation owner while its committed txn is blocked.
+    scheduler.release_reservation(owner_wire, ReleaseReason::Abort);
+
+    // The blocked txn must keep its wait entry so releasing `blocker` promotes it.
+    let promoted = {
+        let mut lm = scheduler
+            .lock_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        lm.release(blocker)
+    };
+    assert_eq!(promoted, vec![reservation_owner]);
+    assert!(scheduler.blocked.contains_key(&reservation_owner));
+}
+
+#[tokio::test]
+async fn release_reservation_still_releases_uncommitted_reservation() {
+    use crate::control::cluster::calvin::scheduler::lock::{LockKey, LockMode};
+    use nodedb_cluster::calvin::types::ReleaseReason;
+
+    let (mut scheduler, _dir) = build_test_scheduler(0);
+    let holder = TxnId::new(10, 0);
+    let waiter = TxnId::new(11, 0);
+    let key = LockKey::Surrogate {
+        collection: Arc::from("p"),
+        surrogate: 1,
+    };
+
+    {
+        let mut lm = scheduler
+            .lock_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            lm.acquire_shared(holder, key.clone()).outcome,
+            AcquireOutcome::Ready
+        );
+        assert_eq!(
+            lm.acquire(waiter, BTreeMap::from([(key.clone(), LockMode::Exclusive)]))
+                .outcome,
+            AcquireOutcome::Blocked
+        );
+    }
+
+    scheduler.release_reservation(
+        nodedb_cluster::calvin::types::TxnIdWire {
+            epoch: holder.epoch,
+            position: holder.position,
+        },
+        ReleaseReason::Abort,
+    );
+
+    let lm = scheduler
+        .lock_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    assert!(
+        lm.is_ready(waiter, &BTreeMap::from([(key, LockMode::Exclusive)])),
+        "waiter must be promoted when pure reservation is released"
+    );
+}

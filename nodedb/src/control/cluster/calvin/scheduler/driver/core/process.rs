@@ -118,17 +118,24 @@ impl Scheduler {
         self.dispatch_promoted(promoted);
     }
 
-    /// Release ALL shared reservations held by `owner`, promoting any waiters that
-    /// become ready — the same promotion -> dispatch path `on_txn_complete` uses.
-    ///
-    /// `reason` is carried for observability only; the release is identical for
-    /// every reason.
+    /// Release shared reservations held by `owner`, promoting ready waiters.
     pub(in crate::control::cluster::calvin::scheduler::driver::core) fn release_reservation(
         &mut self,
         owner: TxnIdWire,
         reason: ReleaseReason,
     ) {
         let txn_id: TxnId = owner.into();
+        // Ignore releases for owners of active committed txns (#781).
+        if self.blocked.contains_key(&txn_id)
+            || self.pending.values().any(|p| p.lock_owner == txn_id)
+            || self
+                .dependent_barrier
+                .values()
+                .any(|b| b.lock_owner == txn_id)
+            || self.parts.is_awaiting_lock_owner(txn_id)
+        {
+            return;
+        }
         tracing::debug!(
             vshard = self.vshard_id,
             epoch = txn_id.epoch,
@@ -195,7 +202,10 @@ impl Scheduler {
         // Release replay is already idempotent in the lock manager, so only Txn
         // needs this guard.
         if self.pending.contains_key(&txn_id)
-            || self.blocked.contains_key(&lock_owner)
+            || self
+                .blocked
+                .get(&lock_owner)
+                .is_some_and(|b| TxnId::new(b.txn.epoch, b.txn.position) == txn_id)
             || self.dependent_barrier.contains_key(&txn_id)
             || self.parts.is_awaiting(txn_id)
         {
