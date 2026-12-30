@@ -46,6 +46,7 @@ pub(super) fn empty_index_null_response(
     attach_body: bool,
     rls_filters: &[u8],
     filters: &[u8],
+    filter_bitmap: Option<&nodedb_types::SurrogateBitmap>,
 ) -> Response {
     let rls = match decode_search_filters(rls_filters, "rls") {
         Ok(f) => f,
@@ -66,6 +67,7 @@ pub(super) fn empty_index_null_response(
             attach_body,
             rls: &rls,
             residual: &residual,
+            filter_bitmap,
         },
         &mut null_hits,
     ) {
@@ -84,15 +86,20 @@ pub(super) struct NullVectorAppend<'a> {
     pub attach_body: bool,
     pub rls: &'a [ScanFilter],
     pub residual: &'a [ScanFilter],
+    /// Optional surrogate prefilter bitmap (e.g. from PK equality / `IN`).
+    /// When `Some`, rows outside the bitmap are never appended.
+    pub filter_bitmap: Option<&'a nodedb_types::SurrogateBitmap>,
 }
 
 impl CoreLoop {
     /// Append collection rows whose `field_name` column is missing or `NULL`,
-    /// filtered fail-closed by `rls` then `residual`, up to `top_k`.
+    /// filtered fail-closed by `filter_bitmap`, `rls`, then `residual`, up to
+    /// `top_k`.
     ///
-    /// Emitted rows carry `distance: f32::NAN`, which `response_translate`
-    /// serializes as JSON `null` so SQL ordering places them `NULLS LAST` for
-    /// `ASC` and `NULLS FIRST` for `DESC`.
+    /// Emitted rows carry `distance: f32::NAN`. Both `response_translate`
+    /// (`serde_json::json!`) and `response_codec::search_hits` decode `NaN`
+    /// as `NULL` so SQL ordering places them `NULLS LAST` for `ASC` and
+    /// `NULLS FIRST` for `DESC`.
     pub(super) fn append_null_vector_hits(
         &self,
         params: NullVectorAppend<'_>,
@@ -107,6 +114,7 @@ impl CoreLoop {
             attach_body,
             rls,
             residual,
+            filter_bitmap,
         } = params;
         if field_name.is_empty() {
             return Ok(());
@@ -146,6 +154,12 @@ impl CoreLoop {
                 return Ok(());
             }
             if seen_ids.contains(row_id) {
+                return Ok(());
+            }
+            if let Some(bm) = filter_bitmap
+                && !nodedb_types::StorageKey::parse(row_id)
+                    .is_some_and(|k| bm.contains(k.surrogate()))
+            {
                 return Ok(());
             }
             let Some(map) = decode_row_object(bytes) else {
