@@ -45,7 +45,7 @@ pub(super) fn fixed_function_type(
             .filter(|ty| matches!(ty, DdlColType::Timestamp | DdlColType::Timestamptz))
     };
     match name.to_ascii_lowercase().as_str() {
-        "pg_json_get" | "pg_json_path_get" | "pg_json_concat" => Some(DdlColType::Jsonb),
+        "pg_json_concat" => Some(DdlColType::Jsonb),
         "pg_json_contains"
         | "pg_json_contained_by"
         | "pg_json_has_key"

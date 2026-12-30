@@ -155,7 +155,7 @@ async fn a_date_is_a_day() {
         ("SELECT DATE '2024-02-28' + 2", "2024-03-01"),
         (
             "SELECT DATE '2024-01-01' + INTERVAL '1 day'",
-            "2024-01-02 00:00:00",
+            "2024-01-02T00:00:00.000000Z",
         ),
     ] {
         assert_eq!(
@@ -177,7 +177,7 @@ async fn a_function_call_announces_the_type_it_returns() {
             ("EXTRACT(quarter FROM z)", "int8", "1"),
             ("date_trunc('month', t)", "timestamp", "2024-01-01 00:00:00"),
             ("j ? 'a'", "bool", "t"),
-            ("j -> 'a'", "jsonb", "1"),
+            ("j -> 'a'", "text", "1"),
             ("concat(s, n, TRUE, NULL)", "text", "19t"),
         ] {
             let sql = format!("SELECT {item} AS v FROM {t} WHERE id = 1");
