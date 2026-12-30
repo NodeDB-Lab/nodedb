@@ -359,7 +359,15 @@ pub(crate) async fn handle_direct_op(
                 EdgeReconResult::NotFired(tasks, authorized) => (tasks, authorized),
             };
 
-        if tasks.len() == 1 && sum_target_reads.is_empty() {
+        let cross_shard_period_lock =
+            match crate::control::planner::period_lock::has_cross_shard_period_lock(
+                ctx.state, &tasks,
+            ) {
+                Ok(cross_shard) => cross_shard,
+                Err(error) => return error_to_native(seq, &error),
+            };
+
+        if tasks.len() == 1 && sum_target_reads.is_empty() && !cross_shard_period_lock {
             // No-edge fast path. Local-path WAL append lives inside `dispatch_single_task`,
             // shared with the single-shard edge loop.
             let task = match authorized_tasks.into_tasks().into_iter().next() {
@@ -394,6 +402,7 @@ pub(crate) async fn handle_direct_op(
                 ctx.state, &tasks,
             ) && (several_writes == Some(SeveralWrites::Calvin)
                 || !sum_target_reads.is_empty()
+                || cross_shard_period_lock
                 || matches!(
                     classify_dispatch(&tasks, &sum_read_vshards),
                     DispatchClass::MultiShard { .. }

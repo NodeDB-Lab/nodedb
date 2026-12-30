@@ -191,6 +191,50 @@ fn gated_writes<'a>(
     Ok(gated)
 }
 
+/// Whether any write in `tasks` targets a collection whose period lock
+/// references a table on another vShard.
+///
+/// A period-locked write whose reference table shares the same vShard can read
+/// the reference row locally on the Data Plane. When the reference table lives
+/// on another vShard (another core or another node), local reads miss it — so
+/// the write must commit through Calvin, where [`judge_period_references`]
+/// reads the reference row through the gateway and joins it to the transaction
+/// read set at its snapshot cut.
+pub(crate) fn has_cross_shard_period_lock(
+    state: &SharedState,
+    tasks: &[PhysicalTask],
+) -> crate::Result<bool> {
+    let catalog = state.credentials.catalog();
+    has_cross_shard_period_lock_with(tasks, |database_id, tenant_id, name| {
+        Ok(catalog
+            .get_collection(database_id, tenant_id, name)?
+            .and_then(|coll| coll.period_lock))
+    })
+}
+
+fn has_cross_shard_period_lock_with(
+    tasks: &[PhysicalTask],
+    mut lookup: impl FnMut(nodedb_types::DatabaseId, u64, &str) -> crate::Result<Option<PeriodLockDef>>,
+) -> crate::Result<bool> {
+    for task in tasks {
+        let PhysicalPlan::Document(op) = &task.plan else {
+            continue;
+        };
+        let Some((collection, _)) = period_lock_targets(op) else {
+            continue;
+        };
+        let source = CollectionKey::from_qualified_str(task.database_id, collection)?;
+        let Some(def) = lookup(task.database_id, task.tenant_id.as_u64(), source.name())? else {
+            continue;
+        };
+        let ref_vshard = CollectionKey::from_bare(task.database_id, &def.ref_table).vshard();
+        if ref_vshard != task.vshard_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Judge period-locked writes in `tasks` and append one point read per
 /// reference row to `reads`, taking a read cut if `reads` holds no snapshot.
 pub(crate) async fn judge_period_references(

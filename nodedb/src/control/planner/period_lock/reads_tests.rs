@@ -105,3 +105,82 @@ fn refuse_unknown_periods_checks_singular_and_batch_and_skips_null() {
         Err(crate::Error::PeriodLocked { .. })
     ));
 }
+
+#[test]
+fn has_cross_shard_period_lock_distinguishes_same_and_foreign_vshards() {
+    let db = DatabaseId::new(7);
+    let ref_vshard = CollectionKey::from_bare(db, "periods").vshard();
+    let other_vshard = VShardId::new(ref_vshard.as_u32().wrapping_add(1));
+
+    let make_insert = |vshard: VShardId| PhysicalTask {
+        tenant_id: TenantId::new(1),
+        vshard_id: vshard,
+        database_id: db,
+        plan: PhysicalPlan::Document(DocumentOp::PointInsert {
+            collection: QualifiedCollection::new(db, "entries"),
+            document_id: "e1".into(),
+            value: body_with_period(Some("2026-01")),
+            if_absent: false,
+            surrogate: Surrogate::new(1),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+            deferred_sum_targets: Vec::new(),
+            valid_time: ValidTimeBounds::default(),
+        }),
+        post_set_op: PostSetOp::None,
+        txn_id: None,
+    };
+
+    // Same vShard as `periods` → local Data-Plane read suffices.
+    assert!(
+        !has_cross_shard_period_lock_with(&[make_insert(ref_vshard)], |_, _, _| Ok(Some(def())))
+            .expect("same vshard")
+    );
+
+    // Different vShard from `periods` → must route through Calvin.
+    assert!(
+        has_cross_shard_period_lock_with(&[make_insert(other_vshard)], |_, _, _| Ok(Some(def())))
+            .expect("foreign vshard")
+    );
+
+    // Collection with no period lock → false on any vShard.
+    assert!(
+        !has_cross_shard_period_lock_with(&[make_insert(other_vshard)], |_, _, _| Ok(None))
+            .expect("unlocked collection")
+    );
+
+    // Non-gated read op → false without even requiring Calvin.
+    let read_task = PhysicalTask {
+        tenant_id: TenantId::new(1),
+        vshard_id: other_vshard,
+        database_id: db,
+        plan: PhysicalPlan::Document(DocumentOp::PointGet {
+            collection: QualifiedCollection::new(db, "entries"),
+            document_id: "e1".into(),
+            surrogate: Some(Surrogate::new(1)),
+            pk_bytes: b"e1".to_vec(),
+            rls_filters: Vec::new(),
+            system_time: nodedb_types::SystemTimeScope::Current,
+            valid_at_ms: None,
+            include_version: false,
+        }),
+        post_set_op: PostSetOp::None,
+        txn_id: None,
+    };
+    assert!(
+        !has_cross_shard_period_lock_with(&[read_task], |_, _, _| Ok(Some(def())))
+            .expect("read op")
+    );
+
+    // Catalog errors propagate rather than silently falling back.
+    assert!(
+        has_cross_shard_period_lock_with(&[make_insert(other_vshard)], |_, _, _| {
+            Err(crate::Error::Internal {
+                detail: "catalog unavailable".into(),
+            })
+        })
+        .is_err()
+    );
+}

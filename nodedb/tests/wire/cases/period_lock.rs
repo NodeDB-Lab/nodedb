@@ -290,8 +290,11 @@ async fn refused_after_an_autocommit_close(
     );
     let gate_dir = tempfile::tempdir().expect("gate tempdir");
     let release = gate_dir.path().join("release-write");
+    // Gate on `side` rather than `entries`: cross-shard period locks route
+    // single-collection seeding of `entries` through Calvin too, while only the
+    // parked block writes `side`.
     let server = TestServer::start_with_failpoints(&format!(
-        "calvin::after_stamp::{entries}=wait_file({})",
+        "calvin::after_stamp::{side}=wait_file({})",
         release.display()
     ))
     .await;

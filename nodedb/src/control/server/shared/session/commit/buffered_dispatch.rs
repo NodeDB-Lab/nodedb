@@ -84,24 +84,35 @@ impl<D: TxnDataPlane> BufferedCommit<'_, D> {
                     // coordinator. A remote leader never takes it as a bare
                     // Data-Plane LSN, so a commit led elsewhere goes through
                     // Calvin, with its leader routing, durability and apply
-                    // order. A commit that writes an edge or a label goes too:
-                    // every edge and label version takes a Calvin ordinal, which
-                    // orders it against a TRUNCATE's cut and a pinned read cut on
-                    // every replica.
-                    if !matches!(leader, RouteDecision::Local)
-                        || crate::control::planner::calvin::writes_sequenced_graph(self.buffered)
-                    {
-                        if !self.dp_staged.is_empty() {
-                            Some(AbortReason::Dispatch(crate::Error::FeatureNotSupported {
-                                detail: "Data-Plane staged writes require a local single-shard \
-                                     leader and cannot route through Calvin"
-                                    .to_owned(),
-                            }))
-                        } else {
-                            self.through_calvin(&publishes).await
+                    // order. A commit that writes an edge or a label, or a
+                    // period-locked collection whose reference table lives on
+                    // another vShard, goes through Calvin too.
+                    match crate::control::planner::period_lock::has_cross_shard_period_lock(
+                        self.state,
+                        self.buffered,
+                    ) {
+                        Err(error) => Some(AbortReason::Dispatch(error)),
+                        Ok(cross_shard_period_lock) => {
+                            if !matches!(leader, RouteDecision::Local)
+                                || crate::control::planner::calvin::writes_sequenced_graph(
+                                    self.buffered,
+                                )
+                                || cross_shard_period_lock
+                            {
+                                if !self.dp_staged.is_empty() {
+                                    Some(AbortReason::Dispatch(crate::Error::FeatureNotSupported {
+                                        detail: "Data-Plane staged writes require a local \
+                                                 single-shard leader and cannot route through \
+                                                 Calvin"
+                                            .to_owned(),
+                                    }))
+                                } else {
+                                    self.through_calvin(&publishes).await
+                                }
+                            } else {
+                                self.led_here(vshard, publishes).await
+                            }
                         }
-                    } else {
-                        self.led_here(vshard, publishes).await
                     }
                 }
             }?;

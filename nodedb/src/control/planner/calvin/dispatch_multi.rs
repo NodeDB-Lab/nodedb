@@ -24,7 +24,9 @@ use crate::control::planner::calvin::{
     CrossShardTxnMode, DispatchClass, TxnDispatchPosition, build_single_vshard_tx_class,
     classify_dispatch, read_vshards_of, submit_calvin_routed,
 };
-use crate::control::planner::period_lock::{JudgedReads, judge_period_references};
+use crate::control::planner::period_lock::{
+    JudgedReads, has_cross_shard_period_lock, judge_period_references,
+};
 use crate::control::server::shared::authorization::AuthorizedTaskSet;
 use crate::control::server::shared::check_constraint::refuse_unjudged_write;
 use crate::control::server::shared::session::read_set::{ReadSetEntry, read_snapshot_ordinal};
@@ -243,7 +245,9 @@ pub async fn dispatch_authorized_tasks_to_calvin(
             .await
         }
         DispatchClass::SingleShard { .. }
-            if single_vshard_commits_through_calvin(&tasks, reads, position) =>
+            if single_vshard_commits_through_calvin(&tasks, reads, position)
+                || (position == TxnDispatchPosition::Autocommit
+                    && has_cross_shard_period_lock(state, &tasks)?) =>
         {
             dispatch_strict_atomic_tasks_to_calvin(
                 state,
