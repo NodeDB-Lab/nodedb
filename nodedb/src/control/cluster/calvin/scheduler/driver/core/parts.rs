@@ -140,6 +140,14 @@ impl PartsState {
         self.awaiting.contains_key(&txn_id)
     }
 
+    /// Whether any txn waiting for parts holds its locks under `owner`.
+    pub(in crate::control::cluster::calvin::scheduler::driver::core) fn is_awaiting_lock_owner(
+        &self,
+        owner: TxnId,
+    ) -> bool {
+        self.awaiting.values().any(|a| a.lock_owner == owner)
+    }
+
     /// How many txns hold their locks and wait for parts.
     pub(in crate::control::cluster::calvin::scheduler::driver::core) fn awaiting_len(
         &self,
