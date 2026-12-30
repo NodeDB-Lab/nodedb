@@ -240,6 +240,7 @@ mod fts_query_semantics;
 mod fts_read_body_format;
 mod function_security_e2e;
 mod gates_judge_stored_values;
+mod generated_and_transition_decimal_literals;
 mod generated_columns_all_engines;
 mod generated_columns_typed_updates;
 mod governed_columnar_concurrent_update;
