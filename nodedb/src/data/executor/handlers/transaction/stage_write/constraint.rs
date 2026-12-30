@@ -12,13 +12,16 @@
 //! values. A staged TRUNCATE hides every base row, so only the overlay is
 //! consulted afterwards.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::context::{CollKey, StageCtx};
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::enforcement::unique::{PostImage, UniqueScope, check_unique_post_state};
-use crate::data::executor::handlers::transaction::overlay::Staged;
-use crate::engine::document::store::{CollectionConfig, StorageKey};
+use crate::data::executor::enforcement::unique::{
+    PostImage, UniqueScope, check_unique_post_state, claimed_values, violation,
+};
+use crate::data::executor::enforcement::unique_paths::{UniqueTarget, judged_unique_paths};
+use crate::data::executor::handlers::transaction::overlay::{Staged, StagedUniqueCache};
+use crate::engine::document::store::{CollectionConfig, DocumentEngine, IndexPath, StorageKey};
 use crate::types::{DatabaseId, TenantId, TxnId};
 
 /// The transaction and collection one staged statement writes.
@@ -180,62 +183,175 @@ impl CoreLoop {
         )
     }
 
-    /// Judge `incoming` against the transaction's post-state so far: the
-    /// collection's other staged rows count with their staged images, and
-    /// their base images no longer count. COMMIT judges the whole record again,
-    /// since a concurrent transaction can claim the value in between.
+    /// Judge `incoming` against the transaction's post-state so far using the
+    /// collection's incremental [`StagedUniqueCache`]: only surrogates touched
+    /// since the previous statement are decoded, so N sequential inserts take
+    /// O(N) total time instead of O(N^2) (#775). COMMIT judges the whole record
+    /// again, since a concurrent transaction can claim the value in between.
     fn stage_statement_unique_check(
         &self,
         statement: &StagedStatement<'_>,
         config: &CollectionConfig,
         incoming: &[(u32, &serde_json::Value)],
     ) -> crate::Result<()> {
-        let written: HashSet<u32> = incoming.iter().map(|(surrogate, _)| *surrogate).collect();
-        let overlay = self.txn_overlays.get(&statement.txn_id);
-        // A staged body that will not decode cannot show the value it claims,
-        // so the check fails rather than let an incoming row take it.
-        let mut staged: Vec<(u32, Option<serde_json::Value>)> = Vec::new();
-        if let Some(overlay) = overlay {
-            for item in overlay.iter_for_collection(statement.coll_key) {
-                let (surrogate, value) = item?;
-                if written.contains(&surrogate) {
-                    continue;
-                }
-                staged.push(match &*value {
-                    Staged::Put(body) => {
-                        (surrogate, Some(self.decode_stored_document(config, body)?))
-                    }
-                    Staged::Tombstone => (surrogate, None),
-                });
-            }
-        }
-        let rows: Vec<PostImage<'_>> = staged
-            .iter()
-            .map(|(surrogate, doc)| PostImage {
-                surrogate: *surrogate,
-                doc: doc.as_ref(),
-                judged: false,
-            })
-            .chain(incoming.iter().map(|(surrogate, doc)| PostImage {
-                surrogate: *surrogate,
-                doc: Some(*doc),
-                judged: true,
-            }))
-            .collect();
-        check_unique_post_state(
-            &UniqueScope {
-                sparse: &self.sparse,
-                maintained: &self.maintained_indexes,
+        let paths = judged_unique_paths(
+            &self.maintained_indexes,
+            UniqueTarget {
                 database_id: statement.database_id,
                 tid: statement.tid,
                 collection: statement.coll_key.2.as_str(),
-                paths: &config.index_paths,
-                base_visible: overlay
-                    .is_none_or(|overlay| overlay.base_visible(statement.coll_key)),
-                crs: &self.crs_context(),
             },
-            &rows,
-        )
+            &config.index_paths,
+        )?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let crs = self.crs_context();
+        let written: HashSet<u32> = incoming.iter().map(|(surrogate, _)| *surrogate).collect();
+        let overlay = self.txn_overlays.get(&statement.txn_id);
+        let base_visible = overlay.is_none_or(|ov| ov.base_visible(statement.coll_key));
+        let paths_key = unique_paths_signature(&paths);
+
+        let Some(ov) = overlay else {
+            let rows: Vec<PostImage<'_>> = incoming
+                .iter()
+                .map(|(surrogate, doc)| PostImage {
+                    surrogate: *surrogate,
+                    doc: Some(*doc),
+                    judged: true,
+                })
+                .collect();
+            return check_unique_post_state(
+                &UniqueScope {
+                    sparse: &self.sparse,
+                    maintained: &self.maintained_indexes,
+                    database_id: statement.database_id,
+                    tid: statement.tid,
+                    collection: statement.coll_key.2.as_str(),
+                    paths: &config.index_paths,
+                    base_visible: true,
+                    crs: &crs,
+                },
+                &rows,
+            );
+        };
+
+        let Some(cache_cell) = ov.staged_unique_cache(statement.coll_key) else {
+            let rows: Vec<PostImage<'_>> = incoming
+                .iter()
+                .map(|(surrogate, doc)| PostImage {
+                    surrogate: *surrogate,
+                    doc: Some(*doc),
+                    judged: true,
+                })
+                .collect();
+            return check_unique_post_state(
+                &UniqueScope {
+                    sparse: &self.sparse,
+                    maintained: &self.maintained_indexes,
+                    database_id: statement.database_id,
+                    tid: statement.tid,
+                    collection: statement.coll_key.2.as_str(),
+                    paths: &config.index_paths,
+                    base_visible,
+                    crs: &crs,
+                },
+                &rows,
+            );
+        };
+
+        let mut cache_guard = cache_cell.borrow_mut();
+        let needs_rebuild = cache_guard
+            .as_ref()
+            .is_none_or(|c| c.paths_key != paths_key);
+        if needs_rebuild {
+            let mut cache = StagedUniqueCache::new(paths_key);
+            for item in ov.iter_for_collection(statement.coll_key) {
+                let (surrogate, value) = item?;
+                match &*value {
+                    Staged::Put(body) => {
+                        let doc = self.decode_stored_document(config, body)?;
+                        let entries = doc_unique_entries(&doc, &paths, &crs);
+                        cache.insert(surrogate, entries);
+                    }
+                    Staged::Tombstone => {
+                        cache.staged_surrogates.insert(surrogate);
+                    }
+                }
+            }
+            *cache_guard = Some(cache);
+        } else if let Some(cache) = cache_guard.as_mut() {
+            let dirty: Vec<u32> = cache.dirty.drain().collect();
+            let refresh_result: crate::Result<()> = (|| {
+                for surrogate in dirty {
+                    cache.evict(surrogate);
+                    match ov.get(statement.coll_key, surrogate)?.as_deref() {
+                        Some(Staged::Put(body)) => {
+                            let doc = self.decode_stored_document(config, body)?;
+                            let entries = doc_unique_entries(&doc, &paths, &crs);
+                            cache.insert(surrogate, entries);
+                        }
+                        Some(Staged::Tombstone) => {
+                            cache.staged_surrogates.insert(surrogate);
+                        }
+                        None => {
+                            cache.staged_surrogates.remove(&surrogate);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = refresh_result {
+                *cache_guard = None;
+                return Err(err);
+            }
+        }
+
+        let Some(cache) = cache_guard.as_ref() else {
+            return Ok(());
+        };
+        let collection = statement.coll_key.2.as_str();
+        let doc_engine = DocumentEngine::new(&self.sparse, statement.database_id, statement.tid);
+        let last_write: HashMap<u32, usize> = incoming
+            .iter()
+            .enumerate()
+            .map(|(idx, (surrogate, _))| (*surrogate, idx))
+            .collect();
+
+        for path in &paths {
+            let mut batch_claims: HashMap<String, u32> = HashMap::new();
+            let mut ordered: Vec<(String, u32)> = Vec::new();
+            for (idx, (surrogate, doc)) in incoming.iter().enumerate() {
+                if last_write.get(surrogate) != Some(&idx) {
+                    continue;
+                }
+                for needle in claimed_values(doc, path, &crs) {
+                    if batch_claims.contains_key(&needle) {
+                        return Err(violation(collection, path, &needle));
+                    }
+                    batch_claims.insert(needle.clone(), *surrogate);
+                    ordered.push((needle, *surrogate));
+                }
+            }
+            for (needle, owner) in ordered {
+                if cache.has_foreign_holder(&path.name, &needle, &written) {
+                    return Err(violation(collection, path, &needle));
+                }
+                if base_visible {
+                    let stored = doc_engine.index_lookup(collection, &path.path, &needle, None)?;
+                    let foreign_owner = stored.iter().any(|key| {
+                        let holder = key.surrogate().as_u32();
+                        holder != owner
+                            && !written.contains(&holder)
+                            && !cache.staged_surrogates.contains(&holder)
+                    });
+                    if foreign_owner {
+                        return Err(violation(collection, path, &needle));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Evaluate table-level `CHECK` constraints against one staged document
@@ -271,3 +387,33 @@ impl CoreLoop {
         .map_err(crate::Error::DataPlane)
     }
 }
+
+fn unique_paths_signature(paths: &[&IndexPath]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| {
+            format!(
+                "{}|{}|{}|{}|{:?}",
+                p.name, p.path, p.is_array, p.case_insensitive, p.predicate
+            )
+        })
+        .collect()
+}
+
+fn doc_unique_entries(
+    doc: &serde_json::Value,
+    paths: &[&IndexPath],
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for path in paths {
+        for needle in claimed_values(doc, path, crs) {
+            entries.push((path.name.clone(), needle));
+        }
+    }
+    entries
+}
+
+#[cfg(test)]
+#[path = "constraint_tests.rs"]
+mod tests;

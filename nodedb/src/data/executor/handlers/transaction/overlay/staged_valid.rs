@@ -54,6 +54,9 @@ impl TxnOverlay {
         overlay
             .doc_id_to_surrogate
             .insert(doc_id.clone(), surrogate, seq);
+        if let Some(cache) = overlay.staged_unique.get_mut().as_mut() {
+            cache.dirty.insert(surrogate);
+        }
         self.spill_past_threshold()
     }
 

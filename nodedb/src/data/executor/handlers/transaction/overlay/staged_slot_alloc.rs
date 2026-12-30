@@ -136,6 +136,9 @@ impl TxnOverlay {
                 .wal_surrogate_by_slot
                 .insert(slot, wal_surrogate, seq);
         }
+        if let Some(cache) = overlay.staged_unique.get_mut().as_mut() {
+            cache.dirty.insert(slot);
+        }
         self.spill_past_threshold()
     }
 }

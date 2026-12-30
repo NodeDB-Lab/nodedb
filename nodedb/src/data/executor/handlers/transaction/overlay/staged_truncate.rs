@@ -56,6 +56,9 @@ impl TxnOverlay {
             coll_key: coll_key.clone(),
             prev,
         });
+        if let Some(overlay) = self.collections.get_mut(&coll_key) {
+            *overlay.staged_unique.get_mut() = None;
+        }
         self.truncated.insert(coll_key, position);
         Ok(())
     }

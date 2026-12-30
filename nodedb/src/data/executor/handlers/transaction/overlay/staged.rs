@@ -124,6 +124,10 @@ pub struct CollectionOverlay {
     /// has no table in the KV engine yet, so the staging write records the
     /// layout. Excluded from `is_empty`: it describes puts and is not one.
     pub(super) kv_rows: bool,
+    /// Lazy in-memory UNIQUE claim index for O(1) per-statement checks (#775).
+    /// Excluded from `is_empty`, `spill`, and `rollback`: purely derived state.
+    pub(in crate::data::executor) staged_unique:
+        std::cell::RefCell<Option<super::staged_unique::StagedUniqueCache>>,
 }
 
 impl CollectionOverlay {
@@ -404,6 +408,9 @@ impl TxnOverlay {
         overlay
             .doc_id_to_surrogate
             .insert(doc_id.clone(), surrogate, seq);
+        if let Some(cache) = overlay.staged_unique.get_mut().as_mut() {
+            cache.dirty.insert(surrogate);
+        }
         self.spill_past_threshold()
     }
 
@@ -461,6 +468,16 @@ impl TxnOverlay {
     /// on the core.
     pub fn journal_len(&self) -> usize {
         self.journal.next_seq()
+    }
+
+    /// Access a collection's lazy in-memory UNIQUE claim cache (#775).
+    pub(in crate::data::executor) fn staged_unique_cache(
+        &self,
+        coll_key: &CollKey,
+    ) -> Option<&std::cell::RefCell<Option<super::staged_unique::StagedUniqueCache>>> {
+        self.collections
+            .get(coll_key)
+            .map(|overlay| &overlay.staged_unique)
     }
 }
 
