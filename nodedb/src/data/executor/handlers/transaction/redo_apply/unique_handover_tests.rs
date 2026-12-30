@@ -86,8 +86,9 @@ pub(super) fn install(core: &mut CoreLoop, lsn: u64, ops: Vec<RedoSubRecord>) ->
 
 /// The surrogates the unique index names for `code`.
 fn owners(core: &CoreLoop, code: &str) -> Vec<u32> {
+    let encoded = crate::engine::sparse::btree_versioned::value_codec::encode_text(code);
     let mut owners: Vec<u32> = DocumentEngine::new(&core.sparse, 0, TID)
-        .index_lookup(COLL, "code", code, None)
+        .index_lookup(COLL, "code", &encoded, None)
         .expect("index lookup")
         .iter()
         .map(|key| key.surrogate().as_u32())

@@ -17,7 +17,6 @@ use super::super::convert::convert_one;
 use super::super::filter::{expr_filter_qualified, serialize_join_post_filters};
 use super::super::filter_scan_side::serialize_scan_side_filters;
 use super::super::scan_params::JoinPlanParams;
-use super::super::value::sql_value_to_string;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 /// Serialize a residual `ON` predicate separately from post-join `WHERE`
@@ -113,7 +112,7 @@ fn bitmap_hint_to_plan(hint: &BitmapHint, database_id: DatabaseId) -> Option<Box
         return None;
     }
     let collection = nodedb_types::QualifiedCollection::new(database_id, &hint.collection);
-    let value_str = sql_value_to_string(&hint.primary_value);
+    let value_str = super::super::value::sql_value_to_index_text(&hint.primary_value);
     Some(Box::new(PhysicalPlan::Document(DocumentOp::IndexedFetch {
         collection,
         path: hint.field.clone(),

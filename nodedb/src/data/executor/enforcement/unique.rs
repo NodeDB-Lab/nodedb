@@ -166,6 +166,20 @@ pub(in crate::data::executor) fn claimed_values(
         .collect()
 }
 
+/// Strip internal v2 index encoding prefixes when formatting a conflict value
+/// for user-facing unique-violation error messages.
+fn display_index_value(needle: &str) -> &str {
+    if let Some(text) = needle.strip_prefix("s:") {
+        text
+    } else if needle == "b:0" {
+        "false"
+    } else if needle == "b:1" {
+        "true"
+    } else {
+        needle
+    }
+}
+
 /// The refusal of a write that gives `needle` a second owner under `path`.
 pub(in crate::data::executor) fn violation(
     collection: &str,
@@ -177,7 +191,9 @@ pub(in crate::data::executor) fn violation(
         constraint: "unique".to_string(),
         detail: format!(
             "unique index '{}' violation on field '{}' (value '{}')",
-            path.name, path.path, needle
+            path.name,
+            path.path,
+            display_index_value(needle)
         ),
     }
 }

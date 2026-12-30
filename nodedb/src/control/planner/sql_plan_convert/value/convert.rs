@@ -186,7 +186,10 @@ mod tests {
             json_scalar_to_string(&stored),
             Some(sql_value_to_index_text(&SqlValue::Bytes(vec![1, 2])))
         );
-        assert_eq!(sql_value_to_index_text(&SqlValue::Int(7)), "7");
+        assert_eq!(
+            sql_value_to_index_text(&SqlValue::Int(7)),
+            crate::engine::sparse::btree_versioned::encode_i64(7)
+        );
     }
 
     #[test]
@@ -216,12 +219,12 @@ mod tests {
             (SqlValue::Bool(false), serde_json::json!(false)),
         ];
         for (sql, json) in cases {
-            let read_side = sql_value_to_string(&sql);
+            let read_side = sql_value_to_index_text(&sql);
             let write_side =
                 json_scalar_to_string(&json).expect("scalar json must stringify to Some");
             assert_eq!(
                 read_side, write_side,
-                "read/write stringifiers diverge for {sql:?}"
+                "read/write index codecs diverge for {sql:?}"
             );
         }
     }
