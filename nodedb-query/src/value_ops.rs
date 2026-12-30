@@ -191,6 +191,7 @@ pub fn is_truthy(v: &Value) -> bool {
 /// - Strings: returned as-is (no quotes)
 /// - Null: empty string
 /// - Numbers/Bools: `.to_string()`
+/// - Bytes: `\x` and lowercase hex, as `bytea` prints
 /// - Objects/Arrays: JSON serialization
 pub fn value_to_display_string(v: &Value) -> String {
     match v {
@@ -204,6 +205,7 @@ pub fn value_to_display_string(v: &Value) -> String {
         Value::DateTime(dt) | Value::NaiveDateTime(dt) => dt.to_iso8601(),
         Value::Duration(d) => d.to_pg_interval(),
         Value::Decimal(d) => d.to_string(),
+        Value::Bytes(bytes) => nodedb_types::bytea_text::format_bytea_hex(bytes),
         other => {
             // Fallback: convert to JSON string representation.
             let json = serde_json::Value::from(other.clone());

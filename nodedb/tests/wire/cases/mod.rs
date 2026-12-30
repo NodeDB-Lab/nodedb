@@ -417,6 +417,7 @@ mod order_by_position_shared_name;
 mod otlp_metrics_export;
 mod outer_join_shared_column_name;
 mod owner_to_tenant_scope;
+mod partition_equal_values;
 mod period_lock;
 mod period_lock_coerced_and_generated;
 mod period_lock_integer_key;

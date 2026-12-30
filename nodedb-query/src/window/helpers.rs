@@ -12,7 +12,8 @@ use nodedb_types::Value;
 
 use super::spec::WindowOrderKey;
 use crate::expr::types::SqlExpr;
-use crate::value_ops::{compare_sort_values, sort_peers, value_to_display_string};
+use crate::msgpack_scan::group_key::encode_group_values;
+use crate::value_ops::{compare_sort_values, sort_peers};
 
 /// Group row indices by partition key, preserving first-seen partition order,
 /// then sort each partition's indices by the spec's ORDER BY.
@@ -36,11 +37,11 @@ pub(super) fn build_partitions(
         let mut order = Vec::new();
 
         for (i, (_id, doc)) in rows.iter().enumerate() {
-            let key: String = partition_by
+            let values = partition_by
                 .iter()
-                .map(|expr| expr.eval(doc, crs).map(|v| partition_key_part(&v)))
-                .collect::<Result<Vec<_>, _>>()?
-                .join("\x00");
+                .map(|expr| expr.eval(doc, crs))
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = encode_group_values(&values)?;
             let entry = groups.entry(key.clone()).or_default();
             if entry.is_empty() {
                 order.push(key);
@@ -68,12 +69,6 @@ pub(super) fn build_partitions(
     }
 
     Ok(partitions)
-}
-
-/// One PARTITION BY value as a key fragment. The type name keeps the text
-/// `"1"` apart from the integer `1`.
-fn partition_key_part(v: &Value) -> String {
-    format!("{}:{}", v.type_name(), value_to_display_string(v))
 }
 
 /// Decide NULL placement for one ORDER BY column under PostgreSQL's
