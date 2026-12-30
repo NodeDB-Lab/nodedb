@@ -62,7 +62,11 @@ impl CoreLoop {
         let mut seen: HashSet<String> = HashSet::new();
 
         let init_obj = build_object(columns, init_values);
-        if should_keep_obj(&init_obj, distinct, &mut seen) {
+        let keep_init = match should_keep_obj(&init_obj, distinct, &mut seen) {
+            Ok(keep) => keep,
+            Err(e) => return self.response_error(task, ErrorCode::from(e)),
+        };
+        if keep_init {
             results.push(init_obj.clone());
         }
 
@@ -89,7 +93,10 @@ impl CoreLoop {
             let new_obj = build_object(columns, step_values);
 
             if distinct {
-                let key = obj_dedup_key(&new_obj);
+                let key = match obj_dedup_key(&new_obj) {
+                    Ok(key) => key,
+                    Err(e) => return self.response_error(task, ErrorCode::from(e)),
+                };
                 if !seen.insert(key) {
                     break; // Duplicate → fixed point.
                 }
@@ -172,26 +179,60 @@ fn obj_to_ctx(obj: &nodedb_types::Value) -> Ctx {
     }
 }
 
-/// Produce a stable deduplication key for a `Value::Object`.
-fn obj_dedup_key(obj: &nodedb_types::Value) -> String {
-    match obj {
-        nodedb_types::Value::Object(m) => {
-            let mut pairs: Vec<(&String, &nodedb_types::Value)> = m.iter().collect();
-            pairs.sort_by_key(|(k, _)| k.as_str());
-            pairs
-                .iter()
-                .map(|(k, v)| format!("{k}={v:?}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        }
-        other => format!("{other:?}"),
-    }
+/// Produce a canonical deduplication key for a `Value::Object`.
+fn obj_dedup_key(obj: &nodedb_types::Value) -> crate::Result<String> {
+    let ordered = crate::util::value_identity::ordered(obj.clone());
+    crate::util::value_identity::canonical_text(&[ordered])
 }
 
 /// Returns `true` if the row should be added to results.
-fn should_keep_obj(obj: &nodedb_types::Value, distinct: bool, seen: &mut HashSet<String>) -> bool {
+fn should_keep_obj(
+    obj: &nodedb_types::Value,
+    distinct: bool,
+    seen: &mut HashSet<String>,
+) -> crate::Result<bool> {
     if !distinct {
-        return true;
+        return Ok(true);
     }
-    seen.insert(obj_dedup_key(obj))
+    Ok(seen.insert(obj_dedup_key(obj)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodedb_types::Value;
+    use rust_decimal::Decimal;
+
+    fn dec(text: &str) -> Value {
+        Value::Decimal(Decimal::from_str_exact(text).expect("decimal"))
+    }
+
+    fn obj(pairs: Vec<(&str, Value)>) -> Value {
+        Value::Object(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    #[test]
+    fn dedup_key_merges_equal_numeric_values_and_separates_delimiters() {
+        let zero_int = obj_dedup_key(&obj(vec![("x", Value::Integer(0))])).unwrap();
+        let zero_f64 = obj_dedup_key(&obj(vec![("x", Value::Float(0.0))])).unwrap();
+        let neg_zero_f64 = obj_dedup_key(&obj(vec![("x", Value::Float(-0.0))])).unwrap();
+        let neg_zero_dec = obj_dedup_key(&obj(vec![("x", dec("-0.00"))])).unwrap();
+        assert_eq!(zero_int, zero_f64);
+        assert_eq!(zero_f64, neg_zero_f64);
+        assert_eq!(zero_f64, neg_zero_dec);
+
+        let one_dec = obj_dedup_key(&obj(vec![("x", dec("1.0"))])).unwrap();
+        let one_dec2 = obj_dedup_key(&obj(vec![("x", dec("1.00"))])).unwrap();
+        let one_str = obj_dedup_key(&obj(vec![("x", Value::String("1".into()))])).unwrap();
+        assert_eq!(one_dec, one_dec2);
+        assert_ne!(one_dec, one_str);
+
+        let joined = obj_dedup_key(&obj(vec![("a", Value::String("1,b=2".into()))])).unwrap();
+        let split = obj_dedup_key(&obj(vec![
+            ("a", Value::String("1".into())),
+            ("b", Value::String("2".into())),
+        ]))
+        .unwrap();
+        assert_ne!(joined, split);
+    }
 }

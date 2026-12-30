@@ -107,6 +107,7 @@ fn canonical_ref(value: &Value) -> Cow<'_, Value> {
     match value {
         Value::Float(_)
         | Value::Decimal(_)
+        | Value::Uuid(_)
         | Value::Array(_)
         | Value::Set(_)
         | Value::Object(_) => Cow::Owned(canonical_key_value(value.clone())),

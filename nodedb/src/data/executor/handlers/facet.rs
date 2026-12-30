@@ -367,7 +367,7 @@ fn facet_value(
     if let Some(nodedb_types::Value::Decimal(d)) = nodedb_query::msgpack_scan::read_value(value, 0)
     {
         return Ok(Some(FacetValue {
-            identity: d.normalize().to_string(),
+            identity: nodedb_types::canonical_decimal_key_text(*d),
             rendered: d.to_string(),
         }));
     }
@@ -376,7 +376,10 @@ fn facet_value(
     } else if let Some(i) = nodedb_query::msgpack_scan::read_integer(value, 0) {
         i.to_string()
     } else if let Some(f) = nodedb_query::msgpack_scan::read_f64(value, 0) {
-        f.to_string()
+        return Ok(Some(FacetValue {
+            identity: nodedb_types::canonical_float_key_text(f),
+            rendered: f.to_string(),
+        }));
     } else if let Some(b) = nodedb_query::msgpack_scan::read_bool(value, 0) {
         b.to_string()
     } else if nodedb_query::msgpack_scan::read_null(value, 0) {
