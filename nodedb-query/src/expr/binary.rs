@@ -23,6 +23,8 @@ fn value_to_decimal(v: &Value) -> Option<Decimal> {
     match v {
         Value::Decimal(d) => Some(*d),
         Value::Integer(i) => Some(Decimal::from(*i)),
+        // A stored numeric arrives as its text.
+        Value::String(s) => Decimal::from_str_exact(s.trim()).ok(),
         _ => None,
     }
 }
@@ -366,6 +368,17 @@ mod tests {
 
     fn dec(text: &str) -> Value {
         Value::Decimal(Decimal::from_str_exact(text).unwrap())
+    }
+
+    /// A numeric stored as text adds exactly to a numeric literal.
+    #[test]
+    fn a_numeric_stored_as_text_adds_to_a_decimal() {
+        let sum = eval_binary_op(
+            &Value::String("123456789012345678.90".into()),
+            BinaryOp::Add,
+            &dec("0.05"),
+        );
+        assert_eq!(sum.unwrap(), dec("123456789012345678.95"));
     }
 
     fn divide(left: Value, right: Value) -> Value {
