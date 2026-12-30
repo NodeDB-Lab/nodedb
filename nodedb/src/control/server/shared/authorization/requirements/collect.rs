@@ -348,6 +348,26 @@ fn requires_tenant_fallback(plan: &PhysicalPlan) -> bool {
         // See the `SyncRefuse` arm of `collect_requirements`.
         PhysicalPlan::Meta(MetaOp::SyncRefuse { .. }) => false,
         PhysicalPlan::Query(QueryOp::SetOp { inputs, .. }) => inputs.is_empty(),
+        // A HashJoin delegates authorization to its nested plans when both
+        // sides are covered by a collection name, input plan, or bitmap.
+        // If either side is uncovered, fall back to tenant-wide Read.
+        PhysicalPlan::Query(QueryOp::HashJoin {
+            left_collection,
+            right_collection,
+            left_input,
+            right_input,
+            left_bitmap,
+            right_bitmap,
+            ..
+        }) => {
+            let left_covered = !left_collection.as_str().is_empty()
+                || left_input.is_some()
+                || left_bitmap.is_some();
+            let right_covered = !right_collection.as_str().is_empty()
+                || right_input.is_some()
+                || right_bitmap.is_some();
+            !(left_covered && right_covered)
+        }
         PhysicalPlan::Meta(
             MetaOp::TransactionBatch { plans, .. }
             | MetaOp::ResolveTxnPart { plans, .. }
