@@ -79,7 +79,7 @@
 //! so a value fitted here is unchanged by the Data Plane pass.
 
 use nodedb_crs::CrsContext;
-use nodedb_types::columnar::DecimalTypmod;
+use nodedb_types::columnar::{ColumnType, DecimalTypmod};
 use nodedb_types::datetime::NdbDateTime;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -253,10 +253,39 @@ fn coerce_for_column(
     value: SqlValue,
     describing: bool,
 ) -> Result<SqlValue> {
-    match declared_vector_dim(column) {
-        Some(dim) => coerce_to_vector(name, value, dim, describing),
-        None => coerce_value_inner(name, value, &column.data_type, describing),
+    if let Some(dim) = declared_vector_dim(column) {
+        return coerce_to_vector(name, value, dim, describing);
     }
+    // A schemaless or columnar-family column keeps JSON as the text given.
+    if column.data_type == SqlDataType::String
+        && declared_column_type(column) == Some(ColumnType::Json)
+        && let SqlValue::String(text) = &value
+        && crate::params_composite::sql_value_from_json_text(text).is_err()
+    {
+        return Err(invalid_text("json", text.clone()));
+    }
+    if column.data_type == SqlDataType::String && !holds_text(column) {
+        return Ok(match value {
+            SqlValue::Bool(_) | SqlValue::Int(_) | SqlValue::Float(_) | SqlValue::Decimal(_) => {
+                value
+            }
+            other => coerce_to_text(other),
+        });
+    }
+    coerce_value_inner(name, value, &column.data_type, describing)
+}
+
+/// The type the DDL text of `column` declares. A schemaless or
+/// columnar-family column advertises text for a type it stores as text, such
+/// as `JSON`, and for a type name it does not know.
+fn declared_column_type(column: &ColumnInfo) -> Option<ColumnType> {
+    ColumnType::from_declared_type(column.raw_type.as_deref()?)
+}
+
+/// Whether a column that advertises text is declared as text. A column with
+/// no declared text comes from a typed schema.
+fn holds_text(column: &ColumnInfo) -> bool {
+    column.raw_type.is_none() || declared_column_type(column) == Some(ColumnType::String)
 }
 
 /// Coerce one literal to `declared`, returning it unchanged when the declared
@@ -292,38 +321,57 @@ fn coerce_value_inner(
         SqlDataType::Json => coerce_to_json(value),
         SqlDataType::String => Ok(coerce_to_text(value)),
         SqlDataType::Bool | SqlDataType::Uuid | SqlDataType::Duration => {
-            coerce_text_to(declared, value)
+            coerce_to_scalar(column, declared, value)
         }
         SqlDataType::Geometry | SqlDataType::Unknown => Ok(value),
     }
 }
 
-/// `BOOL`, `UUID` or `INTERVAL` column: text becomes the value it spells.
+/// `BOOL`, `UUID` or `INTERVAL` column: the value of that type `value` is.
 ///
-/// Text that spells none is refused, on every engine: a schemaless row keeps
-/// what the planner hands it, and a client cannot read `maybe` as a boolean.
-/// Every other literal kind passes through.
-fn coerce_text_to(declared: &SqlDataType, value: SqlValue) -> Result<SqlValue> {
-    let SqlValue::String(text) = value else {
-        return Ok(value);
+/// Text becomes the value it spells, and text that spells none is refused. An
+/// integer is a truth value to a `BOOL` and microseconds to an `INTERVAL`, as
+/// the strict encoder reads it. Any other kind is refused. The rule runs here
+/// for every engine: a schemaless row keeps what the planner hands it, and a
+/// client cannot read `maybe` or `1.5` as a boolean.
+fn coerce_to_scalar(column: &str, declared: &SqlDataType, value: SqlValue) -> Result<SqlValue> {
+    let typed = match (declared, &value) {
+        (_, SqlValue::Null)
+        | (SqlDataType::Bool, SqlValue::Bool(_))
+        | (SqlDataType::Uuid, SqlValue::Uuid(_))
+        | (SqlDataType::Duration, SqlValue::Duration(_)) => return Ok(value),
+        (SqlDataType::Bool, SqlValue::Int(n)) => return Ok(SqlValue::Bool(*n != 0)),
+        (SqlDataType::Duration, SqlValue::Int(micros)) => {
+            return Ok(SqlValue::Duration(nodedb_types::NdbDuration::from_micros(
+                *micros,
+            )));
+        }
+        (SqlDataType::Bool, SqlValue::String(text)) => nodedb_query::cast::parse_bool(text)
+            .ok()
+            .map(SqlValue::Bool),
+        (SqlDataType::Uuid, SqlValue::String(text)) => {
+            nodedb_types::id_gen::canonical_uuid(text.trim()).map(SqlValue::Uuid)
+        }
+        (SqlDataType::Duration, SqlValue::String(text)) => {
+            nodedb_types::NdbDuration::parse(text).map(SqlValue::Duration)
+        }
+        _ => None,
     };
-    let (type_name, typed) = match declared {
-        SqlDataType::Bool => (
-            "boolean",
-            nodedb_query::cast::parse_bool(&text)
-                .ok()
-                .map(SqlValue::Bool),
-        ),
-        SqlDataType::Uuid => (
-            "uuid",
-            nodedb_types::id_gen::canonical_uuid(&text).map(SqlValue::Uuid),
-        ),
-        _ => (
-            "interval",
-            nodedb_types::NdbDuration::parse(&text).map(SqlValue::Duration),
-        ),
+    let type_name = match declared {
+        SqlDataType::Bool => "boolean",
+        SqlDataType::Uuid => "uuid",
+        _ => "interval",
     };
-    typed.ok_or_else(|| invalid_text(type_name, text))
+    match (typed, value) {
+        (Some(typed), _) => Ok(typed),
+        (None, SqlValue::String(text)) => Err(invalid_text(type_name, text)),
+        (None, other) => Err(SqlError::DatatypeMismatch {
+            detail: format!(
+                "column '{column}' is of type {type_name} but the value is {}",
+                literal_kind(&other)
+            ),
+        }),
+    }
 }
 
 /// Integer column: an `i64` passes through; a float or decimal literal is
@@ -485,12 +533,17 @@ fn coerce_to_instant(column: &str, value: SqlValue, declared: &SqlDataType) -> R
     }
 }
 
-/// Text column: a UUID or an instant becomes its PostgreSQL text, the
-/// assignment cast PostgreSQL applies storing either into `text`. Every
-/// other literal passes through.
+/// Text column: a number, a boolean, a UUID, an instant or an interval becomes
+/// its text, the assignment cast PostgreSQL applies storing one into `text`.
+/// A row that keeps the number would group, sort and match `LIKE` as one.
+/// Every other literal passes through.
 fn coerce_to_text(value: SqlValue) -> SqlValue {
     match value {
         SqlValue::Uuid(u) => SqlValue::String(u),
+        SqlValue::Bool(b) => SqlValue::String(b.to_string()),
+        SqlValue::Int(n) => SqlValue::String(n.to_string()),
+        SqlValue::Float(f) => SqlValue::String(f.to_string()),
+        SqlValue::Decimal(d) => SqlValue::String(d.to_string()),
         SqlValue::Timestamp(at) | SqlValue::Timestamptz(at) => SqlValue::String(at.to_iso8601()),
         SqlValue::Duration(d) => SqlValue::String(d.to_pg_interval()),
         other => other,
@@ -572,8 +625,33 @@ fn coerce_to_bytes(column: &str, value: SqlValue) -> Result<SqlValue> {
 fn coerce_to_json(value: SqlValue) -> Result<SqlValue> {
     match value {
         SqlValue::String(s) => crate::params_composite::sql_value_from_json_text(&s)
+            .map(json_numbers)
             .map_err(|_| invalid_text("json", s)),
-        other => Ok(other),
+        other => Ok(json_numbers(other)),
+    }
+}
+
+/// `value` with each decimal an `f64` holds exactly as that float.
+///
+/// A SQL decimal prints in JSON as a string, so that its scale survives. A
+/// number inside a JSON document has no scale, and `1.5` must print as the
+/// number it is. A decimal past `f64` precision stays a decimal.
+fn json_numbers(value: SqlValue) -> SqlValue {
+    match value {
+        SqlValue::Decimal(d) => match d.to_f64() {
+            Some(f) if f.to_string().parse::<Decimal>().is_ok_and(|same| same == d) => {
+                SqlValue::Float(f)
+            }
+            _ => SqlValue::Decimal(d),
+        },
+        SqlValue::Array(items) => SqlValue::Array(items.into_iter().map(json_numbers).collect()),
+        SqlValue::Object(fields) => SqlValue::Object(
+            fields
+                .into_iter()
+                .map(|(key, field)| (key, json_numbers(field)))
+                .collect(),
+        ),
+        other => other,
     }
 }
 
@@ -703,14 +781,10 @@ mod tests {
         );
     }
 
-    /// A plain `DECIMAL` column keeps its exact decimal with every digit, and
-    /// a `TEXT` column keeps whatever literal it was given.
+    /// A plain `DECIMAL` column keeps its exact decimal with every digit.
     #[test]
-    fn non_numeric_declared_types_pass_through_untouched() {
-        let columns = [
-            column("d", SqlDataType::Decimal(None)),
-            column("t", SqlDataType::String),
-        ];
+    fn a_plain_decimal_column_keeps_every_digit() {
+        let columns = [column("d", SqlDataType::Decimal(None))];
         assert_eq!(
             coerced(&columns, "d", decimal("1.5")).expect("decimal columns keep exact decimals"),
             decimal("1.5")
@@ -720,10 +794,40 @@ mod tests {
                 .expect("a plain DECIMAL has no digit limit"),
             decimal("12345678901234567890.123456789")
         );
+    }
+
+    /// A number or boolean becomes text in a column declared as text only. A
+    /// column that stores another type as text keeps it.
+    #[test]
+    fn a_number_is_text_in_a_text_column_only() {
+        let mut undeclared = column("j", SqlDataType::String);
+        undeclared.raw_type = Some("JSONB".into());
+        let columns = [column("t", SqlDataType::String), undeclared];
+        for (value, text) in [
+            (SqlValue::Int(9), "9"),
+            (SqlValue::Bool(true), "true"),
+            (decimal("1.50"), "1.50"),
+        ] {
+            assert_eq!(
+                coerced(&columns, "t", value.clone()).expect(text),
+                SqlValue::String(text.into())
+            );
+            assert_eq!(coerced(&columns, "j", value.clone()).expect(text), value);
+        }
+    }
+
+    #[test]
+    fn json_text_holds_one_value_and_its_numbers() {
+        let columns = [column("j", SqlDataType::Json)];
+        let read = |text: &str| coerced(&columns, "j", SqlValue::String(text.into()));
+        assert_eq!(read(" 1.5 ").expect("number"), SqlValue::Float(1.5));
         assert_eq!(
-            coerced(&columns, "t", SqlValue::Int(9)).expect("text columns are untouched"),
-            SqlValue::Int(9)
+            read("12345678901234567890.5").expect("a number past f64"),
+            decimal("12345678901234567890.5")
         );
+        for text in ["2024-01-02", "{\"a\":1} x", "[1] [2]", ""] {
+            assert!(read(text).is_err(), "{text}");
+        }
     }
 
     fn decimal_5_2() -> SqlDataType {

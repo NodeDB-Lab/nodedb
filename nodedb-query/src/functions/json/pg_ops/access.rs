@@ -26,6 +26,11 @@ pub(super) fn require_pg_target<'a>(
     match v {
         Value::Null => Ok(None),
         Value::Object(_) | Value::Array(_) => Ok(Some(Cow::Borrowed(v))),
+        // A JSON column stores the document `5` or `true` as that scalar. It
+        // holds no key and no element.
+        Value::Bool(_) | Value::Integer(_) | Value::Float(_) | Value::Decimal(_) => {
+            Ok(Some(Cow::Borrowed(v)))
+        }
         Value::String(_) => Ok(Some(coerce_json_string(v))),
         other => Err(EvalError::ArgumentType {
             function,

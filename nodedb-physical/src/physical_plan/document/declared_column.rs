@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A declared numeric column of a schemaless document or KV collection.
+//! A declared scalar column of a schemaless document or KV collection.
 //!
 //! These engines store a row as a MessagePack map. The Data Plane re-types
 //! every value written to one of these columns by the rule the strict encoder
@@ -24,7 +24,7 @@ use nodedb_types::columnar::{ColumnDef, ColumnType, FloatWidth, IntWidth};
 pub struct DeclaredColumn {
     /// The field name, as the catalog records it.
     pub name: String,
-    /// `Int64`, `Float64`, or `Decimal` with or without a typmod.
+    /// The declared type. A `Decimal` carries its typmod, when it has one.
     pub column_type: ColumnType,
     /// The declared integer width. `SMALLINT` and `INTEGER` bound the value.
     pub int_width: Option<IntWidth>,
@@ -39,9 +39,9 @@ impl DeclaredColumn {
     /// The column `name` declared as `declared`, the DDL type text with its
     /// modifiers.
     ///
-    /// `Some` only for a type that fixes the stored numeric value: an
-    /// integer, a float, or a decimal. Every other declared type is stored
-    /// as given and returns `None`.
+    /// `Some` only for a type that fixes the stored value: a number, a
+    /// boolean, text, a UUID, an interval, or a vector. Every other declared
+    /// type is stored as given and returns `None`.
     pub fn from_declared(name: &str, declared: &str) -> Option<Self> {
         let column_type = ColumnType::from_declared_type(declared)?;
         if !fixes_stored_value(&column_type) {
@@ -58,19 +58,15 @@ impl DeclaredColumn {
 
     /// The typed schema column `column`, with its declared width.
     ///
-    /// `Some` for a column type that fixes the stored numeric value, as
-    /// [`Self::from_declared`] decides, and for a timestamp or UUID. A typed
-    /// schema stores a timestamp as an instant and a UUID in canonical lower
-    /// case, whichever route wrote its text.
+    /// `Some` for a column type that fixes the stored value, as
+    /// [`Self::from_declared`] decides, and for a timestamp. A typed schema
+    /// stores a timestamp as an instant, whichever route wrote its text.
     pub fn from_column_def(column: &ColumnDef) -> Option<Self> {
-        let typed_scalar = matches!(
+        let instant = matches!(
             column.column_type,
-            ColumnType::Timestamp
-                | ColumnType::Timestamptz
-                | ColumnType::Uuid
-                | ColumnType::Duration
+            ColumnType::Timestamp | ColumnType::Timestamptz
         );
-        (typed_scalar || fixes_stored_value(&column.column_type)).then(|| Self {
+        (instant || fixes_stored_value(&column.column_type)).then(|| Self {
             name: column.name.clone(),
             column_type: column.column_type,
             int_width: column.int_width,
@@ -80,13 +76,21 @@ impl DeclaredColumn {
     }
 }
 
-/// Whether a column of `column_type` fixes the numeric value it stores: an
-/// integer, a float, or a decimal. A plain `DECIMAL` fixes the value as a
-/// decimal at the scale it is given, and a `DECIMAL(p,s)` fits it to `s`.
+/// Whether a column of `column_type` fixes the value it stores. A plain
+/// `DECIMAL` fixes the value as a decimal at the scale it is given, and a
+/// `DECIMAL(p,s)` fits it to `s`. A text column holds the text of a number:
+/// a stored number would group, sort and match `LIKE` as a number.
 fn fixes_stored_value(column_type: &ColumnType) -> bool {
     matches!(
         column_type,
-        ColumnType::Int64 | ColumnType::Float64 | ColumnType::Decimal(_) | ColumnType::Vector(_)
+        ColumnType::Int64
+            | ColumnType::Float64
+            | ColumnType::Decimal(_)
+            | ColumnType::Vector(_)
+            | ColumnType::Bool
+            | ColumnType::String
+            | ColumnType::Uuid
+            | ColumnType::Duration
     )
 }
 
@@ -124,8 +128,7 @@ mod tests {
             DeclaredColumn::from_declared("n", "SMALLINT").expect("smallint")
         );
         assert!(
-            DeclaredColumn::from_column_def(&ColumnDef::nullable("t", ColumnType::String))
-                .is_none()
+            DeclaredColumn::from_column_def(&ColumnDef::nullable("t", ColumnType::Json)).is_none()
         );
         let uuid = DeclaredColumn::from_column_def(&ColumnDef::nullable("u", ColumnType::Uuid))
             .expect("uuid column");
@@ -141,7 +144,7 @@ mod tests {
             DeclaredColumn::from_declared("c", "VECTOR(3)").map(|d| d.column_type),
             Some(ColumnType::Vector(3))
         );
-        for declared in ["TEXT", "BOOL", "TIMESTAMP", "unknown"] {
+        for declared in ["JSONB", "TIMESTAMP", "unknown"] {
             assert!(
                 DeclaredColumn::from_declared("c", declared).is_none(),
                 "{declared}"

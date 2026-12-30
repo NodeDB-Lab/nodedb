@@ -177,18 +177,23 @@ fn json_string(text: &str) -> String {
 /// its last value. `Err` names why the text is not JSON, or which number no
 /// exact value holds.
 pub fn param_from_json_text(text: &str) -> Result<ParamValue, String> {
-    let value: sonic_rs::Value = sonic_rs::Deserializer::from_str(text)
-        .use_rawnumber()
-        .deserialize()
-        .map_err(|e| format!("invalid JSON: {e}"))?;
+    let value = parse_json_text(text)?;
     json_param(&value)
 }
 
-pub(crate) fn sql_value_from_json_text(text: &str) -> Result<crate::types::SqlValue, String> {
-    let value: sonic_rs::Value = sonic_rs::Deserializer::from_str(text)
-        .use_rawnumber()
+/// The one JSON value `text` spells. Text after the value, as in
+/// `2024-01-02`, is an error: the reader stops at the end of the number.
+fn parse_json_text(text: &str) -> Result<sonic_rs::Value, String> {
+    let mut reader = sonic_rs::Deserializer::from_str(text).use_rawnumber();
+    let value = reader
         .deserialize()
         .map_err(|e| format!("invalid JSON: {e}"))?;
+    reader.end().map_err(|e| format!("invalid JSON: {e}"))?;
+    Ok(value)
+}
+
+pub(crate) fn sql_value_from_json_text(text: &str) -> Result<crate::types::SqlValue, String> {
+    let value = parse_json_text(text)?;
     json_sql_value(&value)
 }
 

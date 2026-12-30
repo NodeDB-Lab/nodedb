@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! The write rule for a declared numeric column of a schemaless document or
+//! The write rule for a declared scalar column of a schemaless document or
 //! KV collection.
 //!
 //! A value meets [`coerce_declared_value`], the rule the strict and columnar
@@ -148,6 +148,10 @@ pub(crate) fn coerce_declared_body(
         let Some(field) = body.get(start..end) else {
             continue;
         };
+        // Text in a text column is stored as it is.
+        if column.column_type == ColumnType::String && is_msgpack_text(field) {
+            continue;
+        }
         let value =
             nodedb_types::value_from_msgpack(field).map_err(|e| crate::Error::Serialization {
                 format: "msgpack".into(),
@@ -187,6 +191,12 @@ pub(crate) fn coerce_declared_body(
         .map(|(name, bytes)| (*name, bytes.as_slice()))
         .collect();
     Ok(nodedb_query::msgpack_scan::merge_fields(&body, &pairs))
+}
+
+/// Whether `field` is a MessagePack string: `fixstr`, `str8`, `str16` or
+/// `str32`.
+fn is_msgpack_text(field: &[u8]) -> bool {
+    matches!(field.first(), Some(0xa0..=0xbf | 0xd9..=0xdb))
 }
 
 /// Re-type every declared field of a decoded row, in place.

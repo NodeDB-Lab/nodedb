@@ -68,6 +68,13 @@ fn req_interval_ms(v: &Value, position: usize) -> Result<i64, EvalError> {
             position,
             reason: format!("invalid positive interval \"{s}\""),
         })?,
+        Value::Duration(d) if d.micros <= 0 => {
+            return Err(EvalError::ArgumentValue {
+                function: "time_bucket",
+                position,
+                reason: "interval must be positive".into(),
+            });
+        }
         // Buckets are whole milliseconds. A finer interval is refused rather
         // than rounded to another width.
         Value::Duration(d) if d.micros % 1_000 != 0 => {

@@ -130,8 +130,8 @@ fn declared_vector_fields(coll: &StoredCollection) -> Vec<(String, usize)> {
         .collect()
 }
 
-/// The declared numeric columns of a schemaless collection, and the numeric
-/// and timestamp columns of a KV collection, which the Data Plane re-types on
+/// The declared scalar columns of a schemaless collection, and those and the
+/// timestamp columns of a KV collection, which the Data Plane re-types on
 /// every write.
 ///
 /// A schemaless collection reads them from its declared text. A KV
@@ -172,12 +172,16 @@ pub(crate) fn declared_columns(coll: &StoredCollection) -> Vec<DeclaredColumn> {
                     raw_body: raw == Some(column.name.as_str()),
                     ..column
                 })
-                // A raw body is text, so its timestamp stays the text given.
+                // A raw body is text, so a column that holds text or reads
+                // it back as text keeps the bytes given.
                 .filter(|column| {
                     !column.raw_body
                         || !matches!(
                             column.column_type,
-                            ColumnType::Timestamp | ColumnType::Timestamptz
+                            ColumnType::Timestamp
+                                | ColumnType::Timestamptz
+                                | ColumnType::Bool
+                                | ColumnType::String
                         )
                 })
                 .collect()

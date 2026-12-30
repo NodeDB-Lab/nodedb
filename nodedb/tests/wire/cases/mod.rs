@@ -935,4 +935,5 @@ mod where_scalar_subquery_shapes;
 mod window_constant_arguments;
 mod window_expr_nested_calls;
 mod write_verdict_sqlstate;
+mod written_scalar_types;
 mod ws_rpc_select_projection;
