@@ -12,6 +12,7 @@ use crate::control::state::SharedState;
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::create_propose::{Created, propose_if_free};
+use super::super::relation_taken::{RelationKind, held_by_another_kind};
 use super::create::err;
 
 /// `CREATE MATERIALIZED VIEW <name> [ON <coll>] STREAMING AS SELECT ... FROM <stream> ...`
@@ -48,16 +49,11 @@ pub(super) async fn create_streaming_mv(
         }]);
     }
     let catalog = state.credentials.catalog();
-    if catalog
-        .get_materialized_view(database_id.as_u64(), tenant_id, name)
-        .map_err(|e| err("XX000", e.to_string()))?
-        .is_some()
-        || catalog
-            .get_continuous_aggregate(database_id.as_u64(), tenant_id, name)
-            .map_err(|e| err("XX000", e.to_string()))?
-            .is_some()
-        || crate::control::server::pgwire::catalog::schema::catalog_collection_info(name).is_some()
-    {
+    let own = RelationKind::StreamingView;
+    if let Some(taken) = held_by_another_kind(catalog, database_id, tenant_id, name, own)? {
+        return Err(taken);
+    }
+    if crate::control::server::pgwire::catalog::schema::catalog_collection_info(name).is_some() {
         return Err(err("42P07", format!("relation '{name}' already exists")));
     }
 
@@ -139,6 +135,14 @@ pub(super) async fn create_streaming_mv(
             Ok(state
                 .mv_registry
                 .get_def(database_id, tenant_id, &name)
+                .is_some()
+                || held_by_another_kind(
+                    state.credentials.catalog(),
+                    database_id,
+                    tenant_id,
+                    &name,
+                    RelationKind::StreamingView,
+                )?
                 .is_some())
         }
     });

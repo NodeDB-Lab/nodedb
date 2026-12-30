@@ -53,3 +53,26 @@ async fn an_outer_column_in_an_expression_reads_the_outer_row() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_negated_comparison_with_a_null_outer_column_keeps_no_row() {
+    let server = TestServer::start().await;
+    for sql in [
+        "CREATE COLLECTION na (id INT PRIMARY KEY, k INT) WITH (engine='document_strict')",
+        "CREATE COLLECTION nb (id INT PRIMARY KEY, k INT) WITH (engine='document_strict')",
+        "INSERT INTO na (id, k) VALUES (1, 1), (2, NULL)",
+        "INSERT INTO nb (id, k) VALUES (1, 1), (2, 2), (3, NULL)",
+    ] {
+        server.exec(sql).await.expect(sql);
+    }
+    for predicate in [
+        "NOT (b.k = a.k)",
+        "NOT (a.k = b.k)",
+        "NOT (a.k > 5 OR b.k = a.k)",
+    ] {
+        let sql = format!(
+            "SELECT a.id, q.id FROM na a, LATERAL (SELECT b.id FROM nb b WHERE {predicate}) q"
+        );
+        assert_eq!(rows(&server, &sql).await, ["1|2"], "{predicate}");
+    }
+}

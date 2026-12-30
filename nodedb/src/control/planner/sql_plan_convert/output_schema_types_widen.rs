@@ -53,7 +53,7 @@ pub(super) fn common_expr_type<'a>(
 
 /// Safely widen two wire types when pgwire text and binary encoders accept
 /// both runtime cell representations under the widened type.
-fn widen_ddl_type(a: DdlColType, b: DdlColType) -> Option<DdlColType> {
+pub(super) fn widen_ddl_type(a: DdlColType, b: DdlColType) -> Option<DdlColType> {
     use DdlColType::{Float4, Float8, Int2, Int4, Int8, Numeric, Timestamp, Timestamptz};
     if a == b {
         return Some(a);

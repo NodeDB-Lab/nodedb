@@ -158,6 +158,9 @@ fn entry_for(
                         &array_id.name,
                     )?
                     .is_some()
+                || catalog
+                    .get_streaming_mv(database_id, tenant_id.as_u64(), &array_id.name)?
+                    .is_some()
             {
                 return Err(crate::Error::PlanError {
                     detail: format!(

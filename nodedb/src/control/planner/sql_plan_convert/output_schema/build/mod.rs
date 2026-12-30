@@ -7,6 +7,7 @@ mod constant;
 #[cfg(test)]
 mod fixtures;
 mod schema;
+mod set_operation;
 mod tail_star;
 mod whole_row;
 

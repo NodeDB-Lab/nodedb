@@ -73,9 +73,7 @@ pub fn set_op_branch<'p>(
     database_id: nodedb_types::DatabaseId,
 ) -> Result<SetOpBranch<'p>, SqlError> {
     let (plan, schema) = runnable_branch(catalog, branch, database_id)?;
-    let ordered = !schema.is_star
-        || schema.star.expanded
-        || star_order_known(branch, catalog, database_id, &[])?;
+    let ordered = positions_known(branch, &schema, catalog, database_id)?;
     if !ordered && !holds_one_name_per_column(&plan, &schema) {
         return Err(SqlError::FeatureNotSupported {
             detail: "a UNION, INTERSECT or EXCEPT branch selects `t.*` of a schemaless relation \
@@ -101,6 +99,19 @@ pub fn set_op_branch<'p>(
         beside_star,
         computed: schema.cp_computed,
     })
+}
+
+/// Whether the columns of `schema`, the schema of `branch`, stand in SELECT
+/// list order. A `*` over a schemaless source has no order.
+pub(super) fn positions_known(
+    branch: &SqlPlan,
+    schema: &OutputSchema,
+    catalog: &dyn SqlCatalog,
+    database_id: nodedb_types::DatabaseId,
+) -> Result<bool, SqlError> {
+    Ok(!schema.is_star
+        || schema.star.expanded
+        || star_order_known(branch, catalog, database_id, &[])?)
 }
 
 /// Whether the rows of `plan`, a branch over a join, key each output column

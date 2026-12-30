@@ -15,6 +15,7 @@
 //! An outer value that is NULL or missing makes a comparison unknown, so the
 //! filter keeps no row.
 
+use nodedb_query::Truth;
 use nodedb_query::expr::SqlExpr;
 use nodedb_types::Value;
 
@@ -66,7 +67,7 @@ fn bind_filter(f: ScanFilter, outer: &OuterRow, outer_alias: &str) -> crate::Res
                     ..f
                 };
                 Ok(constant(
-                    probe.matches_value(&probe_row(value), &builtin_crs())?,
+                    probe.eval_truth(&probe_row(value), &builtin_crs())?,
                 ))
             }
             None => Ok(ScanFilter {
@@ -99,20 +100,20 @@ fn bind_column_comparison(
         }),
         (None, Some(right)) => match outer_value(right)? {
             Some(value) => Ok(literal_filter(inner_field(&f.field), literal, value)),
-            None => Ok(constant(false)),
+            None => Ok(constant(Truth::Unknown)),
         },
         (Some(left), None) => match outer_value(left)? {
             Some(value) => Ok(literal_filter(inner_field(column), flipped(literal), value)),
-            None => Ok(constant(false)),
+            None => Ok(constant(Truth::Unknown)),
         },
         (Some(left), Some(right)) => match (outer_value(left)?, outer_value(right)?) {
             (Some(left), Some(right)) => {
                 let probe = literal_filter(PROBE_FIELD, literal, right);
                 Ok(constant(
-                    probe.matches_value(&probe_row(left), &builtin_crs())?,
+                    probe.eval_truth(&probe_row(left), &builtin_crs())?,
                 ))
             }
-            _ => Ok(constant(false)),
+            _ => Ok(constant(Truth::Unknown)),
         },
     }
 }
@@ -130,24 +131,28 @@ fn builtin_crs() -> nodedb_crs::CrsContext<'static> {
     nodedb_crs::CrsContext::builtin_only()
 }
 
-/// A filter that keeps every inner row when `keep`, and no row otherwise.
-fn constant(keep: bool) -> ScanFilter {
-    if keep {
-        ScanFilter {
-            field: String::new(),
-            op: FilterOp::MatchAll,
-            value: Value::Null,
-            clauses: Vec::new(),
-            expr: None,
+/// A filter that is `truth` for every inner row. An unknown one keeps no row,
+/// and its negation keeps none either.
+fn constant(truth: Truth) -> ScanFilter {
+    let value = match truth {
+        Truth::True => {
+            return ScanFilter {
+                field: String::new(),
+                op: FilterOp::MatchAll,
+                value: Value::Null,
+                clauses: Vec::new(),
+                expr: None,
+            };
         }
-    } else {
-        ScanFilter {
-            field: String::new(),
-            op: FilterOp::Expr,
-            value: Value::Null,
-            clauses: Vec::new(),
-            expr: Some(SqlExpr::Literal(Value::Bool(false))),
-        }
+        Truth::False => Value::Bool(false),
+        Truth::Unknown => Value::Null,
+    };
+    ScanFilter {
+        field: String::new(),
+        op: FilterOp::Expr,
+        value: Value::Null,
+        clauses: Vec::new(),
+        expr: Some(SqlExpr::Literal(value)),
     }
 }
 

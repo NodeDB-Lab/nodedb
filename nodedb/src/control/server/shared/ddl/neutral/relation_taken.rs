@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! The one namespace collections, materialized views, continuous aggregates
-//! and arrays share.
+//! The one namespace collections, materialized views, streaming views,
+//! continuous aggregates and arrays share.
 //!
 //! Each create checks its own kind, which `IF NOT EXISTS` can skip. This
 //! check answers for every other kind. It runs at the statement, under the
@@ -16,6 +16,7 @@ use crate::types::{DatabaseId, TenantId};
 pub(super) enum RelationKind {
     Collection,
     View,
+    StreamingView,
     Aggregate,
 }
 
@@ -47,6 +48,17 @@ pub(super) fn held_by_another_kind(
     {
         return taken(format!(
             "materialized view '{name}' already owns this collection name"
+        ));
+    }
+    // A read by name finds the collection first, so a streaming view of the
+    // same name is never read.
+    if own != RelationKind::StreamingView
+        && catalog
+            .get_streaming_mv(database_id, tenant_id, name)?
+            .is_some()
+    {
+        return taken(format!(
+            "relation '{name}' already exists as a streaming materialized view"
         ));
     }
     if own != RelationKind::Aggregate
