@@ -199,6 +199,9 @@ fn undo_slot(
     overlay
         .wal_surrogate_by_slot
         .restore(undo.surrogate, undo.prev_wal_surrogate);
+    if let Some(cache) = overlay.staged_unique.get_mut().as_mut() {
+        cache.dirty.insert(undo.surrogate);
+    }
 }
 
 impl TxnOverlay {
@@ -261,6 +264,9 @@ impl TxnOverlay {
         match entry {
             JournalEntry::Slot(undo) => undo_slot(&mut self.collections, &mut self.row_tags, undo),
             JournalEntry::Truncated { coll_key, prev } => {
+                if let Some(overlay) = self.collections.get_mut(&coll_key) {
+                    *overlay.staged_unique.get_mut() = None;
+                }
                 match prev {
                     Some(position) => self.truncated.insert(coll_key, position),
                     None => self.truncated.remove(&coll_key),
