@@ -124,6 +124,7 @@ pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -
             SqlValue::Timestamp(_) => DdlColType::Timestamp,
             SqlValue::Timestamptz(_) => DdlColType::Timestamptz,
             SqlValue::Decimal(_) => DdlColType::Numeric,
+            SqlValue::Uuid(_) => DdlColType::Uuid,
             // String / Null / Bytes / Array: no certain non-TEXT wire type —
             // stay Text.
             _ => DdlColType::Text,
@@ -177,30 +178,27 @@ pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -
                 _ => DdlColType::Text,
             }
         }
-        // A CASE yields one of its branches. When every non-NULL branch has
-        // one type, that is the CASE's type.
+        // A CASE yields one of its branches. When every non-NULL branch widens
+        // to one safe wire type, that is the CASE's type.
         SqlExpr::Case {
             when_then,
             else_expr,
             ..
-        } => {
-            let mut branch_types = when_then
+        } => super::output_schema_types_widen::common_expr_type(
+            when_then
                 .iter()
                 .map(|(_, then)| then)
-                .chain(else_expr.as_deref())
-                .filter(|branch| !matches!(branch, SqlExpr::Literal(SqlValue::Null)))
-                .map(|branch| infer_computed_expr_type_scoped(branch, types));
-            match branch_types.next() {
-                Some(first) if branch_types.all(|ty| ty == first) => first,
-                Some(_) | None => DdlColType::Text,
-            }
-        }
+                .chain(else_expr.as_deref()),
+            types,
+        ),
         // A cast yields its target type, or NULL.
         SqlExpr::Cast { to_type, .. } => cast_type(to_type),
-        // A math function is typed as the evaluator types its result. String
-        // functions and any other call are not certainly non-TEXT.
+        // Conditional and math functions take the evaluator's result type.
+        // String functions and any other call are not certainly non-TEXT.
         SqlExpr::Function { name, args, .. } => {
-            math_function_type(name, args, types).unwrap_or(DdlColType::Text)
+            super::output_schema_types_widen::conditional_function_type(name, args, types)
+                .or_else(|| math_function_type(name, args, types))
+                .unwrap_or(DdlColType::Text)
         }
         // Subqueries, wildcards and array literals stay Text.
         SqlExpr::Subquery(_) | SqlExpr::Wildcard | SqlExpr::ArrayLiteral(_) => DdlColType::Text,
@@ -321,40 +319,6 @@ fn math_function_type(name: &str, args: &[SqlExpr], types: ColumnTypes<'_>) -> O
         },
         "ceil" | "ceiling" | "floor" | "sign" => exact_or_float(),
         "now" | "current_timestamp" => DdlColType::Timestamptz,
-        "coalesce" => {
-            let mut arg_types = args
-                .iter()
-                .filter(|a| !matches!(a, SqlExpr::Literal(SqlValue::Null)))
-                .map(|a| infer_computed_expr_type_scoped(a, types));
-            let Some(mut acc) = arg_types.next() else {
-                return Some(DdlColType::Text);
-            };
-            for ty in arg_types {
-                if ty == acc {
-                    continue;
-                }
-                match (numeric_class(acc), numeric_class(ty)) {
-                    (Some(NumericClass::Integer), Some(NumericClass::Integer)) => {
-                        let rank = |c: DdlColType| match c {
-                            DdlColType::Int8 => 3,
-                            DdlColType::Int4 => 2,
-                            DdlColType::Int2 => 1,
-                            _ => 0,
-                        };
-                        acc = if rank(ty) > rank(acc) { ty } else { acc };
-                    }
-                    (Some(NumericClass::Float), Some(_)) | (Some(_), Some(NumericClass::Float)) => {
-                        acc = DdlColType::Float8;
-                    }
-                    (Some(NumericClass::Numeric), Some(NumericClass::Integer))
-                    | (Some(NumericClass::Integer), Some(NumericClass::Numeric)) => {
-                        acc = DdlColType::Numeric;
-                    }
-                    _ => return Some(DdlColType::Text),
-                }
-            }
-            acc
-        }
         "length" | "char_length" | "character_length" => DdlColType::Int8,
         "vector_distance"
         | "vector_cosine_distance"
@@ -451,6 +415,11 @@ pub fn infer_aggregate_type(
     agg: &AggregateExpr,
     types: &HashMap<String, DdlColType>,
 ) -> DdlColType {
+    infer_aggregate_type_scoped(agg, ColumnTypes::single(types))
+}
+
+/// Like [`infer_aggregate_type`], honoring [`ColumnTypes`] qualifier policy.
+pub fn infer_aggregate_type_scoped(agg: &AggregateExpr, types: ColumnTypes<'_>) -> DdlColType {
     match agg.function.as_str() {
         // A HyperLogLog estimate finalizes to a rounded integer.
         "count" | "approx_count_distinct" => DdlColType::Int8,
@@ -461,14 +430,13 @@ pub fn infer_aggregate_type(
         // The space-saving top-k finalizes to an array of
         // `{item, count, error}` objects.
         "approx_topk" => DdlColType::Json,
-        "min" | "max" => agg
-            .args
-            .first()
-            .map_or(DdlColType::Text, |arg| infer_computed_expr_type(arg, types)),
+        "min" | "max" => agg.args.first().map_or(DdlColType::Text, |arg| {
+            infer_computed_expr_type_scoped(arg, types)
+        }),
         "sum" => match agg
             .args
             .first()
-            .map(|arg| infer_computed_expr_type(arg, types))
+            .map(|arg| infer_computed_expr_type_scoped(arg, types))
         {
             Some(DdlColType::Int2 | DdlColType::Int4) => DdlColType::Int8,
             Some(DdlColType::Int8 | DdlColType::Numeric) => DdlColType::Numeric,
@@ -481,7 +449,7 @@ pub fn infer_aggregate_type(
         "avg" | "avg_distinct" => match agg
             .args
             .first()
-            .and_then(|arg| numeric_class(infer_computed_expr_type(arg, types)))
+            .and_then(|arg| numeric_class(infer_computed_expr_type_scoped(arg, types)))
         {
             Some(NumericClass::Float) => DdlColType::Float8,
             Some(NumericClass::Integer | NumericClass::Numeric) => DdlColType::Numeric,
