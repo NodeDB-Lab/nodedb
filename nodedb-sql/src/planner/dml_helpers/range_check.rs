@@ -33,9 +33,41 @@ pub(crate) fn coerce_and_check_rows(
     rows: &mut [Vec<(String, SqlValue)>],
     describing: bool,
 ) -> Result<()> {
+    // A timeseries write refuses a scalar aimed at a text column, so the
+    // scalar stays as written.
+    let kept = match info.engine {
+        EngineType::Timeseries => scalar_cells(rows),
+        _ => Vec::new(),
+    };
     coerce_rows_to_declared_types(&info.columns, rows, info.primary_key.as_deref(), describing)?;
+    for (row, cell, value) in kept {
+        let (name, coerced) = &mut rows[row][cell];
+        let text = info
+            .columns
+            .iter()
+            .any(|c| c.data_type == SqlDataType::String && c.name.eq_ignore_ascii_case(name));
+        if text {
+            *coerced = value;
+        }
+    }
     check_declared_int_ranges(&info.columns, rows)?;
     check_declared_float_ranges(&info.columns, rows)
+}
+
+/// Each boolean or numeric cell of `rows`, by row and cell position.
+fn scalar_cells(rows: &[Vec<(String, SqlValue)>]) -> Vec<(usize, usize, SqlValue)> {
+    let mut cells = Vec::new();
+    for (row, values) in rows.iter().enumerate() {
+        for (cell, (_, value)) in values.iter().enumerate() {
+            if matches!(
+                value,
+                SqlValue::Bool(_) | SqlValue::Int(_) | SqlValue::Float(_) | SqlValue::Decimal(_)
+            ) {
+                cells.push((row, cell, value.clone()));
+            }
+        }
+    }
+    cells
 }
 
 /// Reject any integer value that does not fit its column's declared width.
