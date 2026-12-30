@@ -199,13 +199,44 @@ pub fn encode_pk(value: &nodedb_types::value::Value) -> Vec<u8> {
             let sortable = (*v as u64) ^ (1u64 << 63);
             sortable.to_be_bytes().to_vec()
         }
+        Value::Float(f) => {
+            let canonical = if f.is_nan() {
+                f64::NAN
+            } else if *f == 0.0 {
+                0.0
+            } else {
+                *f
+            };
+            let bits = canonical.to_bits();
+            let sortable = if bits & (1u64 << 63) == 0 {
+                bits ^ (1u64 << 63)
+            } else {
+                !bits
+            };
+            sortable.to_be_bytes().to_vec()
+        }
+        Value::Bool(b) => vec![u8::from(*b)],
         Value::String(s) => s.as_bytes().to_vec(),
-        Value::Uuid(s) => s.as_bytes().to_vec(),
-        Value::Decimal(d) => d.serialize().to_vec(),
+        Value::Uuid(s) => nodedb_types::id_gen::canonical_uuid(s)
+            .unwrap_or_else(|| s.clone())
+            .into_bytes(),
+        Value::Decimal(d) => {
+            let canonical = if d.is_zero() {
+                rust_decimal::Decimal::ZERO
+            } else {
+                d.normalize()
+            };
+            canonical.serialize().to_vec()
+        }
         Value::DateTime(dt) | Value::NaiveDateTime(dt) => {
             let sortable = (dt.micros as u64) ^ (1u64 << 63);
             sortable.to_be_bytes().to_vec()
         }
+        Value::Duration(d) => {
+            let sortable = (d.micros as u64) ^ (1u64 << 63);
+            sortable.to_be_bytes().to_vec()
+        }
+        Value::Bytes(b) => b.clone(),
         _ => format!("{value:?}").into_bytes(),
     }
 }
@@ -464,5 +495,32 @@ mod tests {
         let composite = encode_composite_pk(&[&a, &b]);
         assert_eq!(encode_pk(&Value::Array(vec![a.clone(), b])), composite);
         assert_eq!(encode_composite_pk(&[&a]), encode_pk(&a));
+    }
+
+    #[test]
+    fn equal_decimal_float_uuid_and_duration_keys_encode_identically() {
+        let dec = |s: &str| Value::Decimal(s.parse().expect("decimal"));
+        assert_eq!(encode_pk(&dec("1")), encode_pk(&dec("1.00")));
+        assert_eq!(encode_pk(&dec("1.5")), encode_pk(&dec("1.500")));
+        assert_eq!(encode_pk(&dec("0")), encode_pk(&dec("-0.00")));
+        assert_eq!(encode_pk(&dec("0.00")), encode_pk(&dec("-0.0")));
+
+        assert_eq!(
+            encode_pk(&Value::Float(-0.0)),
+            encode_pk(&Value::Float(0.0))
+        );
+        assert!(encode_pk(&Value::Float(-1.5)) < encode_pk(&Value::Float(0.0)));
+        assert!(encode_pk(&Value::Float(0.0)) < encode_pk(&Value::Float(1.5)));
+        assert!(encode_pk(&Value::Float(f64::INFINITY)) < encode_pk(&Value::Float(f64::NAN)));
+
+        assert_eq!(
+            encode_pk(&Value::Uuid("550E8400-E29B-41D4-A716-446655440000".into())),
+            encode_pk(&Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into()))
+        );
+
+        let d1 = Value::Duration(nodedb_types::NdbDuration::from_micros(-10));
+        let d2 = Value::Duration(nodedb_types::NdbDuration::from_micros(10));
+        assert!(encode_pk(&d1) < encode_pk(&d2));
+        assert_eq!(encode_pk(&Value::Bytes(vec![0x0a, 0x0b])), vec![0x0a, 0x0b]);
     }
 }

@@ -165,6 +165,23 @@ async fn equal_decimal_primary_keys_share_one_row_across_dml_paths() {
             "{engine}: delete via 1.00"
         );
     }
+
+    // Unscaled DECIMAL primary key on columnar normalizes scale and -0.00.
+    for sql in [
+        "CREATE COLLECTION dec_pk_unscaled_col (k DECIMAL PRIMARY KEY, v INT) WITH (engine='columnar')",
+        "INSERT INTO dec_pk_unscaled_col (k, v) VALUES (1, 10)",
+    ] {
+        srv.exec(sql).await.expect(sql);
+    }
+    srv.expect_error(
+        "INSERT INTO dec_pk_unscaled_col (k, v) VALUES (1.00, 20)",
+        "23505",
+    )
+    .await;
+    assert_eq!(
+        rows(&srv, "SELECT v FROM dec_pk_unscaled_col WHERE k = 1.00").await,
+        ["10"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
