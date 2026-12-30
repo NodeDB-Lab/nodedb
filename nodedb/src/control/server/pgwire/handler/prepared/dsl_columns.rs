@@ -83,6 +83,17 @@ fn is_graph_rag_fusion_sql(sql: &str) -> bool {
             .is_some_and(|w| w.eq_ignore_ascii_case("FUSION"))
 }
 
+fn graph_algo_name(sql: &str) -> Option<String> {
+    let mut words = skip_leading_ws_and_comments(sql).split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("GRAPH") {
+        return None;
+    }
+    if !words.next()?.eq_ignore_ascii_case("ALGO") {
+        return None;
+    }
+    Some(words.next()?.to_ascii_uppercase())
+}
+
 pub(super) fn dsl_result_columns(sql: &str) -> Vec<ResultColumn> {
     // The router recognises an introspection statement by its text.
     if let Some(spec) = crate::control::server::shared::ddl::neutral::router::describe_columns(sql)
@@ -93,6 +104,17 @@ pub(super) fn dsl_result_columns(sql: &str) -> Vec<ResultColumn> {
         return spec_columns(
             crate::control::server::shared::ddl::neutral::graph_ops::GRAPH_RESULT_COLUMNS,
         );
+    }
+    // `GRAPH ALGO`'s schema depends only on the algorithm keyword. Resolve it
+    // before calling `ddl_ast::parse` because placeholder substitution turns
+    // `FROM $1` into `FROM NULL`, which `Cursor::value` rejects.
+    if let Some(algorithm) = graph_algo_name(sql)
+        && let Some(names) =
+            crate::control::server::shared::ddl::neutral::graph_ops::algo::algo_result_columns(
+                &algorithm,
+            )
+    {
+        return text_columns(names.into_iter().map(str::to_string).collect());
     }
     if is_graph_rag_fusion_sql(sql) {
         return crate::control::server::response_shape::compose::graph_rag::HIT_COLUMNS
