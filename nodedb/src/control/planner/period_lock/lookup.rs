@@ -92,6 +92,14 @@ pub(super) async fn lookup_period_surrogate(
     .await
 }
 
+/// Extract the text status value from a decoded period-lock reference row.
+pub(super) fn reference_status<'a>(
+    row: &'a nodedb_types::Value,
+    status_column: &str,
+) -> Option<&'a str> {
+    row.get(status_column).and_then(nodedb_types::Value::as_str)
+}
+
 /// Refuse the gated write when the reference row, read through the open
 /// transaction's staging overlay, is not in an allowed status.
 ///
@@ -106,7 +114,7 @@ pub(super) async fn refuse_a_row_an_earlier_statement_locked(
     surrogate: Surrogate,
 ) -> crate::Result<()> {
     let ref_collection = nodedb_types::QualifiedCollection::new(scope.database_id, &def.ref_table);
-    let Some(row) = crate::control::planner::materialized_sum::recon::recon_point_row(
+    let Some(row) = crate::control::planner::materialized_sum::recon::recon_point_row_value(
         scope.state,
         scope.tenant_id,
         scope.database_id,
@@ -119,10 +127,7 @@ pub(super) async fn refuse_a_row_an_earlier_statement_locked(
     else {
         return Ok(());
     };
-    let Some(status) = row
-        .get(def.status_column.as_str())
-        .and_then(|value| value.as_str())
-    else {
+    let Some(status) = reference_status(&row, def.status_column.as_str()) else {
         return Ok(());
     };
     if def

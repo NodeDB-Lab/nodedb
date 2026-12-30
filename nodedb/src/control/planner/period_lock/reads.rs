@@ -16,10 +16,10 @@ use nodedb_physical::physical_task::PhysicalTask;
 use nodedb_types::{CollectionKey, QualifiedCollection, StorageKey};
 
 use super::gate::period_lock_targets;
-use super::lookup::body_period_key;
+use super::lookup::{body_period_key, reference_status};
 use crate::control::planner::calvin::TxnReads;
 use crate::control::planner::materialized_sum::SourceCoercer;
-use crate::control::planner::materialized_sum::recon::{read_cut, recon_point_row};
+use crate::control::planner::materialized_sum::recon::{read_cut, recon_point_row_value};
 use crate::control::security::catalog::PeriodLockDef;
 use crate::control::server::shared::session::read_set::{
     EngineTag, ReadKey, ReadPoint, ReadSetEntry,
@@ -108,7 +108,7 @@ impl GatedWrite<'_> {
         state: &SharedState,
         target: &ResolvedSumTarget,
     ) -> crate::Result<()> {
-        let row = recon_point_row(
+        let row = recon_point_row_value(
             state,
             self.task.tenant_id,
             self.task.database_id,
@@ -121,10 +121,7 @@ impl GatedWrite<'_> {
         let Some(row) = row else {
             return Err(self.period_locked());
         };
-        let Some(status) = row
-            .get(self.def.status_column.as_str())
-            .and_then(|status| status.as_str())
-        else {
+        let Some(status) = reference_status(&row, self.def.status_column.as_str()) else {
             return Err(crate::Error::PeriodLockMisconfigured {
                 collection: self.collection.clone(),
                 ref_table: self.def.ref_table.clone(),

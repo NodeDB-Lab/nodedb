@@ -11,7 +11,7 @@
 //! resolves from the plan; the one the row is leaving is readable only from
 //! the stored image.
 //!
-//! [`recon_point_row`] is the only plan-time source read: two readers can
+//! [`recon_point_row_value`] is the only plan-time source read: two readers can
 //! disagree about where a collection lives, and the Data Plane never
 //! resolves this itself (the pk→surrogate map is catalog state, off-limits
 //! cross-plane). [`binding_join_keys`](crate::query::binding_join_keys)

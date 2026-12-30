@@ -159,3 +159,20 @@ fn body_period_key_evaluates_generated_and_coerces_uuid_and_int() {
         Some("2")
     );
 }
+
+#[test]
+fn reference_status_extracts_text_from_typed_row() {
+    use nodedb_types::Value;
+    use std::collections::HashMap;
+
+    let row = Value::Object(HashMap::from([
+        ("status".into(), Value::String("OPEN".into())),
+        ("num".into(), Value::Integer(1)),
+        ("empty".into(), Value::Null),
+    ]));
+    assert_eq!(super::reference_status(&row, "status"), Some("OPEN"));
+    assert_eq!(super::reference_status(&row, "num"), None);
+    assert_eq!(super::reference_status(&row, "empty"), None);
+    assert_eq!(super::reference_status(&row, "missing"), None);
+    assert_eq!(super::reference_status(&Value::Null, "status"), None);
+}

@@ -12,7 +12,7 @@
 //! A `PointUpdate` / `PointDelete` names ONE row and carries no body either — an
 //! update carries field assignments, a delete carries only a key — so its join
 //! key is likewise only readable from the stored row.
-//! [`recon_point_row`] reads that one row through the SAME routing, so there is
+//! [`recon_point_row_value`] reads that one row through the SAME routing, so there is
 //! one way to read a source row at plan time rather than two that can disagree
 //! about where the collection lives.
 //!
@@ -112,63 +112,6 @@ pub(in crate::control::planner) async fn recon_scan_row_values(
     Ok(rows)
 }
 
-/// Read the ONE stored row `surrogate` addresses, or `None` when no such row
-/// exists.
-///
-/// The point-shaped counterpart of [`recon_scan_row_values`], for the write plans that
-/// name a single row and carry no body: `PointUpdate` and `PointDelete` read
-/// their join key off this image, and `PointPut` / `Upsert` read off it the join
-/// key the row is ABOUT to leave, which the submitted body cannot report.
-///
-/// `None` is the ordinary answer, not a failure: an upsert that inserts, and an
-/// update or delete whose primary key matches nothing, all rewrite no stored row
-/// and so owe no target anything.
-///
-/// Identity is the surrogate, exactly as on the write path — `document_id` is
-/// the user-facing primary key and carries no storage addressing.
-///
-/// `txn_id` is the open transaction the statement runs in, `None` outside a
-/// transaction block. A row this transaction staged reads as staged, and a row
-/// it staged a delete of reads as absent.
-pub(crate) async fn recon_point_row(
-    state: &SharedState,
-    tenant_id: TenantId,
-    database_id: DatabaseId,
-    txn_id: Option<TxnId>,
-    collection: &str,
-    document_id: &str,
-    surrogate: Surrogate,
-) -> crate::Result<Option<serde_json::Value>> {
-    let get_plan = PhysicalPlan::Document(DocumentOp::PointGet {
-        collection: nodedb_types::QualifiedCollection::from_stored(
-            database_id,
-            collection.to_owned(),
-        )?,
-        document_id: document_id.to_owned(),
-        surrogate: Some(surrogate),
-        pk_bytes: document_id.as_bytes().to_vec(),
-        // No RLS filters, for the same reason the recon scan carries none: this
-        // read decides which TOTAL a write moves, not what a principal can see.
-        // Filtering it will let a row the caller cannot read leave its
-        // contribution stranded on a target forever.
-        rls_filters: Vec::new(),
-        system_time: nodedb_types::SystemTimeScope::Current,
-        valid_at_ms: None,
-        include_version: false,
-    });
-
-    let payloads =
-        execute_read(state, tenant_id, database_id, txn_id, collection, get_plan).await?;
-    // A point get answers with the row's normalized MessagePack body, and with
-    // an EMPTY payload when the row is absent.
-    Ok(payloads
-        .iter()
-        .find(|payload| !payload.is_empty())
-        .and_then(|payload| {
-            crate::data::executor::response_codec::decode_body_plain_json(payload.as_slice()).ok()
-        }))
-}
-
 /// Run one read plan through the gateway, returning the raw payloads.
 ///
 /// A bare local dispatch on a coordinator that does not host the collection's
@@ -205,8 +148,17 @@ async fn execute_read(
     Ok(outcome.payloads)
 }
 
-/// Typed counterpart of [`recon_point_row`], preserving `nodedb_types::Value`
-/// tags so plan-time assignment evaluation matches the Data Plane.
+/// Read the ONE stored row `surrogate` addresses as a typed `nodedb_types::Value`,
+/// or `None` when no such row exists.
+///
+/// The point-shaped counterpart of [`recon_scan_row_values`], preserving
+/// `nodedb_types::Value` tags so plan-time evaluation and status checks match
+/// the Data Plane without a JSON round-trip.
+///
+/// Identity is the surrogate, exactly as on the write path — `document_id` is
+/// the user-facing primary key and carries no storage addressing. `txn_id` is
+/// the open transaction the statement runs in, `None` outside a transaction
+/// block.
 pub(crate) async fn recon_point_row_value(
     state: &SharedState,
     tenant_id: TenantId,
