@@ -157,7 +157,10 @@ async fn create_and_drop_index_reach_every_replica() {
     }
 
     // Every insert wrote its top-level `email` entry, so every row is held.
-    let first: BTreeSet<String> = ROWS.iter().map(|(_, email, _)| email.to_string()).collect();
+    let first: BTreeSet<String> = ROWS
+        .iter()
+        .map(|(_, email, _)| format!("s:{email}"))
+        .collect();
     every_node_serves(&cluster, &first, "after the inserts").await;
 
     exec(
@@ -192,14 +195,17 @@ async fn create_and_drop_index_reach_every_replica() {
     let second: BTreeSet<String> = ROWS
         .iter()
         .filter(|(_, _, status)| *status == "active")
-        .map(|(id, _, _)| second_email(id))
+        .map(|(id, _, _)| format!("s:{}", second_email(id)))
         .collect();
     every_node_serves(&cluster, &second, "after the second CREATE INDEX").await;
 
     // The partial owner leaves, and the full top-level entries are written
     // again in their own shape.
     exec(&cluster, &format!("DROP INDEX {INDEX}")).await;
-    let all_second: BTreeSet<String> = ROWS.iter().map(|(id, _, _)| second_email(id)).collect();
+    let all_second: BTreeSet<String> = ROWS
+        .iter()
+        .map(|(id, _, _)| format!("s:{}", second_email(id)))
+        .collect();
     every_node_serves(&cluster, &all_second, "after the second DROP INDEX").await;
 
     cluster.shutdown().await;
