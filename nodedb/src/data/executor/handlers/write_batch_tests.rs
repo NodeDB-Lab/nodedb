@@ -177,6 +177,13 @@ fn poll_write_batch_rejects_over_budget_put_and_commits_healthy_sibling() {
     );
     assert_eq!(r2.request_id.as_u64(), 2);
     assert_eq!(r2.status, Status::Ok);
+    assert_eq!(
+        crate::control::server::shared::sql::staging_predicates::extract_affected_count(
+            &r2.payload
+        ),
+        Some(1),
+        "coalesced PointPut response must report affected == 1"
+    );
 
     // Rejected put was never applied; healthy sibling was committed.
     assert!(
