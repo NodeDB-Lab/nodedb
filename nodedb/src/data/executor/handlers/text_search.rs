@@ -236,6 +236,7 @@ impl CoreLoop {
             .as_ref()
             .map_or(body_format, |rows| rows.format());
         let identity_column = self.identity_column(database_id, tid, collection);
+        let vector_field = self.vector_primary_field(database_id, tid, collection);
         let mut rows: Vec<DocumentRow> = Vec::new();
         let mut surrogates: Vec<Surrogate> = Vec::new();
         for (surrogate, score, fuzzy) in hits {
@@ -273,6 +274,20 @@ impl CoreLoop {
                 None => serde_json::Value::Object(serde_json::Map::new()),
             };
             if let serde_json::Value::Object(ref mut map) = value {
+                if bytes_opt.is_some()
+                    && let Some(ref vfield) = vector_field
+                {
+                    let vec_data =
+                        self.current_primary_vector(txn_id, &coll_key, vfield, surrogate, at)?;
+                    let arr: Vec<serde_json::Value> = vec_data
+                        .into_iter()
+                        .map(|x| {
+                            serde_json::Number::from_f64(f64::from(x))
+                                .map_or(serde_json::Value::Null, serde_json::Value::Number)
+                        })
+                        .collect();
+                    map.insert(vfield.clone(), serde_json::Value::Array(arr));
+                }
                 map.insert(
                     "score".to_string(),
                     serde_json::Value::Number(
