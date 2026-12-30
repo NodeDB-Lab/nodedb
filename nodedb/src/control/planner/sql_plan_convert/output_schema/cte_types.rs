@@ -252,6 +252,14 @@ fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, Out
             return None;
         }
         beside.push(column.display_name.clone());
+        // A computed entry under an internal key is written under that key,
+        // which no star column shares.
+        if column
+            .lookup_key
+            .starts_with(nodedb_query::expr::COMPUTED_KEY_MARK)
+        {
+            continue;
+        }
         column.lookup_key = if starred.contains(&column.display_name) {
             qualify_entry(&mut plan, &column.display_name)?
         } else {

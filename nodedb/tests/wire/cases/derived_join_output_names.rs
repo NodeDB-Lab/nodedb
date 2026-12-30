@@ -261,3 +261,29 @@ async fn a_column_alias_list_names_the_values_of_the_body() {
         .await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expression_beside_a_side_star_keeps_its_value() {
+    let server = TestServer::start().await;
+    for engine in ENGINES {
+        let (p, b) = people_and_books(&server, engine).await;
+        let body =
+            format!("SELECT y.*, upper(x.name) AS owner FROM {p} x JOIN {b} y ON x.id = y.tid");
+        // The column order of a `*` differs by engine, so each row is read
+        // for the value the expression gives.
+        for sql in [
+            format!("SELECT * FROM ({body}) q"),
+            format!("WITH q AS ({body}) SELECT * FROM q"),
+        ] {
+            let rows = server.query_rows(&sql).await.expect(&sql);
+            assert_eq!(rows.len(), 2, "{engine}: {sql}");
+            for row in rows {
+                assert_eq!(
+                    row.last().map(String::as_str),
+                    Some("ALI"),
+                    "{engine}: {sql}"
+                );
+            }
+        }
+    }
+}
