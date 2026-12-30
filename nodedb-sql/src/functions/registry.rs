@@ -401,6 +401,7 @@ mod tests {
                 "current_timestamp",
                 "localtimestamp",
                 "current_date",
+                "pg_date_diff",
                 "current_time",
                 "localtime",
                 "datetime",

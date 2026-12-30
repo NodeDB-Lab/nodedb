@@ -27,23 +27,22 @@ pub(super) fn type_window_columns(
     if windows.is_empty() {
         return;
     }
-    let scoped = |map| {
-        if joined {
-            ColumnTypes::join(map)
-        } else {
-            ColumnTypes::single(map)
-        }
-    };
     let calls: Vec<(String, DdlColType)> = windows
         .iter()
-        .map(|spec| (spec.alias.clone(), window_type(spec, scoped(&types))))
+        .map(|spec| {
+            (
+                spec.alias.clone(),
+                window_type(spec, scoped(&types, joined)),
+            )
+        })
         .collect();
     types.extend(calls);
     for entry in projection {
         let (key, ty) = match entry {
-            Projection::Computed { expr, alias } => {
-                (alias, infer_computed_expr_type_scoped(expr, scoped(&types)))
-            }
+            Projection::Computed { expr, alias } => (
+                alias,
+                infer_computed_expr_type_scoped(expr, scoped(&types, joined)),
+            ),
             Projection::Column(name) if windows.iter().any(|w| w.alias == *name) => {
                 (name, types.get(name).copied().unwrap_or(DdlColType::Text))
             }
@@ -57,6 +56,14 @@ pub(super) fn type_window_columns(
                 column.ty = ty;
             }
         }
+    }
+}
+
+fn scoped(types: &HashMap<String, DdlColType>, joined: bool) -> ColumnTypes<'_> {
+    if joined {
+        ColumnTypes::join(types)
+    } else {
+        ColumnTypes::single(types)
     }
 }
 

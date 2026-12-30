@@ -10,6 +10,7 @@ use crate::resolver::expr::binary_ops::{convert_binary_op, convert_unary_op};
 use crate::resolver::expr::int_width::int_width_of;
 use crate::types::*;
 
+use super::date_arith::DateArith;
 use super::entry::convert_expr_depth;
 
 pub(super) fn convert_binary(
@@ -60,6 +61,11 @@ pub(super) fn convert_binary(
             left_expr, right_expr, scope,
         ));
     }
+    let (left_expr, right_expr) =
+        match super::date_arith::lower_date_arith(left_expr, op, right_expr, scope)? {
+            DateArith::Lowered(expr) => return Ok(expr),
+            DateArith::Operands(left, right) => (left, right),
+        };
     crate::planner::compare_type::refuse_number_with_interval(&left_expr, op, &right_expr, scope)?;
     let (left_expr, right_expr) =
         crate::planner::compare_type::mark_interval_operand(left_expr, op, right_expr, scope);

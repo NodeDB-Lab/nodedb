@@ -97,7 +97,8 @@ impl IntWidth {
             | CastType::Timestamptz
             | CastType::Duration
             | CastType::Json
-            | CastType::Jsonb => None,
+            | CastType::Jsonb
+            | CastType::Date => None,
         }
     }
 

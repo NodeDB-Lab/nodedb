@@ -5,7 +5,7 @@
 //! A type without a payload encodes as its tag, an unsigned integer. Tags
 //! are stable and MUST NOT be renumbered: Int=0, Float=1, String=2, Bool=3,
 //! Decimal=4, Uuid=5, Timestamp=6, Timestamptz=7, Duration=8, Int2=9, Int4=10,
-//! Json=11, Jsonb=12.
+//! Json=11, Jsonb=12, Date=13.
 //! `Decimal` encodes as the array `[4, precision | nil, scale | nil]`.
 
 use nodedb_types::columnar::DecimalTypmod;
@@ -37,6 +37,8 @@ pub enum CastType {
     Json,
     /// `JSONB`.
     Jsonb,
+    /// `DATE`. The value is the text `YYYY-MM-DD`.
+    Date,
 }
 
 const TAG_INT: u64 = 0;
@@ -52,6 +54,7 @@ const TAG_INT2: u64 = 9;
 const TAG_INT4: u64 = 10;
 const TAG_JSON: u64 = 11;
 const TAG_JSONB: u64 = 12;
+const TAG_DATE: u64 = 13;
 
 impl CastType {
     /// The cast type a SQL type name names, as the planner prints it:
@@ -88,6 +91,7 @@ impl CastType {
             "DURATION" | "INTERVAL" => Self::Duration,
             "JSON" => Self::Json,
             "JSONB" => Self::Jsonb,
+            "DATE" => Self::Date,
             "NUMERIC" | "DECIMAL" | "DEC" => Self::Decimal(match args {
                 None => None,
                 Some(args) => Some(decimal_typmod(args)?),
@@ -126,6 +130,7 @@ impl zerompk::ToMessagePack for CastType {
             Self::Int4 => TAG_INT4,
             Self::Json => TAG_JSON,
             Self::Jsonb => TAG_JSONB,
+            Self::Date => TAG_DATE,
             Self::Decimal(typmod) => {
                 writer.write_array_len(3)?;
                 writer.write_u64(TAG_DECIMAL)?;
@@ -163,6 +168,7 @@ impl<'a> zerompk::FromMessagePack<'a> for CastType {
                 TAG_INT4 => Ok(Self::Int4),
                 TAG_JSON => Ok(Self::Json),
                 TAG_JSONB => Ok(Self::Jsonb),
+                TAG_DATE => Ok(Self::Date),
                 other => Err(zerompk::Error::InvalidMarker(
                     u8::try_from(other).unwrap_or(u8::MAX),
                 )),

@@ -64,7 +64,8 @@ pub(super) fn fold_cast(inner: SqlValue, to_type: &str) -> FoldResult {
                     | CastType::Timestamp
                     | CastType::Timestamptz
                     | CastType::Json
-                    | CastType::Jsonb),
+                    | CastType::Jsonb
+                    | CastType::Date),
                 ) => match nodedb_query::cast::eval_cast(&sql_to_ndb_value(inner), &cast_type) {
                     Ok(value) => Ok(Some(ndb_to_sql_value(value))),
                     Err(e) => eval_failure(e),

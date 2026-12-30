@@ -121,3 +121,43 @@ async fn a_window_call_announces_its_type() {
         assert_eq!(numbers, [1, 2], "{engine}: binary row numbers");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_date_is_a_day() {
+    let server = TestServer::start().await;
+    for engine in ENGINES {
+        let t = table(&server, "da", engine).await;
+        let update = format!("UPDATE {t} SET t = '2024-01-01 10:30:00' WHERE id = 1");
+        server.exec(&update).await.expect(&update);
+        for (item, expected) in [
+            ("t::date", "2024-01-01"),
+            ("t::date + 1", "2024-01-02"),
+            ("1 + t::date", "2024-01-02"),
+            ("t::date - 1", "2023-12-31"),
+            ("z::date - t::date", "1"),
+            ("t::date + INTERVAL '1 hour'", "2024-01-01 01:00:00"),
+            ("t - DATE '2024-01-01'", "10:30:00"),
+        ] {
+            let sql = format!("SELECT {item} FROM {t} WHERE id = 1");
+            let rows = server.query_text(&sql).await.expect(&sql);
+            assert_eq!(rows, [expected], "{engine}: {sql}");
+        }
+        for sql in [
+            format!("SELECT id FROM {t} WHERE t::date = '2024-01-01'"),
+            format!("SELECT count(*) FROM {t} WHERE t::date = DATE '2024-01-01' GROUP BY t::date"),
+        ] {
+            let rows = server.query_text(&sql).await.expect(&sql);
+            assert_eq!(rows, ["1"], "{engine}: {sql}");
+        }
+    }
+    for (sql, expected) in [
+        ("SELECT DATE '2024-01-03' - DATE '2024-01-01'", "2"),
+        ("SELECT DATE '2024-02-28' + 2", "2024-03-01"),
+    ] {
+        assert_eq!(
+            server.query_text(sql).await.expect(sql),
+            [expected],
+            "{sql}"
+        );
+    }
+}

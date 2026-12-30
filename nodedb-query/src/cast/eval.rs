@@ -20,7 +20,8 @@ use super::text::{parse_bool, parse_float8, parse_int, parse_numeric};
 /// - Text input follows PostgreSQL's input function for the type
 ///   ([`super::text`]). Text that spells no value of the type is
 ///   [`EvalError::InvalidTextRepresentation`] (`22P02`), or
-///   [`EvalError::InvalidDatetimeFormat`] (`22007`) for a timestamp.
+///   [`EvalError::InvalidDatetimeFormat`] (`22007`) for a timestamp or a date.
+/// - A timestamp casts to `DATE` as its day in UTC.
 /// - A float casts to `smallint`, `integer` or `bigint` rounded half to
 ///   even, a decimal rounded half away from zero. A result past the type's
 ///   range is [`EvalError::OutOfRange`] (`22003`).
@@ -71,6 +72,10 @@ pub fn eval_cast(val: &Value, to_type: &crate::expr::CastType) -> Result<Value, 
         },
         CastType::Json => to_json_text(val, "json")?,
         CastType::Jsonb => to_json_text(val, "jsonb")?,
+        CastType::Date => {
+            let day = instant(val, "date")?.components();
+            Value::String(format!("{:04}-{:02}-{:02}", day.year, day.month, day.day))
+        }
     })
 }
 

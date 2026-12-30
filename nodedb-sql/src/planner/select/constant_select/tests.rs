@@ -358,7 +358,17 @@ fn a_constant_select_evaluates_every_operator() {
 /// an answer.
 #[test]
 fn a_constant_cast_to_an_unknown_type_is_refused() {
-    let error = try_plan_select_sql("SELECT CAST('2024-01-01' AS date)")
-        .expect_err("no DATE value exists to answer with");
+    let error = try_plan_select_sql("SELECT CAST('10:00' AS time)")
+        .expect_err("no TIME value exists to answer with");
     assert!(matches!(error, SqlError::Unsupported { .. }), "{error:?}");
+}
+
+/// A cast to `date` answers with the day.
+#[test]
+fn a_constant_cast_to_date_is_answered() {
+    let plan = try_plan_select_sql("SELECT CAST('2024-01-01 10:00:00' AS date)").expect("planned");
+    let SqlPlan::ConstantResult { values, .. } = plan else {
+        panic!("expected a constant result, got {plan:?}");
+    };
+    assert_eq!(values, [SqlValue::String("2024-01-01".into())]);
 }

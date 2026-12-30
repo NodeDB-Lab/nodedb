@@ -223,6 +223,7 @@ fn cast_type(cast: &CastType) -> Option<&'static str> {
         CastType::Duration => "interval",
         CastType::Json => "json",
         CastType::Jsonb => "jsonb",
+        CastType::Date => "date",
     })
 }
 

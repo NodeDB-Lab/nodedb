@@ -22,6 +22,9 @@ pub(super) fn conditional_function_type(
     {
         return Some(common_expr_type(args.iter(), types));
     }
+    if name.eq_ignore_ascii_case("pg_date_diff") {
+        return Some(DdlColType::Int4);
+    }
     if name.eq_ignore_ascii_case("pg_json_concat") {
         return Some(DdlColType::Jsonb);
     }
