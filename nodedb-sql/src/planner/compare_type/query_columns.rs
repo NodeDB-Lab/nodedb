@@ -10,9 +10,9 @@ use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
-use crate::types::SqlCatalog;
+use crate::types::{SqlCatalog, SqlExpr};
 
-use super::operand_type::{OperandType, PgType, column_type, operand_type};
+use super::operand_type::{OperandType, PgType, operand_type, paired_column_type};
 
 /// The types of the columns `body` returns, in order. `None` when the plan
 /// cannot list them.
@@ -23,7 +23,7 @@ fn output_types(
     temporal: TemporalScope,
 ) -> Option<Vec<OperandType>> {
     crate::resolver::derived::listed_columns(catalog, body, functions, temporal)
-        .map(|columns| columns.iter().map(column_type).collect())
+        .map(|columns| columns.iter().map(paired_column_type).collect())
 }
 
 /// The two types, when both are known and no operator compares them.
@@ -80,7 +80,13 @@ pub(crate) fn refuse_unlike_subquery(
     else {
         return Ok(());
     };
-    match unlike(operand_type(&operand, &scope), column) {
+    let operand = match &operand {
+        SqlExpr::Column { table, name } => scope
+            .declared_column(table.as_deref(), name)
+            .map_or(OperandType::Unknown, paired_column_type),
+        other => operand_type(other, &scope),
+    };
+    match unlike(operand, column) {
         Some((l, r)) => Err(super::resolve::undefined(symbol, l, r)),
         None => Ok(()),
     }

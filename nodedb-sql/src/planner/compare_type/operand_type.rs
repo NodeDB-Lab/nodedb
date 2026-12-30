@@ -13,7 +13,7 @@
 
 use nodedb_query::CastType;
 use nodedb_query::cast::IntWidth;
-use nodedb_types::columnar::FloatWidth;
+use nodedb_types::columnar::{ColumnType, FloatWidth};
 
 use crate::resolver::ColumnScope;
 use crate::resolver::expr::int_width_of;
@@ -263,6 +263,26 @@ pub fn column_type(column: &ColumnInfo) -> OperandType {
         | SqlDataType::Geometry
         | SqlDataType::Json
         | SqlDataType::Unknown => OperandType::Unknown,
+    }
+}
+
+/// Whether `column` is declared `JSON` or `JSONB`. A typed schema holds the
+/// type itself. The other engines store the document as text and keep the
+/// declared name.
+pub(crate) fn is_json_column(column: &ColumnInfo) -> bool {
+    match column.raw_type.as_deref() {
+        Some(declared) => ColumnType::from_declared_type(declared) == Some(ColumnType::Json),
+        None => column.data_type == SqlDataType::Json,
+    }
+}
+
+/// The type of `column` beside another query's column. A comparison leaves a
+/// document to the run time, and a pairing of columns has to name it.
+pub(super) fn paired_column_type(column: &ColumnInfo) -> OperandType {
+    if is_json_column(column) {
+        OperandType::Typed(PG_JSONB)
+    } else {
+        column_type(column)
     }
 }
 

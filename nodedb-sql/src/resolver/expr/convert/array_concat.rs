@@ -11,14 +11,14 @@
 //! `NULL`) append `NULL` (`{1,NULL}`), while `ARRAY[1] || NULL` and
 //! `ARRAY[1] || NULL::int[]` concatenate arrays (`{1}`).
 
-use crate::planner::compare_type::{CompareClass, OperandType, operand_type};
+use crate::planner::compare_type::{CompareClass, OperandType, is_json_column, operand_type};
 use crate::resolver::ColumnScope;
 use crate::types::{BinaryOp, SqlDataType, SqlExpr, SqlValue};
 
 /// The expression `left || right` plans to: `array_append(left, right)` or
 /// `array_prepend(left, right)` when it pairs a known array operand with a
-/// known scalar operand, `pg_json_concat(left, right)` for two `jsonb`
-/// operands, else the `||` operator itself.
+/// known scalar operand, `pg_json_concat(left, right)` for a `jsonb` operand
+/// beside another one or an untyped literal, else the `||` operator itself.
 pub(super) fn lower_concat(left: SqlExpr, right: SqlExpr, scope: &ColumnScope<'_>) -> SqlExpr {
     let left_arr = is_array_expr(&left, scope);
     let right_arr = is_array_expr(&right, scope);
@@ -36,12 +36,18 @@ pub(super) fn lower_concat(left: SqlExpr, right: SqlExpr, scope: &ColumnScope<'_
             distinct: false,
         };
     }
-    if !left_arr && !right_arr && is_json(&left, scope) && is_json(&right, scope) {
-        return SqlExpr::Function {
-            name: "pg_json_concat".into(),
-            args: vec![left, right],
-            distinct: false,
-        };
+    if !left_arr && !right_arr {
+        let (left_json, right_json) = (is_json(&left, scope), is_json(&right, scope));
+        if (left_json || right_json)
+            && (left_json || is_text_literal(&left))
+            && (right_json || is_text_literal(&right))
+        {
+            return SqlExpr::Function {
+                name: "pg_json_concat".into(),
+                args: vec![as_document(left), as_document(right)],
+                distinct: false,
+            };
+        }
     }
     SqlExpr::BinaryOp {
         left: Box::new(left),
@@ -52,10 +58,37 @@ pub(super) fn lower_concat(left: SqlExpr, right: SqlExpr, scope: &ColumnScope<'_
 
 /// Whether `expr` is a `jsonb` value. `||` joins two of them as documents.
 fn is_json(expr: &SqlExpr, scope: &ColumnScope<'_>) -> bool {
-    matches!(
-        operand_type(expr, scope),
-        OperandType::Typed(pg) if pg.class == CompareClass::Json
-    )
+    match expr {
+        SqlExpr::Cast { to_type, .. } => to_type.trim().eq_ignore_ascii_case("jsonb"),
+        SqlExpr::Function { name, .. }
+            if matches!(name.as_str(), "pg_json_get" | "pg_json_path_get") =>
+        {
+            true
+        }
+        SqlExpr::Column { table, name } => scope
+            .declared_column(table.as_deref(), name)
+            .is_some_and(is_json_column),
+        _ => matches!(
+            operand_type(expr, scope),
+            OperandType::Typed(pg) if pg.class == CompareClass::Json
+        ),
+    }
+}
+
+fn is_text_literal(expr: &SqlExpr) -> bool {
+    matches!(expr, SqlExpr::Literal(SqlValue::String(_)))
+}
+
+/// `expr`, with an untyped literal read as `jsonb`.
+fn as_document(expr: SqlExpr) -> SqlExpr {
+    if is_text_literal(&expr) {
+        SqlExpr::Cast {
+            expr: Box::new(expr),
+            to_type: "JSONB".into(),
+        }
+    } else {
+        expr
+    }
 }
 
 fn is_array_raw_type(raw: &str) -> bool {

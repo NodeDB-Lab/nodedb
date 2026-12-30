@@ -61,6 +61,14 @@ pub(super) fn convert_binary(
             left_expr, right_expr, scope,
         ));
     }
+    let (left_expr, right_expr) = if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+        (
+            super::date_arith::mark_date_literal(left, left_expr),
+            super::date_arith::mark_date_literal(right, right_expr),
+        )
+    } else {
+        (left_expr, right_expr)
+    };
     let (left_expr, right_expr) =
         match super::date_arith::lower_date_arith(left_expr, op, right_expr, scope)? {
             DateArith::Lowered(expr) => return Ok(expr),

@@ -153,6 +153,10 @@ async fn a_date_is_a_day() {
     for (sql, expected) in [
         ("SELECT DATE '2024-01-03' - DATE '2024-01-01'", "2"),
         ("SELECT DATE '2024-02-28' + 2", "2024-03-01"),
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL '1 day'",
+            "2024-01-02 00:00:00",
+        ),
     ] {
         assert_eq!(
             server.query_text(sql).await.expect(sql),

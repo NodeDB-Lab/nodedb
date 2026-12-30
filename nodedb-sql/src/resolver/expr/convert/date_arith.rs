@@ -4,6 +4,7 @@
 //! time, so the planner, which knows the type, picks the operation.
 
 use nodedb_types::NdbDuration;
+use sqlparser::ast::{DataType, Expr};
 
 use crate::error::{Result, SqlError};
 use crate::planner::compare_type::{CompareClass, OperandType, operand_type};
@@ -55,6 +56,19 @@ pub(super) fn lower_date_arith(
         (true, false) => DateArith::Operands(cast(left, "TIMESTAMP"), right),
         (false, true) => DateArith::Operands(left, cast(right, "TIMESTAMP")),
     })
+}
+
+/// `converted` cast to `DATE` when `written` is a `DATE '...'` literal. The
+/// literal converts to plain text, which a comparison coerces to the type of
+/// its other side. An operator needs the type the text was written with.
+pub(super) fn mark_date_literal(written: &Expr, converted: SqlExpr) -> SqlExpr {
+    match written {
+        Expr::Nested(inner) => mark_date_literal(inner, converted),
+        Expr::TypedString(literal) if literal.data_type == DataType::Date => {
+            cast(converted, "DATE")
+        }
+        _ => converted,
+    }
 }
 
 /// `date` moved by `days` days.

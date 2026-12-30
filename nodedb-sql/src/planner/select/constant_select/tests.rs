@@ -372,3 +372,51 @@ fn a_constant_cast_to_date_is_answered() {
     };
     assert_eq!(values, [SqlValue::String("2024-01-01".into())]);
 }
+
+/// `+` and `-` read a `DATE` operand as a day.
+#[test]
+fn constant_dates_add_and_subtract_days() {
+    for (expr, expected) in [
+        ("DATE '2024-01-03' - DATE '2024-01-01'", SqlValue::Int(2)),
+        (
+            "(DATE '2024-01-01') + 1",
+            SqlValue::String("2024-01-02".into()),
+        ),
+        (
+            "'2024-01-01'::date - 1",
+            SqlValue::String("2023-12-31".into()),
+        ),
+    ] {
+        let sql = format!("SELECT {expr}");
+        let SqlPlan::ConstantResult { values, .. } = plan_select_sql(&sql) else {
+            panic!("{sql} must fold");
+        };
+        assert_eq!(values, [expected], "{sql}");
+    }
+    let error = try_plan_select_sql("SELECT DATE '2024-01-03' + DATE '2024-01-01'")
+        .expect_err("two dates have no sum");
+    assert!(
+        matches!(error, SqlError::UndefinedOperator { .. }),
+        "{error:?}"
+    );
+}
+
+/// `||` joins two documents, and a document with an untyped literal.
+#[test]
+fn constant_documents_concatenate() {
+    for expr in [
+        "'[1]'::jsonb || '[2]'::jsonb",
+        "'[1]'::jsonb || '[2]'",
+        "'1'::jsonb || '2'::jsonb",
+    ] {
+        let sql = format!("SELECT {expr}");
+        let SqlPlan::ConstantResult { values, .. } = plan_select_sql(&sql) else {
+            panic!("{sql} must fold");
+        };
+        assert_eq!(
+            values,
+            [SqlValue::Array(vec![SqlValue::Int(1), SqlValue::Int(2)])],
+            "{sql}"
+        );
+    }
+}

@@ -39,13 +39,15 @@ pub(super) fn type_window_columns(
     types.extend(calls);
     for entry in projection {
         let (key, ty) = match entry {
+            Projection::Computed { alias: name, .. } | Projection::Column(name)
+                if windows.iter().any(|w| w.alias == *name) =>
+            {
+                (name, types.get(name).copied().unwrap_or(DdlColType::Text))
+            }
             Projection::Computed { expr, alias } => (
                 alias,
                 infer_computed_expr_type_scoped(expr, scoped(&types, joined)),
             ),
-            Projection::Column(name) if windows.iter().any(|w| w.alias == *name) => {
-                (name, types.get(name).copied().unwrap_or(DdlColType::Text))
-            }
             Projection::Column(_)
             | Projection::CpComputed { .. }
             | Projection::Star
