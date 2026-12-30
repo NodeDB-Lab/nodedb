@@ -24,11 +24,13 @@ use super::proposer_wiring::wire_proposers;
 fn bootstrap_listener_addr(
     mut transport_addr: std::net::SocketAddr,
 ) -> crate::Result<std::net::SocketAddr> {
+    // `+ 1` is reserved for the default SWIM failure-detector port; use `+ 2`
+    // so a minimal `[cluster]` config without `swim_listen` starts cleanly.
     let port = transport_addr
         .port()
-        .checked_add(1)
+        .checked_add(2)
         .ok_or_else(|| crate::Error::Config {
-            detail: "cluster transport port 65535 leaves no bootstrap-listener port".into(),
+            detail: "cluster transport port 65534..=65535 leaves no bootstrap-listener port".into(),
         })?;
     transport_addr.set_port(port);
     Ok(transport_addr)
