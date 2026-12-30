@@ -7,6 +7,27 @@ NodeDB uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.7.3] - 2026-12-30
+
+Reliability, performance, SQL correctness, and client transaction release.
+
+### Added
+
+- **Indexed document range scans and `ORDER BY ... LIMIT`:** range filters (`<`, `<=`, `>`, `>=`, `BETWEEN`) and ascending or descending `ORDER BY ... LIMIT` queries on indexed document columns now stream directly from the secondary index in true numeric, decimal, boolean, or text order and stop as soon as the requested limit is reached. Existing stores upgrade their secondary indexes in place on startup while preserving bitemporal history.
+- **Shared transactions across server and embedded clients:** the shared Rust client interface now supports atomic multi-statement transactions with automatic rollback on drop, uniform detection of retryable serialization conflicts (`40001`), and a built-in conflict retry helper with jittered backoff.
+- **Nested CTEs and `LATERAL` `FETCH FIRST` support:** nested `WITH` clauses and standard SQL `FETCH FIRST` / `FETCH NEXT` row bounds inside `LATERAL` subqueries now work consistently with `LIMIT`.
+
+### Fixed
+
+- **Transactions, sync, and cluster reliability:** resolved cross-shard commit stalls caused by read-reservation lock-order inversions under concurrent transactions; preserved cross-device edits during CRDT sync by carrying row CRDT history on sync pushes/snapshots and merging competing row containers deterministically; eliminated quadratic slowdown on multi-row inserts into collections with `UNIQUE` indexes inside a transaction; fixed concurrent native document writes returning spurious missing-count errors; separated the default cluster bootstrap listener port from the failure-detector port so `[cluster]` configs start cleanly without extra port overrides; and lowered native client latency by eliminating Nagle delays and keeping connections reusable after clean conflict aborts.
+- **Vector search and full-text search:** fixed `WHERE <vector> IS NULL` and `IS NOT NULL` evaluation across `SELECT`, `COUNT`, `UPDATE`, and `DELETE` on `engine='vector'` collections; preserved the vector column and `vector_distance` results when sorting by `bm25_score(...)` or `rrf_score(...)` without a `text_match` filter; returned `NULL`-vector rows when ordering by `vector_distance(...)` before any row has a vector; stopped primary-key-filtered vector queries and deletes from returning or removing rows with `NULL` vectors; returned SQL `NULL` instead of `NaN` for distances on `NULL`-vector rows; fixed stemmed fuzzy full-text search matching; and wired full-text search indexing on vector-primary collections.
+- **Timeseries:** collapsed redundant per-file directory syncs and offloaded multi-partition timeseries flushes (including continuous aggregate refresh cuts) so sparse historical flushes no longer stall queries or unrelated collections.
+- **SQL, joins, and PostgreSQL compatibility:** rejected unsupported `SELECT TOP`, `SELECT INTO`, `TABLESAMPLE`, and duplicate column declarations instead of silently ignoring them; stopped matching numbers against text strings in schemaless comparisons and refused `INT = TEXT` equi-joins on strict collections with `42883`; fixed non-superuser `JOIN` queries inside transactions; sent column descriptions before rows on parameterized `GRAPH ALGO` queries; fixed scalar subqueries in `WHERE`, `HAVING`, and `LATERAL`, PostgreSQL interval formatting, quoted column names with `SERIAL`, and type coercion in `COALESCE`, `GREATEST`, `LEAST`, `NULLIF`, and `CASE`.
+- **Security, governance, and recovery:** enforced pre-image row-level security checks on CRDT sync pushes and key-value transfers so callers cannot overwrite another owner's row; enforced two-party approvals and strict syntax checks across admin commands and API key scopes; fixed CRDT rollback isolation, backup/restore edge cases, and atomic error recovery.
+- **Release packaging:** pinned crates.io publishing to a single validated release tag commit with a post-publish registry build check so published crates stay consistent.
+
+---
+
 ## [0.7.2] - 2026-12-21
 
 Feature, performance, security, and reliability release.
