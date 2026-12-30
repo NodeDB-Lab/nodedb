@@ -218,6 +218,78 @@ async fn materialized_sum_join_matches_equal_decimal_primary_keys() {
         rows(&srv, "SELECT total FROM dec_ms_tgt WHERE k = 1.00").await,
         ["10.00"]
     );
+
+    // Mixed-scale DECIMAL keys across target, source, VERIFY_BALANCE,
+    // BALANCE_AS_OF, and TEMPORAL_LOOKUP share one canonical key.
+    for sql in [
+        "CREATE COLLECTION dec_ms_mix_tgt (k DECIMAL PRIMARY KEY, name TEXT) \
+         WITH (engine='document_strict')",
+        "INSERT INTO dec_ms_mix_tgt (k, name) VALUES (1, 'one')",
+        "CREATE COLLECTION dec_ms_mix_src (id INT PRIMARY KEY, acct DECIMAL, amt DECIMAL(10,2)) \
+         WITH (engine='document_strict')",
+        "ALTER COLLECTION dec_ms_mix_tgt ADD COLUMN total DECIMAL(10,2) \
+         MATERIALIZED_SUM SOURCE dec_ms_mix_src ON dec_ms_mix_src.acct = dec_ms_mix_tgt.k \
+         VALUE dec_ms_mix_src.amt",
+        "INSERT INTO dec_ms_mix_src (id, acct, amt) VALUES (1, 1.00, 12.50), (2, 1.0, 7.50)",
+    ] {
+        srv.exec(sql).await.expect(sql);
+    }
+
+    let verify_raw = srv
+        .query_text("SELECT VERIFY_BALANCE('dec_ms_mix_tgt', 'total')")
+        .await
+        .expect("VERIFY_BALANCE mixed decimal scale");
+    let verify_json: serde_json::Value =
+        serde_json::from_str(&verify_raw[0]).expect("parse VERIFY_BALANCE JSON");
+    assert_eq!(
+        verify_json["valid"],
+        serde_json::json!(true),
+        "{verify_json}"
+    );
+    assert_eq!(
+        verify_json["discrepancies"],
+        serde_json::json!(0),
+        "{verify_json}"
+    );
+    assert_eq!(
+        verify_json["rows_checked"],
+        serde_json::json!(1),
+        "{verify_json}"
+    );
+
+    for key_spelling in ["1", "1.0", "1.00"] {
+        let bal_raw = srv
+            .query_text(&format!(
+                "SELECT BALANCE_AS_OF('dec_ms_mix_tgt', '{key_spelling}', 'total', '4102444800')"
+            ))
+            .await
+            .expect("BALANCE_AS_OF mixed decimal scale");
+        let parsed: rust_decimal::Decimal = bal_raw[0]
+            .parse()
+            .unwrap_or_else(|e| panic!("parse balance '{}': {e}", bal_raw[0]));
+        assert_eq!(
+            parsed,
+            rust_decimal::Decimal::from_str_exact("20.00").unwrap(),
+            "key spelling '{key_spelling}'"
+        );
+    }
+
+    for sql in [
+        "CREATE COLLECTION tl_dec_mix (id INT PRIMARY KEY, k DECIMAL, eff TEXT, label TEXT) \
+         WITH (engine='document_strict')",
+        "INSERT INTO tl_dec_mix (id, k, eff, label) VALUES \
+         (1, 1, '2025-01-01', 'old'), \
+         (2, 1.0, '2026-01-01', 'latest')",
+    ] {
+        srv.exec(sql).await.expect(sql);
+    }
+    let tl_raw = srv
+        .query_text("SELECT TEMPORAL_LOOKUP('tl_dec_mix', '1.00', '2026-12-31', 'k', 'eff')")
+        .await
+        .expect("TEMPORAL_LOOKUP mixed decimal scale");
+    let tl_json: serde_json::Value =
+        serde_json::from_str(&tl_raw[0]).expect("parse TEMPORAL_LOOKUP JSON");
+    assert_eq!(tl_json["label"], serde_json::json!("latest"), "{tl_json}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

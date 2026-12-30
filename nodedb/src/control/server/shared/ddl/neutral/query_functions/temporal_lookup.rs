@@ -17,7 +17,10 @@ use crate::types::{DatabaseId, TraceId};
 
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::read_gate::CollectionReadGate;
-use super::helpers::{empty_result, refuse_error_status, scan_rows, single_result, value_text};
+use super::helpers::{
+    canonicalize_key_for_collection, empty_result, refuse_error_status, scan_rows, single_result,
+    value_text,
+};
 
 pub async fn temporal_lookup(
     state: &SharedState,
@@ -73,6 +76,14 @@ pub async fn temporal_lookup(
     // `scan_rows` unwraps it so matching and redaction operate on the stored
     // fields, typed, not the wire wrapper.
     let docs = scan_rows(&scan_resp.payload)?;
+
+    let key_value = state
+        .credentials
+        .catalog()
+        .get_collection(database_id, tenant_id.as_u64(), &table)
+        .map_err(|e| DdlError::from_error(&e))?
+        .map(|coll| canonicalize_key_for_collection(&coll, Some(&key_column), &key_value))
+        .unwrap_or(key_value);
 
     // Find the row with latest time_column <= as_of for the given key.
     let mut best_doc: Option<&ShapedRow> = None;

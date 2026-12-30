@@ -44,20 +44,79 @@ pub fn value_to_decimal(v: &Value) -> Option<rust_decimal::Decimal> {
     }
 }
 
-/// The text a typed cell matches as: the text a plain row stores it as.
+/// The canonical key text a typed cell matches as.
 ///
-/// A string, UUID or ULID is itself, an integer or bool its decimal/boolean
-/// string, a Decimal or duration its text, and an instant its ISO 8601 text.
-/// Any other value has no text form.
+/// Shares [`nodedb_types::value_to_pk_string`] so `VERIFY_BALANCE`,
+/// `BALANCE_AS_OF`, `TEMPORAL_LOOKUP`, and index unique checks match the same
+/// canonical key identity that writes and materialized-sum joins bind: equal
+/// numbers (`1`, `1.0`, `1.00`, `-0.00`), canonical UUIDs, ISO-8601 instants,
+/// PostgreSQL durations, and `\x` bytea hex.
 pub fn value_text(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) | Value::Uuid(s) | Value::Ulid(s) => Some(s.clone()),
-        Value::Integer(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Decimal(d) => Some(d.to_string()),
-        Value::Duration(d) => Some(d.to_string()),
-        Value::DateTime(dt) | Value::NaiveDateTime(dt) => Some(dt.to_string()),
-        _ => None,
+    nodedb_types::value_to_pk_string(v)
+}
+
+/// Canonicalize a caller-supplied text key against the declared type of
+/// `column` in `coll` (or `coll`'s primary key when `column` is `None`),
+/// matching [`value_text`] and [`nodedb_types::value_to_pk_string`].
+///
+/// Undeclared columns, text columns, and inputs that do not parse under the
+/// declared type keep `raw` verbatim.
+pub fn canonicalize_key_for_collection(
+    coll: &crate::control::security::catalog::StoredCollection,
+    column: Option<&str>,
+    raw: &str,
+) -> String {
+    let (_, columns, pk) = crate::control::planner::catalog_adapter::convert_collection_type(coll);
+    let target = column.or(pk.as_deref());
+    let Some(col) =
+        target.and_then(|name| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
+    else {
+        return raw.to_string();
+    };
+    canonicalize_key_for_type(&col.data_type, raw)
+}
+
+fn canonicalize_key_for_type(data_type: &nodedb_sql::types::SqlDataType, raw: &str) -> String {
+    use nodedb_sql::types::SqlDataType;
+    let trimmed = raw.trim();
+    match data_type {
+        SqlDataType::Int64 | SqlDataType::Float64 | SqlDataType::Decimal(_) => {
+            if trimmed.is_empty() || trimmed.contains('_') {
+                return raw.to_string();
+            }
+            let parsed = if trimmed.contains(['e', 'E']) {
+                rust_decimal::Decimal::from_scientific(trimmed).ok()
+            } else {
+                trimmed.parse::<rust_decimal::Decimal>().ok()
+            };
+            parsed
+                .map(nodedb_types::canonical_decimal_key_text)
+                .unwrap_or_else(|| raw.to_string())
+        }
+        SqlDataType::Uuid => {
+            nodedb_types::id_gen::canonical_uuid(trimmed).unwrap_or_else(|| raw.to_string())
+        }
+        SqlDataType::Timestamp | SqlDataType::Timestamptz => {
+            nodedb_types::NdbDateTime::parse(trimmed)
+                .map(|dt| dt.to_iso8601())
+                .unwrap_or_else(|| raw.to_string())
+        }
+        SqlDataType::Duration => nodedb_types::NdbDuration::parse(trimmed)
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| raw.to_string()),
+        SqlDataType::Bytes => nodedb_types::bytea_text::parse_bytea_text(trimmed)
+            .map(|b| format!("\\x{}", hex::encode(b)))
+            .unwrap_or_else(|| raw.to_string()),
+        SqlDataType::Bool => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "t" => "true".to_string(),
+            "false" | "f" => "false".to_string(),
+            _ => raw.to_string(),
+        },
+        SqlDataType::String
+        | SqlDataType::Vector(_)
+        | SqlDataType::Geometry
+        | SqlDataType::Json
+        | SqlDataType::Unknown => raw.to_string(),
     }
 }
 

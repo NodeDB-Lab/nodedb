@@ -35,7 +35,8 @@ pub fn check_state_transitions_value(
             continue;
         }
 
-        let Some(old_str) = old_raw.and_then(state_value_text) else {
+        let Some((old_val, old_str)) = old_raw.and_then(|v| state_value_text(v).map(|s| (v, s)))
+        else {
             return Err(ErrorCode::StateTransitionViolation {
                 collection: collection.to_string(),
                 detail: format!(
@@ -46,7 +47,8 @@ pub fn check_state_transitions_value(
                 ),
             });
         };
-        let Some(new_str) = new_raw.and_then(state_value_text) else {
+        let Some((new_val, new_str)) = new_raw.and_then(|v| state_value_text(v).map(|s| (v, s)))
+        else {
             return Err(ErrorCode::StateTransitionViolation {
                 collection: collection.to_string(),
                 detail: format!(
@@ -59,11 +61,17 @@ pub fn check_state_transitions_value(
             });
         };
 
+        // Equal canonical state (e.g. UUID case or decimal scale normalization)
+        // is not a state transition.
+        if old_str == new_str {
+            continue;
+        }
+
         // Find a matching transition rule.
-        let matching_rule = constraint
-            .transitions
-            .iter()
-            .find(|r| r.from == old_str.as_ref() && r.to == new_str.as_ref());
+        let matching_rule = constraint.transitions.iter().find(|r| {
+            state_rule_matches(old_val, old_str.as_ref(), &r.from)
+                && state_rule_matches(new_val, new_str.as_ref(), &r.to)
+        });
 
         match matching_rule {
             None => {
@@ -101,16 +109,43 @@ fn state_value_text(value: &nodedb_types::Value) -> Option<std::borrow::Cow<'_, 
     use std::borrow::Cow;
     match value {
         nodedb_types::Value::String(s)
-        | nodedb_types::Value::Uuid(s)
         | nodedb_types::Value::Ulid(s)
         | nodedb_types::Value::Regex(s) => Some(Cow::Borrowed(s.as_str())),
-        nodedb_types::Value::Decimal(d) => Some(Cow::Owned(d.to_string())),
+        nodedb_types::Value::Uuid(s) => Some(Cow::Owned(
+            nodedb_types::id_gen::canonical_uuid(s).unwrap_or_else(|| s.clone()),
+        )),
+        nodedb_types::Value::Decimal(d) => {
+            Some(Cow::Owned(nodedb_types::canonical_decimal_key_text(*d)))
+        }
         nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
             Some(Cow::Owned(dt.to_iso8601()))
         }
         nodedb_types::Value::Duration(d) => Some(Cow::Owned(d.to_string())),
         nodedb_types::Value::Bytes(bytes) => Some(Cow::Owned(hex::encode(bytes))),
         _ => None,
+    }
+}
+
+fn state_rule_matches(value: &nodedb_types::Value, canonical_text: &str, rule_text: &str) -> bool {
+    if canonical_text == rule_text {
+        return true;
+    }
+    match value {
+        nodedb_types::Value::Decimal(_) => {
+            let trimmed = rule_text.trim();
+            if trimmed.is_empty() || trimmed.contains('_') {
+                return false;
+            }
+            let parsed = if trimmed.contains(['e', 'E']) {
+                rust_decimal::Decimal::from_scientific(trimmed).ok()
+            } else {
+                trimmed.parse::<rust_decimal::Decimal>().ok()
+            };
+            parsed.is_some_and(|d| nodedb_types::canonical_decimal_key_text(d) == canonical_text)
+        }
+        nodedb_types::Value::Uuid(_) => nodedb_types::id_gen::canonical_uuid(rule_text.trim())
+            .is_some_and(|u| u == canonical_text),
+        _ => false,
     }
 }
 
