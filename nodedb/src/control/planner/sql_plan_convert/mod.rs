@@ -18,6 +18,7 @@ pub mod lateral;
 pub mod lateral_on;
 pub mod output_schema;
 pub mod output_schema_types;
+mod output_schema_types_widen;
 pub mod row_source;
 pub mod scan;
 pub mod scan_params;
