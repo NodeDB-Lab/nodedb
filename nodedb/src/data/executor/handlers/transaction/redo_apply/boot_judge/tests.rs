@@ -200,8 +200,9 @@ pub(super) fn outcome_of(verdicts: &[BootVerdict], lsn: u64) -> Option<BootVerdi
 
 /// The surrogates the unique index names for `code`.
 fn owners(core: &CoreLoop, code: &str) -> Vec<u32> {
+    let encoded = crate::engine::sparse::btree_versioned::value_codec::encode_text(code);
     let mut owners: Vec<u32> = DocumentEngine::new(&core.sparse, 0, TID)
-        .index_lookup(COLL, "code", code, None)
+        .index_lookup(COLL, "code", &encoded, None)
         .expect("index lookup")
         .iter()
         .map(|key| key.surrogate().as_u32())

@@ -37,7 +37,7 @@ fn secondary_index_extraction() {
         .unwrap();
 
     let results = doc_engine
-        .index_lookup("users", "$.email", "alice@example.com", None)
+        .index_lookup("users", "$.email", "s:alice@example.com", None)
         .unwrap();
     assert_eq!(results, vec![key(1)]);
 }
@@ -58,12 +58,12 @@ fn array_index_extraction() {
         .unwrap();
 
     let results = doc_engine
-        .index_lookup("users", "$.tags", "admin", None)
+        .index_lookup("users", "$.tags", "s:admin", None)
         .unwrap();
     assert_eq!(results, vec![key(1)]);
 
     let results = doc_engine
-        .index_lookup("users", "$.tags", "editor", None)
+        .index_lookup("users", "$.tags", "s:editor", None)
         .unwrap();
     assert_eq!(results, vec![key(1)]);
 }
@@ -84,7 +84,7 @@ fn nested_field_index() {
         .unwrap();
 
     let results = doc_engine
-        .index_lookup("docs", "$.metadata.lang", "en", None)
+        .index_lookup("docs", "$.metadata.lang", "s:en", None)
         .unwrap();
     assert_eq!(results, vec![key(1)]);
 }
@@ -104,7 +104,7 @@ fn put_raw_with_index_extraction() {
     doc_engine.put_raw("items", &key(1), &buf).unwrap();
 
     let results = doc_engine
-        .index_lookup("items", "$.category", "tools", None)
+        .index_lookup("items", "$.category", "s:tools", None)
         .unwrap();
     assert_eq!(results, vec![key(1)]);
 }

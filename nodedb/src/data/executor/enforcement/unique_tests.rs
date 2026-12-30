@@ -29,6 +29,7 @@ fn unique_core(
 /// Commit row `surrogate` holding `code` into the unique index.
 fn seed(core: &mut CoreLoop, surrogate: u32, code: &str) {
     let key = StorageKey::for_surrogate(Surrogate::new(surrogate));
+    let encoded = crate::engine::sparse::btree_versioned::value_codec::encode_text(code);
     let txn = core.sparse.begin_write().expect("begin");
     core.sparse
         .versioned_index_put_in_txn(
@@ -38,7 +39,7 @@ fn seed(core: &mut CoreLoop, surrogate: u32, code: &str) {
                 tenant: TID,
                 coll: COLL,
                 field: "code",
-                value: code,
+                value: &encoded,
                 doc_id: &key,
                 sys_from: 1,
             },

@@ -81,7 +81,12 @@ fn join_update_preserves_append_only_and_hash_chained_rows() {
 /// The surrogates the `note` index names for `value`.
 fn note_owners(core: &CoreLoop, database_id: u64, value: &str) -> Vec<u32> {
     DocumentEngine::new(&core.sparse, database_id, TID)
-        .index_lookup(COLLECTION, "note", value, None)
+        .index_lookup(
+            COLLECTION,
+            "note",
+            &crate::engine::sparse::btree_versioned::encode_text(value),
+            None,
+        )
         .expect("index lookup")
         .iter()
         .map(|key| key.surrogate().as_u32())
@@ -275,7 +280,12 @@ fn a_bitemporal_target_gets_a_new_version_per_matched_row() {
 
     let owners = |value: &str| -> Vec<u32> {
         DocumentEngine::new(&core.sparse, database_id, TID)
-            .index_lookup(COLLECTION, "note", value, None)
+            .index_lookup(
+                COLLECTION,
+                "note",
+                &crate::engine::sparse::btree_versioned::encode_text(value),
+                None,
+            )
             .expect("index lookup")
             .iter()
             .map(|key| key.surrogate().as_u32())

@@ -151,7 +151,7 @@ fn build_index_prefilter_plan(
     PhysicalPlan::Document(DocumentOp::IndexLookup {
         collection: nodedb_types::QualifiedCollection::new(database_id, collection),
         path: prefilter.field.clone(),
-        value: super::super::value::sql_value_to_string(&prefilter.value),
+        value: super::super::value::sql_value_to_index_text(&prefilter.value),
         system_time,
     })
 }
