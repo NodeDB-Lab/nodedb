@@ -28,6 +28,7 @@ fn expand_open_star_places_identity_first_then_sorted_fields() {
             spans: vec![StarSpan {
                 columns: 1..3,
                 reach: StarReach::WholeRow,
+                sides: Vec::new(),
             }],
             computed_keys: vec!["tag".into()],
         },

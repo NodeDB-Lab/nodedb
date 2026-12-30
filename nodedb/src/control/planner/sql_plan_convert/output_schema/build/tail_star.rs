@@ -8,7 +8,7 @@ use nodedb_sql::types::query::Projection;
 
 use crate::control::planner::sql_plan_convert::output_schema_types::ColumnTypes;
 use crate::control::server::response_shape::schema::OutputSchema;
-use crate::control::server::response_shape::star_layout::StarReach;
+use crate::control::server::response_shape::star_layout::{StarReach, StarSpanSide};
 
 use super::super::columns::{StarSide, schema_from_star_sides};
 
@@ -46,7 +46,18 @@ pub(super) fn tail_schema(
     let closed = !body.columns.is_empty() && (!body.is_star || body.star.expanded);
     let body_star = whole_star_reach(&body);
     let declared_key = body.declared_key.clone();
-    let sides = if merged && projection.iter().any(is_qualified_star) {
+    let sides = if merged && let Some(span_sides) = whole_star_sides(&body) {
+        span_sides
+            .iter()
+            .map(|side| StarSide {
+                names: side.qualifier.iter().cloned().collect(),
+                qualifier: side.qualifier.clone(),
+                unlisted_keys: side.unlisted_keys,
+                columns: body.columns[side.columns.clone()].to_vec(),
+                closed: side.closed,
+            })
+            .collect()
+    } else if merged && projection.iter().any(is_qualified_star) {
         relation_sides(projection, &body, closed)
     } else {
         let mut side = StarSide::single(body.columns, closed);
@@ -142,6 +153,20 @@ fn whole_star_reach(body: &OutputSchema) -> Option<StarReach> {
     }
     match body.star.spans.as_slice() {
         [span] if span.columns == (0..body.columns.len()) => Some(span.reach.clone()),
+        _ => None,
+    }
+}
+
+/// The per-side layout of `body`'s star when `body` is one star over all its
+/// columns and carries per-side metadata.
+fn whole_star_sides(body: &OutputSchema) -> Option<&[StarSpanSide]> {
+    if !body.is_star {
+        return None;
+    }
+    match body.star.spans.as_slice() {
+        [span] if span.columns == (0..body.columns.len()) && !span.sides.is_empty() => {
+            Some(span.sides.as_slice())
+        }
         _ => None,
     }
 }
@@ -247,5 +272,42 @@ mod tests {
         assert_eq!(names, ["id", "s", "u"]);
         assert!(schema.star.expanded, "{schema:?}");
         assert_eq!(schema.star.spans[0].reach, StarReach::Sides(Vec::new()));
+    }
+
+    /// A tail selecting `r.*` over a mixed open+closed join body keeps `r`
+    /// closed and expanded in declared order; `SELECT *` keeps per-side layout.
+    #[test]
+    fn a_tail_over_mixed_open_and_closed_join_keeps_closed_side_expanded() {
+        let open_t = StarSide {
+            names: vec!["t".into()],
+            qualifier: Some("t".into()),
+            unlisted_keys: true,
+            columns: vec![column("t", "id")],
+            closed: false,
+        };
+        let closed_r = side("r", &["id", "g", "name"]);
+        let types = HashMap::new();
+        let body = schema_from_star_sides(
+            &[Projection::Star],
+            ColumnTypes::single(&types),
+            &[open_t, closed_r],
+            false,
+        );
+        assert!(!body.star.expanded);
+
+        let r_only = tail_schema(&[Projection::QualifiedStar("r".into())], body.clone(), true);
+        assert!(r_only.star.expanded, "{r_only:?}");
+        let r_keys: Vec<&str> = r_only
+            .columns
+            .iter()
+            .map(|c| c.lookup_key.as_str())
+            .collect();
+        assert_eq!(r_keys, ["r.id", "r.g", "r.name"]);
+
+        let star = tail_schema(&[Projection::Star], body, true);
+        assert!(!star.star.expanded);
+        assert_eq!(star.star.spans[0].sides.len(), 2);
+        assert!(!star.star.spans[0].sides[0].closed);
+        assert!(star.star.spans[0].sides[1].closed);
     }
 }

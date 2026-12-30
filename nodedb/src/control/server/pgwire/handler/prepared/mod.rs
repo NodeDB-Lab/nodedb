@@ -6,6 +6,7 @@ pub mod execute;
 mod open_star_ast;
 mod open_star_describe;
 mod open_star_probe;
+mod open_star_sides;
 mod param_array;
 mod param_array_text;
 pub mod param_bind;

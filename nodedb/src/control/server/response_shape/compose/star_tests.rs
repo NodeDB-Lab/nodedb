@@ -47,6 +47,7 @@ fn a_qualified_join_star_appends_only_its_own_keys() {
             spans: vec![StarSpan {
                 columns: 0..2,
                 reach: StarReach::Sides(vec!["r".into()]),
+                sides: Vec::new(),
             }],
             computed_keys: Vec::new(),
         },
@@ -77,6 +78,7 @@ fn an_expanded_star_appends_after_its_own_span() {
             spans: vec![StarSpan {
                 columns: 0..2,
                 reach: StarReach::WholeRow,
+                sides: Vec::new(),
             }],
             computed_keys: Vec::new(),
         },
@@ -120,6 +122,7 @@ fn a_row_star_keeps_named_entries_in_place() {
             spans: vec![StarSpan {
                 columns: 2..4,
                 reach: StarReach::WholeRow,
+                sides: Vec::new(),
             }],
             computed_keys: vec!["u".into()],
         },
@@ -151,6 +154,7 @@ fn a_row_star_with_an_empty_span_lists_the_row() {
             spans: vec![StarSpan {
                 columns: 1..1,
                 reach: StarReach::Sides(vec!["r".into()]),
+                sides: Vec::new(),
             }],
             computed_keys: Vec::new(),
         },
@@ -177,6 +181,7 @@ fn a_qualified_kv_join_star_covers_declared_pk_alias() {
             spans: vec![StarSpan {
                 columns: 0..2,
                 reach: StarReach::Sides(vec!["a".into()]),
+                sides: Vec::new(),
             }],
             computed_keys: Vec::new(),
         },
@@ -187,4 +192,61 @@ fn a_qualified_kv_join_star_covers_declared_pk_alias() {
     assert_eq!(cols.lookup_keys, ["a.key", "a.v"]);
     assert_eq!(cols.display_names, ["k", "v"]);
     assert_eq!(cols.column_types, [DdlColType::Text, DdlColType::Text]);
+}
+
+/// An open join side beside a closed join side keeps the open side's identity
+/// first and the closed side's columns in declared order, even when the closed
+/// side has no matching row (LEFT JOIN).
+#[test]
+fn a_mixed_open_and_closed_join_star_preserves_closed_declared_order() {
+    use crate::control::server::response_shape::star_layout::StarSpanSide;
+
+    let schema = schema(
+        vec![
+            typed_column("t.id", "id", DdlColType::Text),
+            typed_column("r.id", "id", DdlColType::Text),
+            typed_column("r.g", "g", DdlColType::Text),
+            typed_column("r.name", "name", DdlColType::Text),
+        ],
+        StarLayout {
+            expanded: false,
+            spans: vec![StarSpan {
+                columns: 0..4,
+                reach: StarReach::Sides(vec!["t".into(), "r".into()]),
+                sides: vec![
+                    StarSpanSide {
+                        qualifier: Some("t".into()),
+                        columns: 0..1,
+                        closed: false,
+                        unlisted_keys: true,
+                        identity_key: Some("t.id".into()),
+                    },
+                    StarSpanSide {
+                        qualifier: Some("r".into()),
+                        columns: 1..4,
+                        closed: true,
+                        unlisted_keys: true,
+                        identity_key: None,
+                    },
+                ],
+            }],
+            computed_keys: Vec::new(),
+        },
+    );
+
+    let matched = vec![row_of(&["r.g", "r.id", "r.name", "t.g", "t.id", "t.s"])];
+    let cols = row_star_columns(&schema, &matched, "id");
+    assert_eq!(
+        cols.lookup_keys,
+        ["t.id", "t.g", "t.s", "r.id", "r.g", "r.name"]
+    );
+    assert_eq!(cols.display_names, ["id", "g", "s", "id", "g", "name"]);
+
+    let unmatched = vec![row_of(&["t.g", "t.id", "t.s"])];
+    let left_cols = row_star_columns(&schema, &unmatched, "id");
+    assert_eq!(
+        left_cols.lookup_keys,
+        ["t.id", "t.g", "t.s", "r.id", "r.g", "r.name"]
+    );
+    assert_eq!(left_cols.display_names, ["id", "g", "s", "id", "g", "name"]);
 }

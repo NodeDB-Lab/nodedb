@@ -29,6 +29,30 @@ pub struct StarSpan {
     pub columns: Range<usize>,
     /// The row keys the `*` reaches.
     pub reach: StarReach,
+    /// Per-side breakdown of `columns` in FROM order, when the span expands
+    /// over known relations. Empty for legacy or hand-built spans.
+    pub sides: Vec<StarSpanSide>,
+}
+
+/// One relation a `*` span expands over, in FROM order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StarSpanSide {
+    /// Row-key prefix (`<qualifier>.<column>`), or `None` for a
+    /// single-relation star.
+    pub qualifier: Option<String>,
+    /// Sub-range of `OutputSchema::columns` holding this side's announced
+    /// columns, in declared order.
+    pub columns: Range<usize>,
+    /// True when `columns` lists every column this side declares, so the
+    /// shaper emits `columns` in declared order even when another side in
+    /// the same query is open.
+    pub closed: bool,
+    /// True when row keys under `qualifier` not covered by `columns` still
+    /// belong to this side.
+    pub unlisted_keys: bool,
+    /// Identity row key of an open side (for example `t.id` or `t.sku`),
+    /// emitted first among that side's keys when present in the rows.
+    pub identity_key: Option<String>,
 }
 
 /// The row keys one `*` reaches.

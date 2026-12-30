@@ -393,6 +393,7 @@ async fn empty_batch_header_is_replaced_by_wider_data_batch() {
             spans: vec![StarSpan {
                 columns: 0..2,
                 reach: StarReach::WholeRow,
+                sides: Vec::new(),
             }],
             computed_keys: Vec::new(),
         },

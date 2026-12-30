@@ -103,6 +103,7 @@ fn with_expanded_star(
             spans: vec![StarSpan {
                 columns: span,
                 reach,
+                sides: Vec::new(),
             }],
             computed_keys: Vec::new(),
         },
@@ -663,6 +664,7 @@ fn open_star_preserves_declared_column_types_and_types_dynamic_as_text() {
             spans: vec![StarSpan {
                 columns: 0..2,
                 reach: StarReach::WholeRow,
+                sides: Vec::new(),
             }],
             computed_keys: Vec::new(),
         },

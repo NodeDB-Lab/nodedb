@@ -293,3 +293,115 @@ async fn schemaless_star_puts_the_identity_first_then_byte_order() {
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
     assert_eq!(rows, vec![vec!["Z", "p1", "a", "z"]]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_of_undeclared_schemaless_and_declared_side_keeps_declared_order() {
+    let srv = TestServer::start().await;
+    exec_all(
+        &srv,
+        &[
+            "CREATE COLLECTION so_sl",
+            "INSERT INTO so_sl (id, g, s) VALUES ('s1', 'k', 'hi'), ('s2', 'nomatch', 'lo')",
+            "CREATE COLLECTION so_decl (id TEXT PRIMARY KEY, g TEXT, name TEXT) \
+             WITH (engine='document_strict')",
+            "INSERT INTO so_decl (id, g, name) VALUES ('r1', 'k', 'alice')",
+        ],
+    )
+    .await;
+
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT r.* FROM so_sl t JOIN so_decl r ON t.g = r.g",
+            vec!["id", "g", "name"],
+            vec![vec!["r1", "k", "alice"]],
+        ),
+        (
+            "SELECT * FROM so_sl t JOIN so_decl r ON t.g = r.g",
+            vec!["id", "g", "s", "id", "g", "name"],
+            vec![vec!["s1", "k", "hi", "r1", "k", "alice"]],
+        ),
+        (
+            "SELECT t.*, r.* FROM so_sl t JOIN so_decl r ON t.g = r.g",
+            vec!["id", "g", "s", "id", "g", "name"],
+            vec![vec!["s1", "k", "hi", "r1", "k", "alice"]],
+        ),
+        (
+            "SELECT r.*, upper(t.s) AS u FROM so_sl t JOIN so_decl r ON t.g = r.g",
+            vec!["id", "g", "name", "u"],
+            vec![vec!["r1", "k", "alice", "HI"]],
+        ),
+        (
+            "SELECT r.* FROM so_sl t JOIN so_decl r ON t.g = r.g ORDER BY r.id",
+            vec!["id", "g", "name"],
+            vec![vec!["r1", "k", "alice"]],
+        ),
+        (
+            "SELECT * FROM so_sl t JOIN so_decl r ON t.g = r.g ORDER BY r.id",
+            vec!["id", "g", "s", "id", "g", "name"],
+            vec![vec!["s1", "k", "hi", "r1", "k", "alice"]],
+        ),
+        (
+            "SELECT * FROM so_decl r JOIN so_sl t ON t.g = r.g",
+            vec!["id", "g", "name", "id", "g", "s"],
+            vec![vec!["r1", "k", "alice", "s1", "k", "hi"]],
+        ),
+        (
+            "SELECT sub.* FROM so_sl t JOIN (SELECT name, id, g FROM so_decl) sub ON t.g = sub.g",
+            vec!["name", "id", "g"],
+            vec![vec!["alice", "r1", "k"]],
+        ),
+        (
+            "SELECT * FROM so_sl t JOIN (SELECT name, id, g FROM so_decl) sub ON t.g = sub.g",
+            vec!["id", "g", "s", "name", "id", "g"],
+            vec![vec!["s1", "k", "hi", "alice", "r1", "k"]],
+        ),
+    ] {
+        assert_eq!(columns_of(&srv, sql).await, expected_cols, "{sql}");
+        let rows = srv
+            .query_rows(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let expected: Vec<Vec<String>> = expected_rows
+            .into_iter()
+            .map(|r| r.into_iter().map(str::to_string).collect())
+            .collect();
+        assert_eq!(rows, expected, "{sql}");
+    }
+
+    // LEFT JOIN with an unmatched right row still emits the declared side in
+    // declared order with NULLs.
+    let left_sql = "SELECT * FROM so_sl t LEFT JOIN so_decl r ON t.g = r.g ORDER BY t.id";
+    assert_eq!(
+        columns_of(&srv, left_sql).await,
+        ["id", "g", "s", "id", "g", "name"]
+    );
+    assert_eq!(
+        srv.query_rows(left_sql).await.expect(left_sql),
+        vec![
+            vec!["s1", "k", "hi", "r1", "k", "alice"],
+            vec!["s2", "nomatch", "lo", "", "", ""],
+        ]
+    );
+
+    // Extended protocol agrees on both `r.*` and `*`.
+    for (sql, expected_cols, expected_vals) in [
+        (
+            "SELECT r.* FROM so_sl t JOIN so_decl r ON t.g = r.g",
+            vec!["id", "g", "name"],
+            vec!["r1", "k", "alice"],
+        ),
+        (
+            "SELECT * FROM so_sl t JOIN so_decl r ON t.g = r.g",
+            vec!["id", "g", "s", "id", "g", "name"],
+            vec!["s1", "k", "hi", "r1", "k", "alice"],
+        ),
+    ] {
+        let stmt = srv.client.prepare(sql).await.expect(sql);
+        let stmt_cols: Vec<&str> = stmt.columns().iter().map(|c| c.name()).collect();
+        assert_eq!(stmt_cols, expected_cols, "prepare: {sql}");
+        let rows = srv.client.query(&stmt, &[]).await.expect(sql);
+        assert_eq!(rows.len(), 1, "query: {sql}");
+        let vals: Vec<String> = (0..expected_cols.len()).map(|i| rows[0].get(i)).collect();
+        assert_eq!(vals, expected_vals, "values: {sql}");
+    }
+}

@@ -13,10 +13,10 @@ use pgwire::api::results::FieldInfo;
 
 use crate::control::planner::computed_row_key::computed_display_name;
 use crate::control::server::response_shape::schema::OutputSchema;
-use crate::control::server::response_shape::star_layout::StarReach;
 use crate::control::server::response_shape::types::{DdlColType, ShapedRow};
 
 use super::open_star_ast::{build_dml_probe_sqls, collect_plan_collections, quote_ident};
+use super::open_star_sides::{expand_span_sides_from_ordered_keys, star_field_lookup_keys};
 use super::statement::ResultColumn;
 
 /// Probe strategy for resolving open-schema `RETURNING *` fields without
@@ -103,11 +103,7 @@ pub(super) fn result_columns_from_field_infos(
     }
 
     let star_end = fields.len() - suffix_len;
-    let declared_span = schema.columns.get(span.columns.clone()).unwrap_or(&[]);
-    let single_qualifier = match &span.reach {
-        StarReach::Sides(qs) if qs.len() == 1 => Some(qs[0].as_str()),
-        _ => None,
-    };
+    let star_lookup_keys = star_field_lookup_keys(&fields[prefix_len..star_end], schema, span);
 
     let mut out = Vec::with_capacity(fields.len());
     for (idx, field) in fields.iter().enumerate() {
@@ -126,19 +122,9 @@ pub(super) fn result_columns_from_field_infos(
                 ty: pg_type_to_ddl_col_type(field.datatype()),
             });
         } else {
-            let declared = declared_span
-                .iter()
-                .find(|c| c.display_name == field.name());
-            let lookup_key = if let Some(col) = declared {
-                col.lookup_key.clone()
-            } else if let Some(q) = single_qualifier {
-                format!("{q}.{}", field.name())
-            } else {
-                field.name().to_owned()
-            };
             out.push(ResultColumn {
                 name: field.name().to_owned(),
-                lookup_key,
+                lookup_key: star_lookup_keys[idx - prefix_len].clone(),
                 ty: pg_type_to_ddl_col_type(field.datatype()),
             });
         }
@@ -181,6 +167,16 @@ fn expand_from_ordered_keys(
             .iter()
             .filter(|s| s.columns.start == position)
         {
+            if !span.sides.is_empty() {
+                expand_span_sides_from_ordered_keys(
+                    schema,
+                    span,
+                    ordered_keys,
+                    discovered_types,
+                    &mut out,
+                );
+                continue;
+            }
             let declared_span = schema.columns.get(span.columns.clone()).unwrap_or(&[]);
             for key in ordered_keys {
                 if is_hidden_star_key(key) {
@@ -238,7 +234,7 @@ fn derive_columns_identity_first(rows: &[ShapedRow], identity: &str) -> Vec<Stri
     cols
 }
 
-fn is_hidden_star_key(key: &str) -> bool {
+pub(super) fn is_hidden_star_key(key: &str) -> bool {
     is_reserved_bitemporal_column(key) || is_working_field(key)
 }
 

@@ -23,7 +23,7 @@ use crate::control::server::response_shape::types::DdlColType;
 use super::super::aggregate::has_star;
 use super::columns::{StarSide, column_types_for};
 use super::cte_types::{CatalogRef, CteTypesCatalog};
-use super::star_sides::{collect_star_sides, open_relation_side, outer_star_sides};
+use super::star_sides::{outer_star_sides, push_outer_sides};
 
 /// One join side: the relation it reads, the alias qualifying its columns
 /// in the merged row, and the relation's column types. `None` means the
@@ -108,22 +108,14 @@ pub(super) fn join_star_sides<C: SqlCatalog + ?Sized>(
     database_id: nodedb_types::DatabaseId,
 ) -> Result<Option<Vec<StarSide>>, SqlError> {
     let stored = CatalogRef(catalog);
-    let mut sides = Vec::new();
-    if matches!(join_type, JoinType::ScalarCross | JoinType::ScalarLeft) {
-        // The outer rows, each with the scalar's value attached. The star
-        // lists the outer sides and never the value.
+    if !emits_right_rows(join_type) {
+        // Scalar cross/left joins emit outer rows with the scalar attached;
+        // semi/anti joins emit left rows alone.
         return outer_star_sides(left, &stored, database_id);
     }
-    if !emits_right_rows(join_type) {
-        // One relation's rows. A relation with no fixed column list still
-        // names the keys its star reaches.
-        if collect_star_sides(left, &stored, database_id, &mut sides)? {
-            return Ok(Some(sides));
-        }
-        return Ok(open_relation_side(left, &stored, database_id)?.map(|side| vec![side]));
-    }
+    let mut sides = Vec::new();
     for plan in [left, right] {
-        if !collect_star_sides(plan, &stored, database_id, &mut sides)? {
+        if !push_outer_sides(plan, &stored, database_id, &mut sides)? {
             return Ok(None);
         }
     }

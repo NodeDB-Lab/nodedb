@@ -429,6 +429,7 @@ fn returning_star_preserves_declared_column_types() {
             spans: vec![StarSpan {
                 columns: 0..4,
                 reach: StarReach::WholeRow,
+                sides: Vec::new(),
             }],
             computed_keys: Vec::new(),
         },
@@ -482,6 +483,7 @@ fn open_returning_star_preserves_declared_types_and_defaults_dynamic_to_text() {
             spans: vec![StarSpan {
                 columns: 0..2,
                 reach: StarReach::WholeRow,
+                sides: Vec::new(),
             }],
             computed_keys: Vec::new(),
         },

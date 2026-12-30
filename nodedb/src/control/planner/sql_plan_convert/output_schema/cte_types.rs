@@ -271,6 +271,7 @@ fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, Out
     };
     for span in &mut schema.star.spans {
         span.reach = reach.clone();
+        span.sides.clear();
     }
     Some((plan, schema))
 }
