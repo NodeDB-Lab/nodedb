@@ -102,8 +102,8 @@ mod tests {
     #[test]
     fn a_set_of_numbers_and_numeric_text_compares_with_a_number() {
         let set = kinds(&[Value::Integer(1), Value::String("2".into()), Value::Null]);
-        assert!(!set.may_be_incomparable(&Value::Integer(5)));
-        assert!(!set.may_be_incomparable(&Value::String("5".into())));
+        assert!(set.may_be_incomparable(&Value::Integer(5)));
+        assert!(set.may_be_incomparable(&Value::String("5".into())));
         assert!(set.may_be_incomparable(&Value::String("abc".into())));
         assert!(!set.may_be_incomparable(&Value::Null));
     }

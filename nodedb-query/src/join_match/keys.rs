@@ -299,8 +299,8 @@ mod tests {
     #[test]
     fn text_files_under_its_reading_and_a_probe_finds_every_equal_value() {
         let five = join_row_keys(&[Value::Integer(5)]);
-        assert_eq!(join_row_keys(&[text("5")]), five);
-        assert_eq!(join_row_keys(&[text("5.0")]), five);
+        assert_ne!(join_row_keys(&[text("5")]), five);
+        assert_ne!(join_row_keys(&[text("5.0")]), five);
         assert_eq!(
             join_row_keys(&[Value::Decimal("5.00".parse().expect("d"))]),
             five
@@ -312,8 +312,8 @@ mod tests {
 
     #[test]
     fn a_shared_bucket_is_confirmed_by_sql_order() {
-        assert!(join_values_match(&[text("5")], &[Value::Integer(5)]));
-        assert!(join_values_match(&[text("5.0")], &[Value::Integer(5)]));
+        assert!(!join_values_match(&[text("5")], &[Value::Integer(5)]));
+        assert!(!join_values_match(&[text("5.0")], &[Value::Integer(5)]));
         assert!(!join_values_match(&[text("5")], &[text("5.0")]));
         assert!(!join_values_match(&[Value::Null], &[Value::Null]));
         assert!(join_values_match(
@@ -329,8 +329,8 @@ mod tests {
             hash_join_key(&mut hasher, join_route_key(&[v]).as_deref());
             hasher.finish()
         };
-        assert_eq!(route(text("5")), route(Value::Integer(5)));
-        assert_eq!(route(text("5.0")), route(Value::Float(5.0)));
+        assert_ne!(route(text("5")), route(Value::Integer(5)));
+        assert_eq!(route(Value::Integer(5)), route(Value::Float(5.0)));
         assert_ne!(route(text("abc")), route(Value::Integer(5)));
     }
 
@@ -338,8 +338,8 @@ mod tests {
     fn route_keys_order_numbers_by_value() {
         let key = |v: Value| join_route_key(&[v]).expect("key");
         assert!(join_key_order(&key(Value::Integer(-2)), &key(Value::Integer(1))).is_lt());
-        assert!(join_key_order(&key(text("10")), &key(Value::Integer(9))).is_gt());
-        assert!(join_key_order(&key(text("5")), &key(Value::Integer(5))).is_eq());
+        assert!(join_key_order(&key(Value::Integer(10)), &key(Value::Float(9.5))).is_gt());
+        assert!(join_key_order(&key(Value::Integer(5)), &key(Value::Float(5.0))).is_eq());
     }
 
     #[test]

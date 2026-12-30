@@ -269,7 +269,7 @@ mod tests {
     fn doc_array_contains_coerces_a_numeric_string() {
         assert_eq!(
             doc_array_contains(&[event(), text("$.tags"), text("7")]),
-            Ok(Value::Bool(true))
+            Ok(Value::Bool(false))
         );
     }
 

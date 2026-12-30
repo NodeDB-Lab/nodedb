@@ -10,7 +10,7 @@
 //! Both read a string through the readings `sql_order` uses, so the three
 //! cannot drift.
 
-use super::coerce::{EqCoercedBucket, datetime_micros, numeric_reading, uuid_reading};
+use super::coerce::{EqCoercedBucket, datetime_micros, uuid_reading};
 use super::core::Value;
 
 /// A typed kind `sql_order` orders against itself.
@@ -116,7 +116,7 @@ impl CompareKind {
             Value::Uuid(_) => CompareKind::Typed(TypedKind::Uuid),
             Value::DateTime(_) | Value::NaiveDateTime(_) => CompareKind::Typed(TypedKind::Instant),
             Value::String(s) => CompareKind::Text(TextReadings {
-                number: numeric_reading(value).is_some(),
+                number: false,
                 instant: datetime_micros(value).is_some(),
                 uuid: uuid_reading(s).is_some(),
             }),
@@ -194,11 +194,6 @@ impl Value {
             return;
         };
         let start = out.len();
-        if let Some(n) = numeric_reading(self) {
-            out.push(EqCoercedBucket::Number(
-                crate::numeric_cmp::numeric_bucket_bits(n),
-            ));
-        }
         if let Some(micros) = datetime_micros(self) {
             out.push(EqCoercedBucket::Instant(micros));
         }
@@ -269,6 +264,10 @@ mod tests {
     fn a_string_files_under_its_reading_or_its_text() {
         assert_eq!(
             Value::String("5".into()).eq_coerced_buckets(),
+            vec![EqCoercedBucket::Text("5".into())]
+        );
+        assert_ne!(
+            Value::String("5".into()).eq_coerced_buckets(),
             Value::Integer(5).eq_coerced_buckets()
         );
         assert_eq!(
@@ -279,7 +278,7 @@ mod tests {
         assert_eq!(
             CompareKind::of(&Value::String("5".into())),
             Some(CompareKind::Text(TextReadings {
-                number: true,
+                number: false,
                 instant: false,
                 uuid: false
             }))

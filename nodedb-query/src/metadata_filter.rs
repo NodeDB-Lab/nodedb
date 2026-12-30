@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn eq_coerces_numeric_strings_but_not_bools() {
         let doc = json!({"n": "5", "flag": true});
-        assert!(matches_metadata_filter(
+        assert!(!matches_metadata_filter(
             &doc,
             &MetadataFilter::eq("n", Value::Integer(5))
         ));
@@ -671,11 +671,11 @@ mod tests {
                 Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into()),
             ),
         ]);
-        assert!(matches_metadata_fields(
+        assert!(!matches_metadata_fields(
             &fields,
             &gt("n", Value::Integer(9))
         ));
-        assert!(matches_metadata_fields(
+        assert!(!matches_metadata_fields(
             &fields,
             &MetadataFilter::eq("n", Value::Integer(10))
         ));

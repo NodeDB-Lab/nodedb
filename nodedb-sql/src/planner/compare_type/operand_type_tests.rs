@@ -269,3 +269,48 @@ fn case_widens_branches_within_same_compare_class() {
         "numeric"
     );
 }
+
+#[test]
+fn mod_with_unknown_column_is_numeric_while_add_stays_unknown() {
+    let scope = ColumnScope::Unchecked;
+    let col = || {
+        Box::new(SqlExpr::Column {
+            table: None,
+            name: "n".into(),
+        })
+    };
+    let lit = |v: SqlValue| Box::new(SqlExpr::Literal(v));
+    assert_eq!(
+        name(operand_type(
+            &SqlExpr::BinaryOp {
+                left: col(),
+                op: BinaryOp::Mod,
+                right: lit(SqlValue::Int(2)),
+            },
+            &scope,
+        )),
+        "numeric"
+    );
+    assert_eq!(
+        name(operand_type(
+            &SqlExpr::BinaryOp {
+                left: col(),
+                op: BinaryOp::Mod,
+                right: lit(SqlValue::Float(2.0)),
+            },
+            &scope,
+        )),
+        "double precision"
+    );
+    assert_eq!(
+        operand_type(
+            &SqlExpr::BinaryOp {
+                left: col(),
+                op: BinaryOp::Add,
+                right: lit(SqlValue::Int(1)),
+            },
+            &scope,
+        ),
+        OperandType::Unknown
+    );
+}

@@ -332,10 +332,15 @@ mod tests {
         assert_eq!(sql_gt(&Value::Integer(1), &Value::Null), Unknown);
         assert_eq!(sql_gte(&Value::Null, &Value::Integer(1)), Unknown);
 
-        assert_eq!(sql_eq(&Value::Integer(5), &Value::String("5".into())), True);
+        assert_eq!(sql_eq(&Value::Integer(5), &Value::Float(5.0)), True);
+        assert_eq!(sql_ne(&Value::Integer(5), &Value::Float(5.0)), False);
+        assert_eq!(
+            sql_eq(&Value::Integer(5), &Value::String("5".into())),
+            Unknown
+        );
         assert_eq!(
             sql_ne(&Value::Integer(5), &Value::String("5".into())),
-            False
+            Unknown
         );
         assert_eq!(sql_lt(&Value::Integer(4), &Value::Integer(5)), True);
         assert_eq!(sql_lte(&Value::Integer(5), &Value::Integer(5)), True);

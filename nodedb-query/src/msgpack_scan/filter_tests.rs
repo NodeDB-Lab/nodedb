@@ -112,7 +112,7 @@ fn instant_cell_compares_by_micros() {
 fn eq_coerces_string_to_integer() {
     let doc = encode(&json!({"age": 25}));
     assert!(
-        filter("age", "eq", nodedb_types::Value::String("25".into()))
+        !filter("age", "eq", nodedb_types::Value::String("25".into()))
             .matches_binary(&doc, &crs())
             .unwrap()
     );
@@ -122,7 +122,7 @@ fn eq_coerces_string_to_integer() {
 fn gt_coerces_string_to_integer() {
     let doc = encode(&json!({"score": "90"}));
     assert!(
-        filter("score", "gt", nodedb_types::Value::Integer(80))
+        !filter("score", "gt", nodedb_types::Value::Integer(80))
             .matches_binary(&doc, &crs())
             .unwrap()
     );
@@ -142,7 +142,7 @@ fn eq_string() {
 fn eq_coercion_int_vs_string() {
     let doc = encode(&json!({"age": 25}));
     assert!(
-        filter("age", "eq", nodedb_types::Value::String("25".into()))
+        !filter("age", "eq", nodedb_types::Value::String("25".into()))
             .matches_binary(&doc, &crs())
             .unwrap()
     );
@@ -152,7 +152,7 @@ fn eq_coercion_int_vs_string() {
 fn eq_coercion_string_vs_int() {
     let doc = encode(&json!({"score": "90"}));
     assert!(
-        filter("score", "eq", nodedb_types::Value::Integer(90))
+        !filter("score", "eq", nodedb_types::Value::Integer(90))
             .matches_binary(&doc, &crs())
             .unwrap()
     );
@@ -446,7 +446,7 @@ fn bool_eq() {
 fn gt_coercion_string_field() {
     let doc = encode(&json!({"score": "90"}));
     assert!(
-        filter("score", "gt", nodedb_types::Value::Integer(80))
+        !filter("score", "gt", nodedb_types::Value::Integer(80))
             .matches_binary(&doc, &crs())
             .unwrap()
     );

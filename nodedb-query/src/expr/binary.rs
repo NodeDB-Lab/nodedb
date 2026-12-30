@@ -639,7 +639,6 @@ mod tests {
             (Value::String("a".into()), Value::String("a".into())),
             (Value::String("a".into()), Value::String("b".into())),
             (Value::Bool(true), Value::Bool(false)),
-            (Value::Integer(1), Value::String("1".into())),
         ];
         for (l, r) in pairs {
             assert_eq!(
@@ -653,6 +652,23 @@ mod tests {
                 "{l:?} vs {r:?}"
             );
         }
+        // An incomparable pair is distinct, while `=` is NULL.
+        assert_eq!(
+            binop(
+                Value::Integer(1),
+                BinaryOp::IsNotDistinctFrom,
+                Value::String("1".into())
+            ),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            binop(
+                Value::Integer(1),
+                BinaryOp::IsDistinctFrom,
+                Value::String("1".into())
+            ),
+            Value::Bool(true)
+        );
     }
 
     /// An incomparable pair is NULL under every comparison operator and
@@ -689,19 +705,16 @@ mod tests {
     }
 
     /// Two strings compare as text, and a numeric string against a number
-    /// reads as the number.
+    /// is incomparable (`Null`).
     #[test]
     fn strings_compare_as_text_and_read_as_numbers_against_numbers() {
         let s = |t: &str| Value::String(t.into());
         assert_eq!(binop(s("10"), BinaryOp::Gt, s("9")), Value::Bool(false));
-        assert_eq!(
-            binop(s("10"), BinaryOp::Gt, Value::Integer(9)),
-            Value::Bool(true)
-        );
+        assert_eq!(binop(s("10"), BinaryOp::Gt, Value::Integer(9)), Value::Null);
         assert_eq!(binop(s("1.0"), BinaryOp::Eq, s("1")), Value::Bool(false));
         assert_eq!(
             binop(s("1.0"), BinaryOp::Eq, Value::Integer(1)),
-            Value::Bool(true)
+            Value::Null
         );
     }
 
