@@ -252,8 +252,9 @@ pub fn canonical_float_key_text(f: f64) -> String {
 /// Non-scalar values have no primary-key form and yield `None`.
 pub fn value_to_pk_string(v: &Value) -> Option<String> {
     match v {
-        // A UUID / ULID is its text, as its plain msgpack form reads.
-        Value::String(s) | Value::Uuid(s) | Value::Ulid(s) => Some(s.clone()),
+        // A ULID is its text; a UUID canonicalizes to lowercase hyphenated form.
+        Value::String(s) | Value::Ulid(s) => Some(s.clone()),
+        Value::Uuid(s) => Some(crate::id_gen::canonical_uuid(s).unwrap_or_else(|| s.clone())),
         Value::Integer(n) => Some(n.to_string()),
         Value::Float(f) => Some(canonical_float_key_text(*f)),
         Value::Bool(b) => Some(b.to_string()),
@@ -393,6 +394,18 @@ mod tests {
                     "{value:?}"
                 );
             }
+        }
+        let canonical = "550e8400-e29b-41d4-a716-446655440000";
+        for spelling in [
+            "550E8400-E29B-41D4-A716-446655440000",
+            "550e8400e29b41d4a716446655440000",
+            "{550E8400-E29B-41D4-A716-446655440000}",
+        ] {
+            assert_eq!(
+                value_to_pk_string(&Value::Uuid(spelling.into())).as_deref(),
+                Some(canonical),
+                "{spelling}"
+            );
         }
     }
 

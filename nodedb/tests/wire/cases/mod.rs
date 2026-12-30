@@ -886,6 +886,7 @@ mod txn_serializable_conflicts;
 mod txn_session_ddl_correctness;
 mod txn_snapshot_join_spatial_kv;
 mod txn_snapshot_reads;
+mod typed_primary_key_canonical;
 mod unbounded_reads;
 mod unified_request_runner;
 mod unique_index_failed_build;

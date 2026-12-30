@@ -32,7 +32,8 @@ pub(crate) fn sql_value_to_nodedb_value(v: &SqlValue) -> nodedb_types::Value {
 
 pub(crate) fn sql_value_to_string(v: &SqlValue) -> String {
     match v {
-        SqlValue::String(s) | SqlValue::Uuid(s) => s.clone(),
+        SqlValue::String(s) => s.clone(),
+        SqlValue::Uuid(u) => nodedb_types::id_gen::canonical_uuid(u).unwrap_or_else(|| u.clone()),
         SqlValue::Int(i) => i.to_string(),
         SqlValue::Float(f) => nodedb_types::canonical_float_key_text(*f),
         SqlValue::Decimal(d) => nodedb_types::canonical_decimal_key_text(*d),
@@ -77,6 +78,9 @@ pub(crate) fn sql_value_to_key_bytes(v: &SqlValue) -> crate::Result<Vec<u8>> {
     match v {
         SqlValue::Float(f) => Ok(nodedb_types::canonical_float_key_text(*f).into_bytes()),
         SqlValue::Decimal(d) => Ok(nodedb_types::canonical_decimal_key_text(*d).into_bytes()),
+        SqlValue::Uuid(u) => Ok(nodedb_types::id_gen::canonical_uuid(u)
+            .unwrap_or_else(|| u.clone())
+            .into_bytes()),
         _ => sql_value_to_bytes(v),
     }
 }
@@ -196,6 +200,17 @@ mod tests {
         }
         // Raw single-value column bodies keep their declared decimal scale.
         assert_eq!(sql_value_to_bytes(&dec("1.00")).unwrap(), b"1.00");
+
+        let upper_uuid = SqlValue::Uuid("550E8400-E29B-41D4-A716-446655440000".into());
+        let compact_uuid = SqlValue::Uuid("550e8400e29b41d4a716446655440000".into());
+        let canonical_uuid = "550e8400-e29b-41d4-a716-446655440000";
+        for u in [upper_uuid, compact_uuid] {
+            assert_eq!(sql_value_to_string(&u), canonical_uuid);
+            assert_eq!(
+                sql_value_to_key_bytes(&u).unwrap(),
+                canonical_uuid.as_bytes()
+            );
+        }
     }
 
     /// A literal probes the text its stored value files under, so an index

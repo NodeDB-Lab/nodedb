@@ -717,6 +717,31 @@ mod tests {
             SqlValue::Decimal("1.00".parse().expect("decimal"))
         );
         assert!(coerce_column_literal(&pk, "=", SqlValue::String("nope".into())).is_err());
+
+        let uuid_pk = column("u", SqlDataType::Uuid, true);
+        assert_eq!(
+            coerce_column_literal(
+                &uuid_pk,
+                "=",
+                SqlValue::String("550E8400-E29B-41D4-A716-446655440000".into()),
+            )
+            .expect("uuid pk coerces"),
+            SqlValue::Uuid("550e8400-e29b-41d4-a716-446655440000".into())
+        );
+
+        let bytes_pk = column("b", SqlDataType::Bytes, true);
+        assert_eq!(
+            coerce_column_literal(&bytes_pk, "=", SqlValue::String("\\x0A0B".into()))
+                .expect("bytea pk coerces"),
+            SqlValue::Bytes(vec![0x0a, 0x0b])
+        );
+
+        let dur_pk = column("d", SqlDataType::Duration, true);
+        assert_eq!(
+            coerce_column_literal(&dur_pk, "=", SqlValue::String("01:00:00".into()))
+                .expect("duration pk coerces"),
+            SqlValue::Duration(nodedb_types::NdbDuration::from_hours(1).unwrap())
+        );
     }
 
     /// An operand with no plan-time type defers the pair to run time.

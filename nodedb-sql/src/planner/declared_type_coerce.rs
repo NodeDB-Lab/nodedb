@@ -235,11 +235,19 @@ pub(crate) fn is_instant(declared: &SqlDataType) -> bool {
 /// Whether a primary-key column of `declared` type still runs write-side
 /// coercion and read-side literal typing.
 ///
-/// Instant keys coerce to typed instants so epoch and text spellings agree.
-/// Decimal keys coerce to `Decimal` (fitted to `(p,s)` when declared) so
-/// numeric text and rounded values match the canonical key text on both sides.
+/// Instant, decimal, UUID, bytea, and duration keys coerce to their typed
+/// values so alternate spellings (epoch vs ISO, `1` vs `1.00`, uppercase vs
+/// lowercase UUID or `\x` hex, `'1 hour'` vs `INTERVAL '60 minutes'`) map to
+/// one canonical key on write and lookup alike.
 pub(crate) fn is_coerced_key_type(declared: &SqlDataType) -> bool {
-    is_instant(declared) || matches!(declared, SqlDataType::Decimal(_))
+    is_instant(declared)
+        || matches!(
+            declared,
+            SqlDataType::Decimal(_)
+                | SqlDataType::Uuid
+                | SqlDataType::Bytes
+                | SqlDataType::Duration
+        )
 }
 
 /// Coerce one literal written to `column`, reported under the name `name`.
@@ -1544,6 +1552,49 @@ mod tests {
             coerced(&columns, "j", SqlValue::String("{bad".into())),
             Err(SqlError::InvalidTextRepresentation {
                 type_name: "json",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn uuid_bytea_and_duration_primary_keys_coerce_to_canonical_values() {
+        let columns = [
+            column("u", SqlDataType::Uuid),
+            column("b", SqlDataType::Bytes),
+            column("d", SqlDataType::Duration),
+        ];
+        assert_eq!(
+            coerced_with_exemption(
+                &columns,
+                "u",
+                SqlValue::String("550E8400-E29B-41D4-A716-446655440000".into()),
+                Some("u"),
+            )
+            .expect("uppercase uuid pk coerces"),
+            SqlValue::Uuid("550e8400-e29b-41d4-a716-446655440000".into())
+        );
+        assert_eq!(
+            coerced_with_exemption(&columns, "b", SqlValue::String("\\x0A0B".into()), Some("b"),)
+                .expect("uppercase bytea hex pk coerces"),
+            SqlValue::Bytes(vec![0x0a, 0x0b])
+        );
+        assert_eq!(
+            coerced_with_exemption(&columns, "d", SqlValue::String("1 hour".into()), Some("d"))
+                .expect("duration text pk coerces"),
+            SqlValue::Duration(nodedb_types::NdbDuration::from_hours(1).unwrap())
+        );
+        assert!(matches!(
+            coerced(&columns, "u", SqlValue::String("not-a-uuid".into())),
+            Err(SqlError::InvalidTextRepresentation {
+                type_name: "uuid",
+                ..
+            })
+        ));
+        assert!(matches!(
+            coerced(&columns, "d", SqlValue::String("not-an-interval".into())),
+            Err(SqlError::InvalidTextRepresentation {
+                type_name: "interval",
                 ..
             })
         ));

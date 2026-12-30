@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Canonical key normalization for RESP commands targeting KV collections
-//! with a declared numeric primary key.
+//! with a declared numeric or UUID primary key.
 //!
 //! SQL writes and looks up numeric KV keys through `canonical_decimal_key_text`
-//! (`1`, `1.0`, `1.00`, `-0.00` all map to `"1"` / `"0"`). When a RESP session
-//! selects a KV collection whose declared primary key is numeric (`Int64`,
-//! `Float64`, or `Decimal`), RESP commands normalize numeric key spellings
-//! through the same rule before surrogate assignment and engine dispatch.
-//! Collections with text, binary, UUID, timestamp, or undeclared keys keep raw
-//! key bytes verbatim.
+//! (`1`, `1.0`, `1.00`, `-0.00` all map to `"1"` / `"0"`) and UUID KV keys
+//! through lowercase hyphenated `canonical_uuid`. When a RESP session selects
+//! a KV collection whose declared primary key is numeric (`Int64`, `Float64`,
+//! `Decimal`) or `Uuid`, RESP commands normalize key spellings through the
+//! same rule before surrogate assignment and engine dispatch. Collections with
+//! text, binary, timestamp, or undeclared keys keep raw key bytes verbatim.
 
 use nodedb_types::{CollectionType, ColumnType, DatabaseId, QualifiedCollection};
 use rust_decimal::Decimal;
@@ -18,13 +18,20 @@ use crate::control::state::SharedState;
 
 use super::session::RespSession;
 
-/// Whether `session.collection` declares a numeric KV primary-key column.
+#[derive(Clone, Copy)]
+enum KvKeyKind {
+    Raw,
+    Numeric,
+    Uuid,
+}
+
+/// Primary-key normalization kind for `session.collection`.
 ///
 /// Before `AUTH`, `session.identity` is `None`; skip catalog lookup so
 /// unauthenticated callers cannot probe collection metadata.
-fn kv_primary_key_is_numeric(state: &SharedState, session: &RespSession) -> crate::Result<bool> {
+fn kv_primary_key_kind(state: &SharedState, session: &RespSession) -> crate::Result<KvKeyKind> {
     if session.identity.is_none() {
-        return Ok(false);
+        return Ok(KvKeyKind::Raw);
     }
     let bare = QualifiedCollection::bare_of_stored(&session.collection);
     let stored = state.credentials.catalog().get_collection(
@@ -32,16 +39,21 @@ fn kv_primary_key_is_numeric(state: &SharedState, session: &RespSession) -> crat
         session.tenant_id.as_u64(),
         bare,
     )?;
-    Ok(stored.as_ref().is_some_and(|coll| {
-        matches!(
-            &coll.collection_type,
-            CollectionType::KeyValue(config)
-                if config.primary_key_column().is_some_and(|col| matches!(
+    Ok(match stored.as_ref().map(|c| &c.collection_type) {
+        Some(CollectionType::KeyValue(config)) => match config.primary_key_column() {
+            Some(col)
+                if matches!(
                     col.column_type,
                     ColumnType::Int64 | ColumnType::Float64 | ColumnType::Decimal(_)
-                ))
-        )
-    }))
+                ) =>
+            {
+                KvKeyKind::Numeric
+            }
+            Some(col) if matches!(col.column_type, ColumnType::Uuid) => KvKeyKind::Uuid,
+            _ => KvKeyKind::Raw,
+        },
+        _ => KvKeyKind::Raw,
+    })
 }
 
 /// Normalize one numeric RESP key to canonical decimal key text bytes.
@@ -66,17 +78,36 @@ fn canonical_numeric_key_bytes(key: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Normalize one UUID RESP key to lowercase hyphenated UTF-8 bytes.
+fn canonical_uuid_key_bytes(key: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(key) else {
+        return key.to_vec();
+    };
+    if text.is_empty() || text.bytes().any(|b| b.is_ascii_whitespace()) {
+        return key.to_vec();
+    }
+    match nodedb_types::id_gen::canonical_uuid(text) {
+        Some(uuid) => uuid.into_bytes(),
+        None => key.to_vec(),
+    }
+}
+
+fn normalize_for_kind(kind: KvKeyKind, key: &[u8]) -> Vec<u8> {
+    match kind {
+        KvKeyKind::Raw => key.to_vec(),
+        KvKeyKind::Numeric => canonical_numeric_key_bytes(key),
+        KvKeyKind::Uuid => canonical_uuid_key_bytes(key),
+    }
+}
+
 /// Normalize one RESP key for `session.collection`.
 pub(super) fn normalize_resp_key(
     state: &SharedState,
     session: &RespSession,
     key: &[u8],
 ) -> crate::Result<Vec<u8>> {
-    if kv_primary_key_is_numeric(state, session)? {
-        Ok(canonical_numeric_key_bytes(key))
-    } else {
-        Ok(key.to_vec())
-    }
+    let kind = kv_primary_key_kind(state, session)?;
+    Ok(normalize_for_kind(kind, key))
 }
 
 /// Normalize a batch of RESP keys for `session.collection` with one catalog
@@ -86,14 +117,8 @@ pub(super) fn normalize_resp_keys(
     session: &RespSession,
     keys: &[Vec<u8>],
 ) -> crate::Result<Vec<Vec<u8>>> {
-    if kv_primary_key_is_numeric(state, session)? {
-        Ok(keys
-            .iter()
-            .map(|k| canonical_numeric_key_bytes(k))
-            .collect())
-    } else {
-        Ok(keys.to_vec())
-    }
+    let kind = kv_primary_key_kind(state, session)?;
+    Ok(keys.iter().map(|k| normalize_for_kind(kind, k)).collect())
 }
 
 /// Normalize a UTF-8 RESP member/key string for `session.collection`.
@@ -102,17 +127,14 @@ pub(super) fn normalize_resp_key_str(
     session: &RespSession,
     key: &str,
 ) -> crate::Result<String> {
-    if kv_primary_key_is_numeric(state, session)? {
-        let bytes = canonical_numeric_key_bytes(key.as_bytes());
-        Ok(String::from_utf8(bytes).unwrap_or_else(|_| key.to_string()))
-    } else {
-        Ok(key.to_string())
-    }
+    let kind = kv_primary_key_kind(state, session)?;
+    let bytes = normalize_for_kind(kind, key.as_bytes());
+    Ok(String::from_utf8(bytes).unwrap_or_else(|_| key.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_numeric_key_bytes;
+    use super::{canonical_numeric_key_bytes, canonical_uuid_key_bytes};
 
     #[test]
     fn equal_numeric_resp_keys_share_one_byte_key() {
@@ -144,5 +166,18 @@ mod tests {
         for raw in [&b""[..], b"abc", b" 1", b"1 ", b"1_000", &[0xff, 0xfe]] {
             assert_eq!(canonical_numeric_key_bytes(raw), raw);
         }
+    }
+
+    #[test]
+    fn uuid_resp_keys_normalize_to_lowercase_hyphenated() {
+        let canonical = b"550e8400-e29b-41d4-a716-446655440000";
+        for raw in [
+            &b"550E8400-E29B-41D4-A716-446655440000"[..],
+            b"550e8400e29b41d4a716446655440000",
+            b"{550E8400-E29B-41D4-A716-446655440000}",
+        ] {
+            assert_eq!(canonical_uuid_key_bytes(raw), canonical);
+        }
+        assert_eq!(canonical_uuid_key_bytes(b"not-a-uuid"), b"not-a-uuid");
     }
 }
