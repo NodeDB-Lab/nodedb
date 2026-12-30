@@ -56,17 +56,6 @@ pub(super) const fn typed(name: &'static str, accepted: &'static [ColumnType]) -
     }
 }
 
-pub(super) const fn typed_variadic(
-    name: &'static str,
-    accepted: &'static [ColumnType],
-) -> ArgTypeSpec {
-    ArgTypeSpec {
-        name,
-        accepted,
-        variadic: true,
-    }
-}
-
 // ── Standard aggregates ──────────────────────────────────────────────────────
 
 /// count(*) / count(expr)
@@ -238,7 +227,8 @@ pub static SUBSTRING_ARGS: &[ArgTypeSpec] = &[
     typed("length", INT64_ONLY),
 ];
 
-pub static CONCAT_ARGS: &[ArgTypeSpec] = &[typed_variadic("expr", TEXT)];
+/// `concat` takes any value and joins its text.
+pub static CONCAT_ARGS: &[ArgTypeSpec] = &[any_variadic("expr")];
 
 pub static REPLACE_ARGS: &[ArgTypeSpec] =
     &[typed("expr", TEXT), typed("from", TEXT), typed("to", TEXT)];

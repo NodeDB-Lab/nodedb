@@ -207,6 +207,9 @@ pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -
         SqlExpr::Function { name, args, .. } => {
             super::output_schema_types_widen::conditional_function_type(name, args, types)
                 .or_else(|| math_function_type(name, args, types))
+                .or_else(|| {
+                    super::output_schema_types_widen::fixed_function_type(name, args, types)
+                })
                 .unwrap_or(DdlColType::Text)
         }
         // Subqueries, wildcards and array literals stay Text.

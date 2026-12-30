@@ -105,6 +105,16 @@ fn eval_extract(function: &'static str, args: &[Value]) -> Result<Value, EvalErr
             let days = dt.micros.div_euclid(86_400_000_000);
             (days + 4).rem_euclid(7)
         }
+        "isodow" => {
+            let days = dt.micros.div_euclid(86_400_000_000);
+            (days + 3).rem_euclid(7) + 1
+        }
+        "quarter" => (c.month as i64 - 1) / 3 + 1,
+        "doy" => {
+            let new_year = NdbDateTime::parse(&format!("{:04}-01-01", c.year));
+            let start = new_year.map_or(dt.micros, |at| at.micros);
+            (dt.micros - start).div_euclid(86_400_000_000) + 1
+        }
         _ => {
             return Err(EvalError::ArgumentValue {
                 function,

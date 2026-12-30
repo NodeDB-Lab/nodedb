@@ -22,12 +22,6 @@ pub(super) fn conditional_function_type(
     {
         return Some(common_expr_type(args.iter(), types));
     }
-    if name.eq_ignore_ascii_case("pg_date_diff") {
-        return Some(DdlColType::Int4);
-    }
-    if name.eq_ignore_ascii_case("pg_json_concat") {
-        return Some(DdlColType::Jsonb);
-    }
     if name.eq_ignore_ascii_case("nullif") {
         return Some(match args.first() {
             Some(SqlExpr::Literal(SqlValue::Null)) | None => DdlColType::Text,
@@ -35,6 +29,39 @@ pub(super) fn conditional_function_type(
         });
     }
     None
+}
+
+/// The type of a call whose evaluator returns one kind of value, or NULL.
+/// `None` for any other function.
+pub(super) fn fixed_function_type(
+    name: &str,
+    args: &[SqlExpr],
+    types: ColumnTypes<'_>,
+) -> Option<DdlColType> {
+    // The instant functions return the kind of instant they are given.
+    let instant = |position: usize| {
+        args.get(position)
+            .map(|arg| infer_computed_expr_type_scoped(arg, types))
+            .filter(|ty| matches!(ty, DdlColType::Timestamp | DdlColType::Timestamptz))
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "pg_json_get" | "pg_json_path_get" | "pg_json_concat" => Some(DdlColType::Jsonb),
+        "pg_json_contains"
+        | "pg_json_contained_by"
+        | "pg_json_has_key"
+        | "pg_json_has_all_keys"
+        | "pg_json_has_any_key"
+        | "json_contains"
+        | "json_exists"
+        | "doc_exists"
+        | "array_contains" => Some(DdlColType::Bool),
+        "length" | "char_length" | "character_length" | "array_length" | "cardinality"
+        | "json_length" | "json_len" | "extract" | "date_part" => Some(DdlColType::Int8),
+        "pg_date_diff" => Some(DdlColType::Int4),
+        "date_trunc" | "datetrunc" => instant(1),
+        "date_add" | "datetime_add" | "date_sub" | "datetime_sub" => instant(0),
+        _ => None,
+    }
 }
 
 /// The widened wire type shared by every non-NULL expression in `exprs`, or

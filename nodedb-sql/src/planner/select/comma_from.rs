@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! FROM normalisation for a comma LATERAL: `FROM a JOIN b ON ..., LATERAL
-//! (SELECT ...) x JOIN c ON ...`.
+//! FROM normalisation for comma items: `FROM a, b` and `FROM a JOIN b ON
+//! ..., LATERAL (SELECT ...) x JOIN c ON ...`.
 //!
-//! sqlparser gives each comma item its own `TableWithJoins`. When an item
-//! after the first holds a LATERAL, the items fold into one join chain. Each
-//! later item joins the chain with a cross join, so `FROM a, LATERAL x` plans
-//! as `a CROSS JOIN LATERAL x`.
+//! sqlparser gives each comma item its own `TableWithJoins`. The items fold
+//! into one join chain. Each later item joins the chain with a cross join, so
+//! `FROM a, LATERAL x` plans as `a CROSS JOIN LATERAL x`. With no LATERAL, a
+//! WHERE equality between an item and an earlier one becomes the ON clause of
+//! that join, so `FROM a, b WHERE a.id = b.id` plans as an equi-join.
 //!
 //! A comma binds looser than JOIN. An INNER, LEFT or CROSS join inside a
 //! comma item flattens into the chain exactly. A RIGHT or FULL join does
@@ -19,7 +20,7 @@
 use core::ops::ControlFlow;
 use std::collections::HashSet;
 
-use sqlparser::ast::{self, Select, Visit, Visitor};
+use sqlparser::ast::{self, Expr, Select, Visit, Visitor};
 
 use crate::error::{Result, SqlError};
 use crate::parser::normalize::normalize_ident;
@@ -28,19 +29,15 @@ use crate::resolver::columns::TableScope;
 use crate::resolver::derived::factor_reference_name;
 
 /// `select` with its FROM items folded into one join chain, or `None` when
-/// no comma item after the first holds a LATERAL. A FROM of several items
-/// with no such LATERAL keeps its own planning path.
+/// the FROM clause holds one item or none.
 ///
 /// `scope` holds every relation of the FROM clause. The reference checks
 /// read it to find which relation a bare ON column names.
-pub(super) fn normalise_lateral_from(
-    select: &Select,
-    scope: &TableScope,
-) -> Result<Option<Select>> {
+pub(super) fn normalise_comma_from(select: &Select, scope: &TableScope) -> Result<Option<Select>> {
     let Some((first, rest)) = select.from.split_first() else {
         return Ok(None);
     };
-    if !rest.iter().any(holds_lateral) {
+    if rest.is_empty() {
         return Ok(None);
     }
     let item_names: Vec<HashSet<String>> = select.from.iter().map(item_relation_names).collect();
@@ -48,19 +45,36 @@ pub(super) fn normalise_lateral_from(
         check_item_references(item, index, &item_names, scope)?;
     }
 
+    let mut folded = select.clone();
+    let mut conjuncts = Vec::new();
+    if !select.from.iter().any(holds_lateral)
+        && let Some(predicate) = folded.selection.take()
+    {
+        split_conjuncts(predicate, &mut conjuncts);
+    }
     let mut joins = first.joins.clone();
-    for item in rest {
+    let mut earlier: HashSet<String> = item_names.first().cloned().unwrap_or_default();
+    for (item, names) in rest.iter().zip(item_names.iter().skip(1)) {
         if holds_right_or_full(item) {
-            joins.push(cross_join(ast::TableFactor::NestedJoin {
-                table_with_joins: Box::new(item.clone()),
-                alias: None,
-            }));
+            let on = take_equalities(&mut conjuncts, &earlier, names);
+            joins.push(comma_join(
+                ast::TableFactor::NestedJoin {
+                    table_with_joins: Box::new(item.clone()),
+                    alias: None,
+                },
+                on,
+            ));
         } else {
-            joins.push(cross_join(item.relation.clone()));
+            let own: HashSet<String> = factor_reference_name(&item.relation).into_iter().collect();
+            let on = take_equalities(&mut conjuncts, &earlier, &own);
+            joins.push(comma_join(item.relation.clone(), on));
             joins.extend(item.joins.iter().cloned());
         }
+        earlier.extend(names.iter().cloned());
     }
-    let mut folded = select.clone();
+    if let Some(rest) = conjuncts.into_iter().reduce(and) {
+        folded.selection = Some(rest);
+    }
     folded.from = vec![ast::TableWithJoins {
         relation: first.relation.clone(),
         joins,
@@ -68,12 +82,76 @@ pub(super) fn normalise_lateral_from(
     Ok(Some(folded))
 }
 
-/// A cross join of `relation`, the join a comma spells.
-fn cross_join(relation: ast::TableFactor) -> ast::Join {
+/// The join a comma before `relation` spells: a cross join, or an inner join
+/// on the WHERE equality `on`.
+fn comma_join(relation: ast::TableFactor, on: Option<Expr>) -> ast::Join {
     ast::Join {
         relation,
         global: false,
-        join_operator: ast::JoinOperator::CrossJoin(ast::JoinConstraint::None),
+        join_operator: match on {
+            Some(on) => ast::JoinOperator::Inner(ast::JoinConstraint::On(on)),
+            None => ast::JoinOperator::CrossJoin(ast::JoinConstraint::None),
+        },
+    }
+}
+
+fn and(left: Expr, right: Expr) -> Expr {
+    Expr::BinaryOp {
+        left: Box::new(left),
+        op: ast::BinaryOperator::And,
+        right: Box::new(right),
+    }
+}
+
+fn split_conjuncts(predicate: Expr, out: &mut Vec<Expr>) {
+    match predicate {
+        Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::And,
+            right,
+        } => {
+            split_conjuncts(*left, out);
+            split_conjuncts(*right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// Take out of `conjuncts` each `x.a = y.b` where one side names a relation
+/// of `own` and the other one of `earlier`, joined by AND. An inner join
+/// keeps the same rows on either side of WHERE. A bare column stays in WHERE,
+/// since its relation is not named.
+fn take_equalities(
+    conjuncts: &mut Vec<Expr>,
+    earlier: &HashSet<String>,
+    own: &HashSet<String>,
+) -> Option<Expr> {
+    let (taken, kept): (Vec<Expr>, Vec<Expr>) =
+        std::mem::take(conjuncts).into_iter().partition(|conjunct| {
+            let Expr::BinaryOp {
+                left,
+                op: ast::BinaryOperator::Eq,
+                right,
+            } = conjunct
+            else {
+                return false;
+            };
+            match (column_qualifier(left), column_qualifier(right)) {
+                (Some(l), Some(r)) => {
+                    (own.contains(&l) && earlier.contains(&r))
+                        || (own.contains(&r) && earlier.contains(&l))
+                }
+                _ => false,
+            }
+        });
+    *conjuncts = kept;
+    taken.into_iter().reduce(and)
+}
+
+fn column_qualifier(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => Some(normalize_ident(&parts[0])),
+        _ => None,
     }
 }
 

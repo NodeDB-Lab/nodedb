@@ -161,3 +161,58 @@ async fn a_date_is_a_day() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_call_announces_the_type_it_returns() {
+    let server = TestServer::start().await;
+    for engine in ENGINES {
+        let t = table(&server, "ft", engine).await;
+        for (item, ty, expected) in [
+            ("length(s)", "int8", "1"),
+            ("EXTRACT(year FROM t)", "int8", "2024"),
+            ("EXTRACT(quarter FROM z)", "int8", "1"),
+            ("date_trunc('month', t)", "timestamp", "2024-01-01 00:00:00"),
+            ("j ? 'a'", "bool", "t"),
+            ("j -> 'a'", "jsonb", "1"),
+            ("concat(s, n, TRUE, NULL)", "text", "19t"),
+        ] {
+            let sql = format!("SELECT {item} AS v FROM {t} WHERE id = 1");
+            let statement = server.client.prepare(&sql).await.expect(&sql);
+            assert_eq!(statement.columns()[0].type_().name(), ty, "{engine}: {sql}");
+            let rows = server.query_text(&sql).await.expect(&sql);
+            assert_eq!(rows, [expected], "{engine}: {sql}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn comma_items_join_as_written() {
+    let server = TestServer::start().await;
+    for engine in ENGINES {
+        let t = table(&server, "cj", engine).await;
+        for (sql, expected) in [
+            (
+                format!("SELECT a.id FROM {t} a, {t} b WHERE a.id = b.id ORDER BY 1"),
+                vec!["1", "2"],
+            ),
+            (format!("SELECT count(*) FROM {t} a, {t} b"), vec!["4"]),
+            (
+                format!(
+                    "SELECT c.n FROM {t} a, {t} b, {t} c \
+                     WHERE a.id = b.id AND c.id = b.id AND a.n > 5"
+                ),
+                vec!["9"],
+            ),
+            (
+                format!(
+                    "SELECT a.id FROM {t} a, {t} b LEFT JOIN {t} c ON c.id = b.id + 1 \
+                     WHERE a.id = b.id AND c.id IS NULL"
+                ),
+                vec!["2"],
+            ),
+        ] {
+            let rows = server.query_text(&sql).await.expect(&sql);
+            assert_eq!(rows, expected, "{engine}: {sql}");
+        }
+    }
+}

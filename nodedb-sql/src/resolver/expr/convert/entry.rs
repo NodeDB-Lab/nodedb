@@ -173,6 +173,7 @@ fn convert_expr_inner(expr: &Expr, depth: &mut usize, scope: &ColumnScope<'_>) -
             depth,
             scope,
         ),
+        Expr::Extract { field, expr, .. } => builtins::convert_extract(field, expr, depth, scope),
         Expr::Ceil { expr, .. } => builtins::convert_ceil(expr, depth, scope),
         Expr::Floor { expr, .. } => builtins::convert_floor(expr, depth, scope),
         Expr::Substring {

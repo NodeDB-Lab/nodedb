@@ -100,7 +100,7 @@ pub(super) fn plan_select(
         );
     }
 
-    // 3. Check for JOINs, including LATERAL and a comma LATERAL.
+    // 3. Check for JOINs, including LATERAL and comma items.
     if let Some(plan) = try_plan_join(select, &scope, catalog, functions, temporal, tail.order_by)?
     {
         let naming = joined_rows_naming(&plan);
@@ -498,8 +498,8 @@ fn try_plan_join(
     temporal: TemporalScope,
     order_by: Option<&ast::OrderBy>,
 ) -> Result<Option<SqlPlan>> {
-    // A comma LATERAL folds the FROM items into one join chain first.
-    let folded = super::lateral_from::normalise_lateral_from(select, scope)?;
+    // Comma items fold into one join chain first.
+    let folded = super::comma_from::normalise_comma_from(select, scope)?;
     let select = folded.as_ref().unwrap_or(select);
     if select.from.len() != 1 {
         return Ok(None);
