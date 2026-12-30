@@ -66,3 +66,51 @@ async fn kv_sorted_index_orders_decimal_and_matches_numeric_range() {
     let backfill_ids: Vec<&str> = backfill_rows.iter().map(|r| r[1].as_str()).collect();
     assert_eq!(backfill_ids, ["k9", "k10", "k100"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kv_sorted_index_orders_fractional_decimals_past_two_pow_53() {
+    let srv = TestServer::start().await;
+
+    for sql in [
+        "CREATE COLLECTION kv_si_dec_hi (id TEXT PRIMARY KEY, score DECIMAL(22,2)) WITH (engine='kv')",
+        "CREATE SORTED INDEX kv_si_dec_hi_asc ON kv_si_dec_hi (score ASC) KEY id",
+        "CREATE SORTED INDEX kv_si_dec_hi_desc ON kv_si_dec_hi (score DESC) KEY id",
+        "INSERT INTO kv_si_dec_hi (id, score) VALUES \
+         ('hi', 9007199254740993.90), \
+         ('lo', 9007199254740993.20), \
+         ('neg_lo', -9007199254740993.90), \
+         ('neg_hi', -9007199254740993.20)",
+    ] {
+        srv.exec(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    let asc = srv
+        .query_rows("SELECT * FROM TOPK(kv_si_dec_hi_asc, 10)")
+        .await
+        .expect("topk asc");
+    let asc_ids: Vec<&str> = asc.iter().map(|r| r[1].as_str()).collect();
+    assert_eq!(asc_ids, ["neg_lo", "neg_hi", "lo", "hi"]);
+
+    let desc = srv
+        .query_rows("SELECT * FROM TOPK(kv_si_dec_hi_desc, 10)")
+        .await
+        .expect("topk desc");
+    let desc_ids: Vec<&str> = desc.iter().map(|r| r[1].as_str()).collect();
+    assert_eq!(desc_ids, ["hi", "lo", "neg_hi", "neg_lo"]);
+
+    let range_hi = srv
+        .query_rows("SELECT * FROM RANGE(kv_si_dec_hi_asc, 9007199254740993.5, 9007199254740994.0)")
+        .await
+        .expect("range above midpoint");
+    let range_hi_ids: Vec<&str> = range_hi.iter().map(|r| r[1].as_str()).collect();
+    assert_eq!(range_hi_ids, ["hi"]);
+
+    let range_lo = srv
+        .query_rows(
+            "SELECT * FROM RANGE(kv_si_dec_hi_desc, 9007199254740993.0, 9007199254740993.5)",
+        )
+        .await
+        .expect("range below midpoint desc");
+    let range_lo_ids: Vec<&str> = range_lo.iter().map(|r| r[1].as_str()).collect();
+    assert_eq!(range_lo_ids, ["lo"]);
+}
