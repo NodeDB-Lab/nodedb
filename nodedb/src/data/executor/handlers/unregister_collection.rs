@@ -322,6 +322,7 @@ impl CoreLoop {
         // Timeseries engine.
         let ts_removed = {
             let key = (db, tid, coll.clone());
+            self.discard_pending_ts_flush(&key);
             let mut r = 0u64;
             if self.columnar_memtables.remove(&key).is_some() {
                 r += 1;

@@ -15,6 +15,7 @@ pub mod encode;
 pub mod ended_install;
 mod events;
 pub mod flush;
+mod flush_async;
 mod flush_buckets;
 pub mod flush_commit;
 #[cfg(test)]
@@ -68,6 +69,8 @@ pub mod truncate;
 pub mod truncate_end;
 mod truncate_purge;
 
+pub(in crate::data::executor) use flush_buckets::stage_and_commit_owned;
+pub(in crate::data::executor) use flush_rollforward::CommittedFlush;
 pub(in crate::data::executor) use ingest_dispatch::{TimeseriesApplyMode, TimeseriesIngestExec};
 pub(in crate::data::executor) use install_flush::InstallFlushError;
 pub(in crate::data::executor) use normalize::is_time_column;

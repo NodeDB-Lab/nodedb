@@ -63,6 +63,7 @@ mod task_completion;
 mod test_governor;
 mod tick;
 mod ts_declared_schema;
+pub(in crate::data::executor) mod ts_flush_worker;
 pub(in crate::data::executor) mod ts_replay_state;
 pub(in crate::data::executor) mod txn_validate;
 pub(in crate::data::executor) mod valid_time;

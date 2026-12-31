@@ -16,6 +16,7 @@
 //! than a partition missing columns.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use nodedb_types::timeseries::{PartitionMeta, PartitionState};
@@ -32,6 +33,29 @@ use super::util::dir_size;
 /// Writes drained columnar memtable data to a partition directory.
 pub struct ColumnarSegmentWriter {
     base_dir: PathBuf,
+}
+
+/// Options for [`ColumnarSegmentWriter::write_partition_staged`].
+#[derive(Debug, Clone, Copy)]
+pub struct StagedPartitionOptions<'a> {
+    /// Optional extra immutable file (e.g. `replay.stamp`) written alongside
+    /// the column files before the single `fsync_directory(partition_dir)`.
+    pub extra_file: Option<(&'a str, &'a [u8])>,
+    /// When `true` (single-partition flush), writes `partition.meta` via
+    /// `atomic_write_fsync` and fsyncs `base_dir`. When `false` (multi-bucket
+    /// staging where `flush.commit` is the commit point), writes
+    /// `partition.meta` directly and skips the redundant per-bucket
+    /// `fsync_directory(base_dir)`.
+    pub sync_parent_dir: bool,
+}
+
+impl Default for StagedPartitionOptions<'_> {
+    fn default() -> Self {
+        Self {
+            extra_file: None,
+            sync_parent_dir: true,
+        }
+    }
 }
 
 impl ColumnarSegmentWriter {
@@ -56,39 +80,45 @@ impl ColumnarSegmentWriter {
         flush_wal_lsn: u64,
         kek: Option<&WalEncryptionKey>,
     ) -> Result<PartitionMeta, SegmentError> {
+        self.write_partition_staged(
+            partition_name,
+            view,
+            interval_ms,
+            flush_wal_lsn,
+            kek,
+            StagedPartitionOptions::default(),
+        )
+    }
+
+    /// Write an immutable new partition directory with collapsed fsyncs:
+    /// every non-meta file writes directly without `.tmp` + rename + per-file
+    /// directory fsync, calls `sync_data()`, then fsyncs `partition_dir` once
+    /// before writing `partition.meta` (#790).
+    pub fn write_partition_staged(
+        &self,
+        partition_name: &str,
+        view: &ColumnarFlushView<'_>,
+        interval_ms: u64,
+        flush_wal_lsn: u64,
+        kek: Option<&WalEncryptionKey>,
+        opts: StagedPartitionOptions<'_>,
+    ) -> Result<PartitionMeta, SegmentError> {
         let partition_dir = self.base_dir.join(partition_name);
         std::fs::create_dir_all(&partition_dir)
             .map_err(|e| SegmentError::Io(format!("create dir: {e}")))?;
 
         let mut column_stats = HashMap::new();
         let mut resolved_codecs = Vec::with_capacity(view.schema.columns.len());
+        let mut open_files: Vec<(String, std::fs::File)> =
+            Vec::with_capacity(view.schema.columns.len() + 3);
 
-        // Column FILES are named from the memtable's schema, and the partition
-        // records that same schema as its own — so a partition inherits whatever
-        // column names the memtable was built with, permanently. Nothing here
-        // re-derives them from the collection's declaration at read time.
-        //
-        // That is only sound because a memtable is always built from the
-        // DECLARED schema: `initial_ts_schema` resolves it from `doc_configs`,
-        // which the boot path seeds from the durable catalog BEFORE WAL replay
-        // (`seed_catalog_state` -> `replay_wal_and_rebuild_indexes`). For a
-        // declared collection to reach the inference fallback and flush a
-        // partition under inferred names — `timestamp.col` instead of the
-        // declared TIME_KEY — the seed would have to arrive empty, which needs
-        // one of: the catalog unreadable at boot (an error, see
-        // `CatalogForRead::open`), a core spawned without `doc_config_seed`,
-        // or the collection missing from the catalog. All three are
-        // boot-integrity failures, not steady state.
-        //
-        // If that ever regresses, the damage is durable and silent: those
-        // partitions keep projecting under the inferred name after the
-        // regression is fixed, because each partition is read against its own
-        // stored schema. The repair would be a rename at partition load keyed
-        // on `schema.timestamp_idx` — the time column's identity is positional,
-        // so the mapping is unambiguous and needs no rewrite.
-        // Column files are named by a hash of the column name; two names that
-        // hash to one file would overwrite each other, so the partition is
-        // refused instead.
+        if let Some((extra_name, extra_bytes)) = opts.extra_file {
+            open_files.push((
+                extra_name.to_owned(),
+                create_and_write(&partition_dir, extra_name, extra_bytes)?,
+            ));
+        }
+
         let mut file_owners: HashMap<String, &str> = HashMap::new();
         for (col_name, _) in &view.schema.columns {
             if let Some(other) = file_owners.insert(column_file_name(col_name), col_name.as_str())
@@ -107,23 +137,25 @@ impl ColumnarSegmentWriter {
                 encode_column(col_data, *col_type, requested_codec)?;
 
             let file_bytes = maybe_encrypt(kek, &encoded)?;
-            durable_write(&partition_dir, &column_file_name(col_name), &file_bytes)?;
+            let col_file = column_file_name(col_name);
+            let f = create_and_write(&partition_dir, &col_file, &file_bytes)?;
+            open_files.push((col_file, f));
 
-            // Write the dictionary of every symbol and text column.
             if col_type.is_dictionary()
                 && let Some(dict) = view.symbol_dicts.get(&i)
             {
                 let dict_json = sonic_rs::to_vec(dict)
                     .map_err(|e| SegmentError::Io(format!("serialize dict: {e}")))?;
                 let sym_bytes = maybe_encrypt(kek, &dict_json)?;
-                durable_write(&partition_dir, &symbol_file_name(col_name), &sym_bytes)?;
+                let sym_file = symbol_file_name(col_name);
+                let sf = create_and_write(&partition_dir, &sym_file, &sym_bytes)?;
+                open_files.push((sym_file, sf));
             }
 
             column_stats.insert(col_name.clone(), stats);
             resolved_codecs.push(resolved_codec);
         }
 
-        // Write schema with resolved codecs.
         let schema_with_codecs = ColumnarSchema {
             columns: view.schema.columns.clone(),
             timestamp_idx: view.schema.timestamp_idx,
@@ -135,9 +167,11 @@ impl ColumnarSegmentWriter {
         let schema_json = sonic_rs::to_vec(&schema_to_json(&schema_with_codecs))
             .map_err(|e| SegmentError::Io(format!("serialize schema: {e}")))?;
         let schema_bytes = maybe_encrypt(kek, &schema_json)?;
-        durable_write(&partition_dir, "schema.json", &schema_bytes)?;
+        open_files.push((
+            "schema.json".to_owned(),
+            create_and_write(&partition_dir, "schema.json", &schema_bytes)?,
+        ));
 
-        // Build and write sparse index.
         let sparse_idx = super::super::sparse_index::SparseIndex::build(
             view.columns,
             view.schema,
@@ -146,7 +180,20 @@ impl ColumnarSegmentWriter {
         );
         let sparse_bytes = sparse_idx.to_bytes();
         let sparse_file_bytes = maybe_encrypt(kek, &sparse_bytes)?;
-        durable_write(&partition_dir, "sparse_index.bin", &sparse_file_bytes)?;
+        open_files.push((
+            "sparse_index.bin".to_owned(),
+            create_and_write(&partition_dir, "sparse_index.bin", &sparse_file_bytes)?,
+        ));
+
+        // Sync every data file before writing `partition.meta`, then fsync
+        // `partition_dir` once instead of once per file.
+        for (name, file) in open_files {
+            file.sync_data().map_err(|e| {
+                SegmentError::Io(format!("sync {}: {e}", partition_dir.join(&name).display()))
+            })?;
+        }
+        nodedb_wal::segment::fsync_directory(&partition_dir)
+            .map_err(|e| SegmentError::Io(format!("fsync {}: {e}", partition_dir.display())))?;
 
         let size_bytes = dir_size(&partition_dir)?;
 
@@ -167,15 +214,21 @@ impl ColumnarSegmentWriter {
         let meta_json = sonic_rs::to_vec(&meta)
             .map_err(|e| SegmentError::Io(format!("serialize meta: {e}")))?;
         let meta_bytes = maybe_encrypt(kek, &meta_json)?;
-        // Last, and the commit point: a reader that cannot read a meta treats
-        // the whole directory as absent.
-        durable_write(&partition_dir, "partition.meta", &meta_bytes)?;
-
-        // The files above each fsynced `partition_dir`; this fsyncs the
-        // directory that NAMES it, without which the whole partition can be
-        // missing after power loss even though every file inside it landed.
-        nodedb_wal::segment::fsync_directory(&self.base_dir)
-            .map_err(|e| SegmentError::Io(format!("fsync {}: {e}", self.base_dir.display())))?;
+        if opts.sync_parent_dir {
+            durable_write(&partition_dir, "partition.meta", &meta_bytes)?;
+            nodedb_wal::segment::fsync_directory(&self.base_dir)
+                .map_err(|e| SegmentError::Io(format!("fsync {}: {e}", self.base_dir.display())))?;
+        } else {
+            let f = create_and_write(&partition_dir, "partition.meta", &meta_bytes)?;
+            f.sync_data().map_err(|e| {
+                SegmentError::Io(format!(
+                    "sync {}: {e}",
+                    partition_dir.join("partition.meta").display()
+                ))
+            })?;
+            nodedb_wal::segment::fsync_directory(&partition_dir)
+                .map_err(|e| SegmentError::Io(format!("fsync {}: {e}", partition_dir.display())))?;
+        }
 
         Ok(meta)
     }
@@ -201,6 +254,20 @@ pub fn write_partition_meta(
 /// Routed through the shared `nodedb_wal::segment::atomic_write_fsync` rather
 /// than re-implemented, so the ordering cannot drift per call site. That helper
 /// also rejects a column name that is not one plain path component.
+fn create_and_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<std::fs::File, SegmentError> {
+    if !nodedb_types::is_plain_path_component(name) {
+        return Err(SegmentError::Io(format!(
+            "partition file name must be one plain component: {name:?}"
+        )));
+    }
+    let path = dir.join(name);
+    let mut file = std::fs::File::create(&path)
+        .map_err(|e| SegmentError::Io(format!("create {}: {e}", path.display())))?;
+    file.write_all(bytes)
+        .map_err(|e| SegmentError::Io(format!("write {}: {e}", path.display())))?;
+    Ok(file)
+}
+
 fn durable_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), SegmentError> {
     nodedb_wal::segment::atomic_write_fsync(dir, name, bytes)
         .map_err(|e| SegmentError::Io(format!("write {}: {e}", dir.join(name).display())))

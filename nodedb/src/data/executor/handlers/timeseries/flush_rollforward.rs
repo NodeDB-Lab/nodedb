@@ -100,11 +100,6 @@ impl CoreLoop {
         now_ms: i64,
         fold: TsPartitionFold,
     ) -> crate::Result<()> {
-        let CommittedFlush {
-            manifest,
-            partitions,
-            stamp,
-        } = committed;
         // A test fails the install here, once the flush committed.
         crate::fail_point_err!("timeseries::flush::before_install", |detail: String| {
             crate::Error::Storage {
@@ -112,10 +107,29 @@ impl CoreLoop {
                 detail,
             }
         });
-        if let Err(e) = install_flush(ts_dir, &manifest) {
+        if let Err(e) = install_flush(ts_dir, &committed.manifest) {
             crate::diag::timeseries_flush_not_installed(&e, key.0.as_u64(), key.1.as_u64(), &key.2);
             return Err(e);
         }
+        self.apply_installed_flush(key, committed, now_ms, fold);
+        Ok(())
+    }
+
+    /// Apply an already-renamed/fsynced flush to this core's in-memory state:
+    /// drain the memtable front, merge its replay stamp, register partitions,
+    /// and fold continuous aggregates (#790).
+    pub(in crate::data::executor) fn apply_installed_flush(
+        &mut self,
+        key: &TsCollectionKey,
+        committed: CommittedFlush,
+        now_ms: i64,
+        fold: TsPartitionFold,
+    ) {
+        let CommittedFlush {
+            manifest: _,
+            partitions,
+            stamp,
+        } = committed;
 
         let rows: u64 = partitions.iter().map(|p| p.meta.row_count).sum();
         // The series the memtable counts, with their catalog keys: the rows
@@ -177,7 +191,6 @@ impl CoreLoop {
             partitions = partitions.len(),
             "timeseries flush installed"
         );
-        Ok(())
     }
 }
 

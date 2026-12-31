@@ -21,4 +21,6 @@ pub(in crate::data::executor) struct TsReplayState {
     /// it has passed every record. A flush or truncate then stamps through it
     /// instead of the core stamp. `None` outside that pass.
     pub(in crate::data::executor) cursor: Option<u64>,
+    /// Background thread handle for offloaded multi-bucket flushes (#790).
+    pub(in crate::data::executor) flush_worker: super::ts_flush_worker::TsFlushWorker,
 }

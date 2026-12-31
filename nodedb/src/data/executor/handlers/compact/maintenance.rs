@@ -138,7 +138,15 @@ impl CoreLoop {
                             .collect();
                         let mut flushed = 0usize;
                         for (db, tid, collection) in &collections {
-                            match self.flush_ts_collection(*tid, *db, collection, now_ms) {
+                            let res = match self.try_offload_ts_flush(*tid, *db, collection, now_ms)
+                            {
+                                Ok(true) => Ok(()),
+                                Ok(false) => {
+                                    self.flush_ts_collection(*tid, *db, collection, now_ms)
+                                }
+                                Err(e) => Err(e),
+                            };
+                            match res {
                                 Ok(()) => flushed += 1,
                                 Err(e) => {
                                     tracing::error!(
