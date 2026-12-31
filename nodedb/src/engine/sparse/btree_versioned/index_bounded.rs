@@ -5,12 +5,14 @@
 
 use std::ops::ControlFlow;
 
-use nodedb_types::StorageKey;
+use nodedb_types::{StorageKey, Value};
 use redb::{ReadableDatabase, ReadableTable};
 
 use super::index::INDEXES_VERSIONED;
 use super::index_visible::{BoundedEntryQuery, for_each_visible_entry_bounded, upper_value_bound};
-use super::value_codec::{INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION_VALUE};
+use super::value_codec::{
+    INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION_VALUE, encode_index_value, encode_text,
+};
 use crate::engine::sparse::btree::{SparseEngine, redb_err};
 
 /// Arguments for [`SparseEngine::versioned_index_range_bounded`].
@@ -30,14 +32,16 @@ pub struct VersionedIndexBounded<'a> {
     pub sys_cutoff: Option<i64>,
 }
 
-/// Declared or inspected scalar type of a legacy index entry during v2
-/// migration so raw strings like `"123"`, `"true"`, or `"s:foo"` stay text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LegacyIndexScalarKind {
-    Bool,
-    Int,
-    Float,
-    Text,
+/// One pre-v2 index entry, for the caller that finds the type of its value.
+#[derive(Debug, Clone, Copy)]
+pub struct LegacyIndexEntry<'a> {
+    pub database_id: u64,
+    pub tenant: u64,
+    pub coll: &'a str,
+    pub field: &'a str,
+    /// The text of the value, with no type.
+    pub value: &'a str,
+    pub doc_id: StorageKey,
 }
 
 /// Extract the `(start, end)` domain prefix pair (`("b:", "b;")`, etc.)
@@ -88,7 +92,9 @@ impl SparseEngine {
             (None, None) => field_prefix.clone(),
         };
         let hi = match (query.lower, query.upper) {
-            (_, Some((upper, true))) => format!("{field_prefix}{upper}~"),
+            // No encoded value is a prefix of another, so every key of a value
+            // up to `upper` sorts below `{upper};`.
+            (_, Some((upper, true))) => format!("{field_prefix}{upper};"),
             (_, Some((upper, false))) => upper_value_bound(&field_prefix, upper),
             (Some((lower, _)), None) => match domain_bounds(lower) {
                 Some((_, dom_end)) => format!("{field_prefix}{dom_end}"),
@@ -167,11 +173,10 @@ impl SparseEngine {
     /// Migrate any pre-v2 `INDEXES_VERSIONED` entries in place inside a single
     /// write transaction, preserving every entry's exact `(doc_id, sys_from)`
     /// and `TAG_LIVE` / `TAG_TOMBSTONE` byte so bitemporal `AS OF` history is
-    /// never lost. Uses `resolve_kind` to determine each entry's real type
-    /// instead of guessing from string contents.
-    pub fn migrate_indexes_in_place_to_v2<F>(&self, resolve_kind: F) -> crate::Result<()>
+    /// never lost. `resolve` gives each entry its typed value.
+    pub fn migrate_indexes_in_place_to_v2<F>(&self, resolve: F) -> crate::Result<()>
     where
-        F: Fn(u64, u64, &str, &str, StorageKey) -> LegacyIndexScalarKind,
+        F: Fn(LegacyIndexEntry<'_>) -> Value,
     {
         if !self.index_format_needs_rebuild()? {
             return Ok(());
@@ -191,7 +196,7 @@ impl SparseEngine {
                 if key == INDEX_FORMAT_VERSION_KEY {
                     continue;
                 }
-                if let Some(new_key) = rewrite_legacy_index_key(key, &resolve_kind) {
+                if let Some(new_key) = rewrite_legacy_index_key(key, &resolve) {
                     rewrites.push((key.to_string(), new_key, v.value().to_vec()));
                 }
             }
@@ -227,17 +232,15 @@ impl SparseEngine {
 }
 
 /// Re-encode a pre-v2 index key `"{db}:{tenant}:{coll}:{field}:{value}:{doc_id}\x00{sys_from:020}"`
-/// into v2 format using `resolve_kind` while keeping the prefix, `doc_id`, and
+/// into v2 format using `resolve` while keeping the prefix, `doc_id`, and
 /// `sys_from` verbatim.
 ///
 /// Never skips values starting with `s:`/`n:`/`b:` because a pre-v2 store may
 /// legitimately contain text values with those prefixes.
-fn rewrite_legacy_index_key<F>(key: &str, resolve_kind: &F) -> Option<String>
+fn rewrite_legacy_index_key<F>(key: &str, resolve: &F) -> Option<String>
 where
-    F: Fn(u64, u64, &str, &str, StorageKey) -> LegacyIndexScalarKind,
+    F: Fn(LegacyIndexEntry<'_>) -> Value,
 {
-    use super::value_codec::{encode_bool, encode_f64, encode_i64, encode_text, encode_u64};
-
     const DOC_ID_LEN: usize = 8;
     let mut parts = key.splitn(5, ':');
     let db: u64 = parts.next()?.parse().ok()?;
@@ -254,29 +257,15 @@ where
     let value = &value_doc[..value_end];
     let doc_part = &value_doc[value_end + 1..];
     let doc_id = StorageKey::parse(doc_part)?;
-    let kind = resolve_kind(db, tenant, coll, field, doc_id);
-    let encoded = match kind {
-        LegacyIndexScalarKind::Bool => match value {
-            "true" => encode_bool(true),
-            "false" => encode_bool(false),
-            other => encode_text(other),
-        },
-        LegacyIndexScalarKind::Int => {
-            if let Ok(i) = value.parse::<i64>() {
-                encode_i64(i)
-            } else if let Ok(u) = value.parse::<u64>() {
-                encode_u64(u)
-            } else {
-                encode_text(value)
-            }
-        }
-        LegacyIndexScalarKind::Float => value
-            .parse::<f64>()
-            .ok()
-            .and_then(encode_f64)
-            .unwrap_or_else(|| encode_text(value)),
-        LegacyIndexScalarKind::Text => encode_text(value),
-    };
+    let typed = resolve(LegacyIndexEntry {
+        database_id: db,
+        tenant,
+        coll,
+        field,
+        value,
+        doc_id,
+    });
+    let encoded = encode_index_value(&typed).unwrap_or_else(|| encode_text(value));
     Some(format!(
         "{}{encoded}:{doc_part}\x00{sys_suffix}",
         &key[..prefix_len]

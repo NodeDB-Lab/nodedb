@@ -87,7 +87,7 @@ impl CoreLoop {
         &self,
         ctx: &StageCtx<'_>,
         config: &CollectionConfig,
-        incoming_doc: &serde_json::Value,
+        incoming_doc: &nodedb_types::Value,
     ) -> crate::Result<()> {
         self.stage_statement_unique_check(
             &StagedStatement {
@@ -117,9 +117,9 @@ impl CoreLoop {
         };
         let docs = rows
             .iter()
-            .map(|(_, body)| self.decode_stored_document(config, body))
+            .map(|(_, body)| self.decode_stored_value(config, body))
             .collect::<crate::Result<Vec<_>>>()?;
-        let incoming: Vec<(u32, &serde_json::Value)> = rows
+        let incoming: Vec<(u32, &nodedb_types::Value)> = rows
             .iter()
             .zip(&docs)
             .map(|((surrogate, _), doc)| (*surrogate, doc))
@@ -147,14 +147,14 @@ impl CoreLoop {
         let Some(overlay) = self.txn_overlays.get(&statement.txn_id) else {
             return Ok(());
         };
-        let mut staged: Vec<(u32, Option<serde_json::Value>, bool)> = Vec::new();
+        let mut staged: Vec<(u32, Option<nodedb_types::Value>, bool)> = Vec::new();
         for item in overlay.iter_for_collection(statement.coll_key) {
             let (surrogate, value) = item?;
             let is_judged = written.contains(&surrogate);
             match &*value {
                 Staged::Put(body) => staged.push((
                     surrogate,
-                    Some(self.decode_stored_document(config, body)?),
+                    Some(self.decode_stored_value(config, body)?),
                     is_judged,
                 )),
                 Staged::Tombstone => staged.push((surrogate, None, is_judged)),
@@ -192,7 +192,7 @@ impl CoreLoop {
         &self,
         statement: &StagedStatement<'_>,
         config: &CollectionConfig,
-        incoming: &[(u32, &serde_json::Value)],
+        incoming: &[(u32, &nodedb_types::Value)],
     ) -> crate::Result<()> {
         let paths = judged_unique_paths(
             &self.maintained_indexes,
@@ -270,7 +270,7 @@ impl CoreLoop {
                 let (surrogate, value) = item?;
                 match &*value {
                     Staged::Put(body) => {
-                        let doc = self.decode_stored_document(config, body)?;
+                        let doc = self.decode_stored_value(config, body)?;
                         let entries = doc_unique_entries(&doc, &paths, &crs);
                         cache.insert(surrogate, entries);
                     }
@@ -287,7 +287,7 @@ impl CoreLoop {
                     cache.evict(surrogate);
                     match ov.get(statement.coll_key, surrogate)?.as_deref() {
                         Some(Staged::Put(body)) => {
-                            let doc = self.decode_stored_document(config, body)?;
+                            let doc = self.decode_stored_value(config, body)?;
                             let entries = doc_unique_entries(&doc, &paths, &crs);
                             cache.insert(surrogate, entries);
                         }
@@ -401,7 +401,7 @@ fn unique_paths_signature(paths: &[&IndexPath]) -> Vec<String> {
 }
 
 fn doc_unique_entries(
-    doc: &serde_json::Value,
+    doc: &nodedb_types::Value,
     paths: &[&IndexPath],
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> Vec<(String, String)> {

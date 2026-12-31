@@ -9,7 +9,6 @@ pub mod key;
 
 pub use config::CollectionConfig;
 pub use engine::DocumentEngine;
-pub(crate) use extract::stored_json;
 pub use extract::{extract_index_values, json_to_msgpack};
 pub use index_path::IndexPath;
 pub(crate) use index_text::index_value_text;

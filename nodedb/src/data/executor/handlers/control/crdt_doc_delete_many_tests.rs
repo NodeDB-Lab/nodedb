@@ -190,14 +190,14 @@ fn returning_rls_filters_index_cascade_and_cdc_events() {
 
     assert!(
         core.sparse
-            .versioned_index_lookup_as_of(DB, TID, COLL, "tag", "s:drop", None)
+            .versioned_index_lookup_as_of(DB, TID, COLL, "tag", "s:drop\x01", None)
             .expect("lookup deleted tag")
             .is_empty(),
         "secondary index entry for deleted row must be removed"
     );
     assert_eq!(
         core.sparse
-            .versioned_index_lookup_as_of(DB, TID, COLL, "tag", "s:keep", None)
+            .versioned_index_lookup_as_of(DB, TID, COLL, "tag", "s:keep\x01", None)
             .expect("lookup surviving tag"),
         vec![StorageKey::for_surrogate(Surrogate::new(9))]
     );

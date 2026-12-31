@@ -231,7 +231,6 @@ impl CoreLoop {
             nodedb_types::Value::Null
         };
         if !judged_paths.is_empty() {
-            let judged_row = crate::engine::document::store::stored_json(&indexed_row);
             check_unique_post_state(
                 &UniqueScope {
                     sparse: &self.sparse,
@@ -245,7 +244,7 @@ impl CoreLoop {
                 },
                 &[PostImage {
                     surrogate: storage_key.surrogate().as_u32(),
-                    doc: Some(&judged_row),
+                    doc: Some(&indexed_row),
                     judged: true,
                 }],
             )?;

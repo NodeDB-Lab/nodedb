@@ -86,13 +86,7 @@ impl FoldedStore for FoldedTargets {
         let others: BTreeSet<String> = self
             .iter()
             .filter(|((owner, held), _)| owner == collection && *held != surrogate)
-            .flat_map(|(_, row)| {
-                claimed_values(
-                    &crate::engine::document::store::stored_json(&row.claims),
-                    path,
-                    crs,
-                )
-            })
+            .flat_map(|(_, row)| claimed_values(&row.claims, path, crs))
             .collect();
         Ok(needles
             .iter()

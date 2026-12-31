@@ -104,6 +104,20 @@ fn insert(
     })
 }
 
+/// The insert of account `id`. A balance is stored as a decimal.
+fn account(id: &str, surrogate: u32, balance: i64) -> PhysicalPlan {
+    let mut plan = insert(ACCOUNTS, id, surrogate, &[]);
+    let PhysicalPlan::Document(DocumentOp::PointInsert { value, .. }) = &mut plan else {
+        unreachable!("insert builds a point insert");
+    };
+    let row = Value::Object(HashMap::from([
+        ("id".to_string(), Value::String(id.to_string())),
+        ("balance".to_string(), Value::Decimal(balance.into())),
+    ]));
+    *value = nodedb_types::value_to_msgpack(&row).expect("encode account");
+    plan
+}
+
 /// A materialized-sum move of `delta` onto the balance of account `id`.
 fn balance_delta(id: &str, surrogate: u32, delta: &str) -> PhysicalPlan {
     PhysicalPlan::Document(DocumentOp::ApplyBalanceDelta {
@@ -240,10 +254,7 @@ fn seed_accounts(core: &mut CoreLoop) {
     assert_ok(&commit(
         core,
         &task_on(ACCOUNTS),
-        &[
-            insert(ACCOUNTS, "acc1", 9, &[("id", "acc1"), ("balance", "10")]),
-            insert(ACCOUNTS, "acc2", 10, &[("id", "acc2"), ("balance", "15")]),
-        ],
+        &[account("acc1", 9, 10), account("acc2", 10, 15)],
         1,
     ));
 }

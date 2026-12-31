@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! The text a document secondary index files a value under.
+//! One text per value, for a judge that groups rows by equal values.
 //!
-//! One rule serves the writers of an index, the UNIQUE judge and the lookup
-//! that probes it. Two values SQL calls equal file under one text, so an
-//! index never changes the rows an equality finds.
+//! Two values SQL calls equal share one text, so `10` and `10.00` fall in one
+//! group. The keys of a secondary index follow the index codec, which also
+//! keeps their order.
 
 use nodedb_types::Value;
 
-/// The index text of `value`. `None` for a value no index entry names: NULL,
-/// a float that is not finite, a container, or a geometry.
+/// The text of `value`. `None` for a value that names no group: NULL, a
+/// float that is not finite, a container, or a geometry.
 ///
 /// Numbers of every type share one text per value. The scale of a decimal
 /// and the `.0` of a whole float do not reach it: `2`, `2.0` and `2.00` all
-/// file under `2`.
+/// read `2`.
 pub(crate) fn index_value_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) | Value::Uuid(text) | Value::Ulid(text) => Some(text.clone()),

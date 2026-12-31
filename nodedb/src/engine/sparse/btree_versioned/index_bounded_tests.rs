@@ -235,11 +235,93 @@ fn legacy_migration_preserves_text_looks_like_number_or_prefix() {
     for raw in ["123", "007", "true", "s:foo"] {
         let key = format!("0:1:c:f:{raw}:00000001\x0000000000000000000001");
         let rewritten =
-            rewrite_legacy_index_key(&key, &|_, _, _, _, _| LegacyIndexScalarKind::Text)
+            rewrite_legacy_index_key(&key, &|entry| Value::String(entry.value.to_string()))
                 .expect("rewritten");
         assert_eq!(
             rewritten,
-            format!("0:1:c:f:s:{raw}:00000001\x0000000000000000000001")
+            format!("0:1:c:f:s:{raw}\x01:00000001\x0000000000000000000001")
         );
+    }
+}
+
+/// The texts `versioned_index_range_bounded` visits, by value.
+fn texts_in(
+    engine: &SparseEngine,
+    texts: &[&str],
+    lower: Option<(&str, bool)>,
+    upper: Option<(&str, bool)>,
+    ascending: bool,
+) -> Vec<String> {
+    let encode = |bound: Option<(&str, bool)>| bound.map(|(v, inc)| (encode_text(v), inc));
+    let (lower, upper) = (encode(lower), encode(upper));
+    let mut seen = Vec::new();
+    engine
+        .versioned_index_range_bounded(
+            VersionedIndexBounded {
+                database_id: 0,
+                tenant: 0,
+                coll: "c",
+                field: "s",
+                lower: lower.as_ref().map(|(v, inc)| (v.as_str(), *inc)),
+                upper: upper.as_ref().map(|(v, inc)| (v.as_str(), *inc)),
+                ascending,
+                sys_cutoff: None,
+            },
+            |k| {
+                seen.push(texts[k.surrogate().as_u32() as usize].to_string());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .expect("range");
+    seen
+}
+
+/// A text that starts another one keeps its place in the order and in a
+/// range, whatever character follows it.
+#[test]
+fn text_ranges_hold_a_value_that_starts_the_bound() {
+    let (_dir, engine) = test_engine();
+    let texts = ["a1", "a", "b", "a b", "aa", "a-1", "", "a:", "a!"];
+    for (at, text) in texts.iter().enumerate() {
+        engine
+            .versioned_index_put(VersionedIndexEntry {
+                database_id: 0,
+                tenant: 0,
+                coll: "c",
+                field: "s",
+                value: &encode_text(text),
+                doc_id: &StorageKey::for_surrogate(nodedb_types::Surrogate::new(at as u32)),
+                sys_from: 1,
+            })
+            .expect("put");
+    }
+    let mut sorted: Vec<&str> = texts.to_vec();
+    sorted.sort_unstable();
+    assert_eq!(texts_in(&engine, &texts, None, None, true), sorted);
+    let reversed: Vec<&str> = sorted.iter().rev().copied().collect();
+    assert_eq!(texts_in(&engine, &texts, None, None, false), reversed);
+    for bound in texts {
+        for inclusive in [false, true] {
+            let below: Vec<&str> = sorted
+                .iter()
+                .copied()
+                .filter(|t| *t < bound || (inclusive && *t == bound))
+                .collect();
+            let above: Vec<&str> = sorted
+                .iter()
+                .copied()
+                .filter(|t| *t > bound || (inclusive && *t == bound))
+                .collect();
+            assert_eq!(
+                texts_in(&engine, &texts, None, Some((bound, inclusive)), true),
+                below,
+                "up to {bound:?}, inclusive {inclusive}"
+            );
+            assert_eq!(
+                texts_in(&engine, &texts, Some((bound, inclusive)), None, true),
+                above,
+                "from {bound:?}, inclusive {inclusive}"
+            );
+        }
     }
 }

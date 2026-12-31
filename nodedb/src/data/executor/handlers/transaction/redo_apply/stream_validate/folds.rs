@@ -144,11 +144,7 @@ impl FoldedStore for SpilledFolds<'_> {
                 continue;
             }
             let claims = self.decode_claims(&row.1)?;
-            for value in claimed_values(
-                &crate::engine::document::store::stored_json(&claims),
-                path,
-                crs,
-            ) {
+            for value in claimed_values(&claims, path, crs) {
                 if needles.contains(&value) && first.as_ref().is_none_or(|kept| value < *kept) {
                     first = Some(value);
                 }

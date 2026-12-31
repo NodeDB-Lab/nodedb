@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Order-preserving ASCII-safe value codec for versioned secondary indexes.
+//! Order-preserving value codec for versioned secondary indexes.
 //!
-//! Every indexed scalar encodes into a UTF-8 string whose byte order matches
-//! the value's natural order:
-//! - `Bool`: `"b:0"` (`false`) < `"b:1"` (`true`)
-//! - `Int` (`i64`) and finite `Float` (`f64`): unified 22-char
-//!   `"n:{ieee_ordered_u64:016x}{delta_u16:04x}"`:
-//!   - `-0.0` normalizes to `+0.0`.
-//!   - `NaN` is excluded (returns `None`).
-//!   - IEEE-754 total-order flip orders all finite floats and infinities.
-//!   - Every finite `f64` emits tiebreaker `0x8000` (`delta = 0`).
-//!   - Every `i64` emits `delta = (v as i128) - ((v as f64) as i128)` shifted by
-//!     `0x8000`, so `2_i64` and `2.0_f64` share the exact same key and integers
-//!     past `2^53` stay strictly ordered.
-//! - `Text`: `"s:"` + raw UTF-8 (the `:{doc_id}` suffix is split from the
-//!   right by fixed `DOC_ID_LEN = 8`, so `:` inside text stays intact).
+//! Every indexed scalar encodes into a UTF-8 string whose byte order is the
+//! value's own order, and no encoding is a prefix of another. A key continues
+//! with `:{doc_id}` after the value, so a prefix would let that `:` decide the
+//! order.
 //!
-//! Cross-type byte order is `Bool ("b:") < Number ("n:") < Text ("s:")`.
+//! - `Bool`: `b:0` (`false`), then `b:1` (`true`).
+//! - Numbers: `n:{ieee_ordered_u64:016x}{tie}`, one order over `i64`, `u64`,
+//!   `f64` and `Decimal`. The hex part is the nearest `f64`. The tie orders
+//!   the exact values that share it:
+//!   - `8`: the value is the one that `f64` stands for.
+//!   - `9{distance}`: above it by `distance`.
+//!   - `7{complement}`: below it, each digit of the distance as `9 - digit`.
+//! - Text: `s:{escaped}\x01`. The end mark sorts below every character. A
+//!   text character at or below `\x02` is escaped, so a key holds no
+//!   `\x00` before its version suffix.
+//!
+//! Types order as `b:`, `n:`, `s:`.
+
+use nodedb_types::Value;
+use rust_decimal::Decimal;
 
 /// Metadata key stored in `INDEXES_VERSIONED` recording the index value format.
 /// The leading `__meta:` prefix never collides with numeric `{db}:{tenant}:...`
@@ -27,28 +31,42 @@ pub const INDEX_FORMAT_VERSION_KEY: &str = "__meta:index_format_version";
 /// Current versioned secondary-index value format.
 pub const INDEX_FORMAT_VERSION_VALUE: &[u8] = b"2";
 
+/// Ends an encoded text. Below every character an escaped text holds.
+const TEXT_END: char = '\u{1}';
+/// Starts the escape of a character at or below itself.
+const TEXT_ESCAPE: char = '\u{2}';
+
+/// The digits of a distance: at most 14 whole ones, half the gap between two
+/// `f64` at the top of the `Decimal` range, and the 28 a `Decimal` scale holds.
+const DISTANCE_WHOLE: usize = 14;
+const DISTANCE_SCALE: u32 = 28;
+
+/// `f64` holds every whole number up to this magnitude.
+const F64_EXACT_WHOLE: i128 = 1 << 53;
+
 /// Encode a boolean scalar.
-#[inline]
 pub fn encode_bool(value: bool) -> String {
-    if value {
-        "b:1".to_string()
-    } else {
-        "b:0".to_string()
-    }
+    if value { "b:1" } else { "b:0" }.to_string()
 }
 
 /// Encode a UTF-8 text scalar.
-#[inline]
 pub fn encode_text(value: &str) -> String {
-    let mut out = String::with_capacity(2 + value.len());
+    let mut out = String::with_capacity(value.len() + 3);
     out.push_str("s:");
-    out.push_str(value);
+    for c in value.chars() {
+        match c {
+            '\u{0}' => out.extend([TEXT_ESCAPE, '\u{1}']),
+            TEXT_END => out.extend([TEXT_ESCAPE, '\u{2}']),
+            TEXT_ESCAPE => out.extend([TEXT_ESCAPE, '\u{3}']),
+            other => out.push(other),
+        }
+    }
+    out.push(TEXT_END);
     out
 }
 
-/// IEEE-754 total-order flip for a non-`NaN` `f64` with `-0.0` normalized to
-/// `+0.0`.
-#[inline]
+/// The bits of a non-`NaN` `f64`, flipped so they order as the numbers do.
+/// `-0.0` takes the bits of `0.0`.
 fn ieee_ordered_u64(value: f64) -> u64 {
     let normalized = if value == 0.0 { 0.0_f64 } else { value };
     let bits = normalized.to_bits();
@@ -60,91 +78,180 @@ fn ieee_ordered_u64(value: f64) -> u64 {
 }
 
 /// Encode a finite or infinite `f64`. Returns `None` for `NaN`.
-#[inline]
 pub fn encode_f64(value: f64) -> Option<String> {
-    if value.is_nan() {
-        return None;
-    }
-    let ordered = ieee_ordered_u64(value);
-    Some(format!("n:{ordered:016x}8000"))
+    (!value.is_nan()).then(|| format!("n:{:016x}8", ieee_ordered_u64(value)))
 }
 
-/// Encode a signed 64-bit integer using the unified numeric format.
-#[inline]
+/// Encode a signed 64-bit integer.
 pub fn encode_i64(value: i64) -> String {
-    let as_f64 = value as f64;
-    let ordered = ieee_ordered_u64(as_f64);
-    let delta = (value as i128) - (as_f64 as i128);
-    let delta_u16 = (delta + 0x8000) as u16;
-    format!("n:{ordered:016x}{delta_u16:04x}")
+    encode_exact(i128::from(value), 0, value as f64)
 }
 
-/// Encode an unsigned 64-bit integer using the unified numeric format,
-/// preserving exact precision above `i64::MAX` via an `i128` delta.
-#[inline]
+/// Encode an unsigned 64-bit integer.
 pub fn encode_u64(value: u64) -> String {
-    let as_f64 = value as f64;
-    let ordered = ieee_ordered_u64(as_f64);
-    let delta = (value as i128) - (as_f64 as i128);
-    let delta_u16 = (delta + 0x8000) as u16;
-    format!("n:{ordered:016x}{delta_u16:04x}")
+    encode_exact(i128::from(value), 0, value as f64)
 }
 
-/// Encode a `Decimal` numerically: exact `i64` values use [`encode_i64`];
-/// fractional or wider values use [`encode_f64`].
-#[inline]
-pub fn encode_decimal(value: &rust_decimal::Decimal) -> Option<String> {
-    use rust_decimal::prelude::ToPrimitive;
-    if value.scale() == 0
-        && let Some(i) = value.to_i64()
-    {
-        return Some(encode_i64(i));
+/// Encode a `Decimal`. Equal values share one key at every scale, and two
+/// different values never do.
+pub fn encode_decimal(value: &Decimal) -> Option<String> {
+    let value = value.normalize();
+    // The text of the number parses to its nearest `f64`.
+    let nearest: f64 = value.to_string().parse().ok()?;
+    Some(encode_exact(value.mantissa(), value.scale(), nearest))
+}
+
+/// The key of the number `mantissa / 10^scale`, whose nearest `f64` is
+/// `nearest`.
+fn encode_exact(mantissa: i128, scale: u32, nearest: f64) -> String {
+    let base = format!("n:{:016x}", ieee_ordered_u64(nearest));
+    let (own_mantissa, own_scale) = f64_as_decimal(nearest);
+    let common = scale.max(own_scale);
+    let at_common = |mantissa: i128, scale: u32| mantissa * 10_i128.pow(common - scale);
+    let distance = at_common(mantissa, scale) - at_common(own_mantissa, own_scale);
+    if distance == 0 {
+        return base + "8";
     }
-    value.to_f64().and_then(encode_f64)
+    let unit = 10_u128.pow(common);
+    let magnitude = distance.unsigned_abs();
+    let digits = format!(
+        "{:0whole$}{:0fraction$}",
+        magnitude / unit,
+        (magnitude % unit) * 10_u128.pow(DISTANCE_SCALE - common),
+        whole = DISTANCE_WHOLE,
+        fraction = DISTANCE_SCALE as usize,
+    );
+    if distance > 0 {
+        return format!("{base}9{digits}");
+    }
+    let complement: String = digits
+        .bytes()
+        .map(|digit| char::from(b'0' + b'9' - digit))
+        .collect();
+    format!("{base}7{complement}")
 }
 
-/// Encode a `serde_json::Value` scalar into the order-preserving index key
-/// representation. Returns `None` for `Null`, `NaN`, arrays, and objects.
-pub fn encode_json_scalar(val: &serde_json::Value) -> Option<String> {
-    match val {
-        serde_json::Value::Bool(b) => Some(encode_bool(*b)),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Some(encode_i64(i))
-            } else if let Some(u) = n.as_u64() {
-                Some(encode_u64(u))
-            } else {
-                n.as_f64().and_then(encode_f64)
-            }
+/// The decimal `(mantissa, scale)` an `f64` in the `Decimal` range stands for:
+/// its shortest decimal text, or its exact value from 2^53 on, where every
+/// `f64` is whole.
+fn f64_as_decimal(value: f64) -> (i128, u32) {
+    let whole = value as i128;
+    if whole.abs() >= F64_EXACT_WHOLE {
+        return (whole, 0);
+    }
+    match value.to_string().parse::<Decimal>() {
+        Ok(shortest) => {
+            let shortest = shortest.normalize();
+            (shortest.mantissa(), shortest.scale())
         }
-        serde_json::Value::String(s) => Some(encode_text(s)),
-        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-            None
-        }
+        // The shortest text of an `f64` below 2^53 has at most 17 digits, and
+        // the nearest one of a `Decimal` at most its 28 decimals.
+        Err(_) => (whole, 0),
     }
 }
 
-/// Encode a `nodedb_types::Value` scalar into the order-preserving index key
-/// representation.
-pub fn encode_typed_value(val: &nodedb_types::Value) -> Option<String> {
-    match val {
-        nodedb_types::Value::Bool(b) => Some(encode_bool(*b)),
-        nodedb_types::Value::Integer(i) => Some(encode_i64(*i)),
-        nodedb_types::Value::Float(f) => encode_f64(*f),
-        nodedb_types::Value::String(s) => Some(encode_text(s)),
-        nodedb_types::Value::Uuid(u) => Some(encode_text(u)),
-        nodedb_types::Value::Ulid(u) => Some(encode_text(u)),
-        nodedb_types::Value::Decimal(d) => encode_decimal(d),
+/// Encode a value into its index key. `None` for a value no index entry
+/// names: NULL, `NaN`, a container or a geometry.
+///
+/// This is the one rule of the index. Every writer, the UNIQUE judge and
+/// every probe calls it with the value in its stored type. A JSON rendering
+/// holds a decimal as text, so it names another key.
+pub fn encode_index_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Bool(b) => Some(encode_bool(*b)),
+        Value::Integer(i) => Some(encode_i64(*i)),
+        Value::Float(f) => encode_f64(*f),
+        Value::Decimal(d) => encode_decimal(d),
+        Value::String(text) | Value::Uuid(text) | Value::Ulid(text) => Some(encode_text(text)),
+        Value::DateTime(at) | Value::NaiveDateTime(at) => Some(encode_text(&at.to_iso8601())),
+        Value::Duration(d) => Some(encode_text(&d.to_string())),
+        Value::Bytes(bytes) => Some(encode_text(&base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD_NO_PAD,
+            bytes,
+        ))),
         _ => None,
     }
 }
 
-/// Encode a raw legacy string value as text (`"s:..."`) when no typed value is
-/// available, leaving already-encoded values (`"b:"` / `"n:"` / `"s:"`) as-is
-/// only if `already_encoded` is true.
-#[inline]
-pub fn encode_str_as_text(raw: &str) -> String {
-    encode_text(raw)
+/// The value an index key names, as a client reads it in an error message.
+/// Text this codec did not write is returned as it is.
+pub fn display_encoded(encoded: &str) -> String {
+    match encoded.split_once(':') {
+        Some(("b", "1")) => "true".to_string(),
+        Some(("b", "0")) => "false".to_string(),
+        Some(("n", number)) => decode_number(number).unwrap_or_else(|| encoded.to_string()),
+        Some(("s", text)) => decode_text(text).unwrap_or_else(|| encoded.to_string()),
+        _ => encoded.to_string(),
+    }
+}
+
+fn decode_text(text: &str) -> Option<String> {
+    let mut chars = text.strip_suffix(TEXT_END)?.chars();
+    let mut out = String::with_capacity(text.len());
+    while let Some(c) = chars.next() {
+        if c != TEXT_ESCAPE {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next()? {
+            '\u{1}' => '\u{0}',
+            '\u{2}' => TEXT_END,
+            '\u{3}' => TEXT_ESCAPE,
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+fn decode_number(number: &str) -> Option<String> {
+    let (hex, tie) = number.split_at_checked(16)?;
+    let ordered = u64::from_str_radix(hex, 16).ok()?;
+    let bits = if (ordered >> 63) != 0 {
+        ordered ^ (1u64 << 63)
+    } else {
+        !ordered
+    };
+    let nearest = f64::from_bits(bits);
+    let (sign, digits) = tie.split_at_checked(1)?;
+    if sign == "8" {
+        // The text of an `f64` ends its digits early and fills with zeros. A
+        // whole number of the `Decimal` range prints every digit.
+        let whole = nearest as i128;
+        let exact = whole.abs() >= F64_EXACT_WHOLE && whole.unsigned_abs() <= 1 << 96;
+        return Some(if exact {
+            whole.to_string()
+        } else {
+            nearest.to_string()
+        });
+    }
+    let digits: String = match sign {
+        "9" => digits.to_string(),
+        "7" => digits
+            .bytes()
+            .map(|digit| char::from(b'0' + b'9' - digit))
+            .collect(),
+        _ => return None,
+    };
+    let (whole, fraction) = digits.split_at_checked(DISTANCE_WHOLE)?;
+    let distance: Decimal = format!("{whole}.{}", fraction.trim_end_matches('0'))
+        .parse()
+        .ok()?;
+    let distance = distance.normalize();
+    // The `f64` nearest the largest `Decimal` lies outside its range, so the
+    // sum runs on the mantissas.
+    let (mantissa, scale) = f64_as_decimal(nearest);
+    let common = scale.max(distance.scale());
+    let at_common =
+        |mantissa: i128, scale: u32| mantissa.checked_mul(10_i128.checked_pow(common - scale)?);
+    let base = at_common(mantissa, scale)?;
+    let distance = at_common(distance.mantissa(), distance.scale())?;
+    let exact = if sign == "9" {
+        base.checked_add(distance)?
+    } else {
+        base.checked_sub(distance)?
+    };
+    let exact = Decimal::try_from_i128_with_scale(exact, common).ok()?;
+    Some(exact.normalize().to_string())
 }
 
 #[cfg(test)]
@@ -246,22 +353,125 @@ mod tests {
         assert!(d_two < d_ten);
     }
 
+    fn decimal(text: &str) -> Decimal {
+        text.parse().expect("decimal")
+    }
+
+    /// Every pair of values orders as its keys do with a `:{doc_id}` after
+    /// them, as the table stores them.
+    fn assert_key_order(ascending: &[(String, String)]) {
+        for (at, (low, low_name)) in ascending.iter().enumerate() {
+            for (high, high_name) in &ascending[at + 1..] {
+                assert!(
+                    format!("{low}:ffffffff") < format!("{high}:00000000"),
+                    "{low_name:?} must sort below {high_name:?}"
+                );
+            }
+        }
+    }
+
     #[test]
-    fn json_scalar_excludes_null_array_object() {
-        assert_eq!(encode_json_scalar(&serde_json::Value::Null), None);
-        assert_eq!(encode_json_scalar(&serde_json::json!([1, 2])), None);
-        assert_eq!(encode_json_scalar(&serde_json::json!({"a": 1})), None);
+    fn text_keys_order_as_the_text_with_the_doc_id_after_them() {
+        let mut texts = [
+            "",
+            "\u{0}",
+            "\u{1}",
+            "\u{2}",
+            "\u{3}",
+            "Z",
+            "a",
+            "a\u{0}",
+            "a\u{1}b",
+            "a ",
+            "a b",
+            "a!",
+            "a-1",
+            "a1",
+            "a:",
+            "a:b",
+            "aa",
+            "a~",
+            "b",
+            "~",
+            "\u{e1}",
+            "\u{1f600}",
+        ];
+        texts.sort_unstable();
+        let keys: Vec<(String, String)> = texts
+            .iter()
+            .map(|text| (encode_text(text), text.to_string()))
+            .collect();
+        assert_key_order(&keys);
+        for (key, text) in &keys {
+            assert_eq!(&display_encoded(key), text);
+            assert!(!key.contains('\u{0}'));
+        }
+    }
+
+    #[test]
+    fn decimals_that_share_an_f64_keep_their_own_keys_in_order() {
+        let ascending = [
+            "-79228162514264337593543950335",
+            "-1234567890.1234567899",
+            "-1234567890.1234567891",
+            "-0.0000000000000000000000000001",
+            "0",
+            "0.0000000000000000000000000001",
+            "0.1",
+            "0.1000000000000000000000000001",
+            "1234567890.1234567889",
+            "1234567890.1234567891",
+            "1234567890.1234567899",
+            "9007199254740992",
+            "9007199254740992.5",
+            "9007199254740993",
+            "9223372036854775807",
+            "9223372036854775807.5",
+            "9223372036854775808",
+            "79228162514264337593543950334",
+            "79228162514264337593543950335",
+        ];
+        let keys: Vec<(String, String)> = ascending
+            .iter()
+            .map(|text| {
+                (
+                    encode_decimal(&decimal(text)).expect("key"),
+                    text.to_string(),
+                )
+            })
+            .collect();
+        assert_key_order(&keys);
+        for (key, text) in &keys {
+            assert_eq!(&display_encoded(key), text);
+        }
+    }
+
+    #[test]
+    fn equal_numbers_of_every_type_share_one_key() {
+        for (text, float, int) in [("2.00", 2.0, 2), ("-5.0", -5.0, -5), ("0.000", -0.0, 0)] {
+            assert_eq!(encode_decimal(&decimal(text)), Some(encode_i64(int)));
+            assert_eq!(encode_decimal(&decimal(text)), encode_f64(float));
+        }
+        assert_eq!(encode_decimal(&decimal("1.10")), encode_f64(1.1));
+        for int in [(1i64 << 53) + 1, i64::MAX, i64::MIN] {
+            assert_eq!(
+                encode_decimal(&decimal(&format!("{int}.00"))),
+                Some(encode_i64(int))
+            );
+        }
         assert_eq!(
-            encode_json_scalar(&serde_json::json!(42)),
-            Some(encode_i64(42))
+            encode_decimal(&decimal(&u64::MAX.to_string())),
+            Some(encode_u64(u64::MAX))
         );
-        assert_eq!(
-            encode_json_scalar(&serde_json::json!(true)),
-            Some(encode_bool(true))
-        );
-        assert_eq!(
-            encode_json_scalar(&serde_json::json!("abc")),
-            Some(encode_text("abc"))
-        );
+    }
+
+    #[test]
+    fn a_value_no_entry_names_has_no_key() {
+        for value in [Value::Null, Value::Array(vec![]), Value::Float(f64::NAN)] {
+            assert_eq!(encode_index_value(&value), None, "{value:?}");
+        }
+        assert_eq!(display_encoded(&encode_bool(true)), "true");
+        assert_eq!(display_encoded(&encode_i64(7)), "7");
+        assert_eq!(display_encoded("plain"), "plain");
     }
 }

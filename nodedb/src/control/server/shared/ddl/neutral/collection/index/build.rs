@@ -130,7 +130,7 @@ fn check_unique_rows(
                 continue;
             }
             let extracted = crate::engine::document::store::extract_index_values(
-                &crate::engine::document::store::stored_json(&doc),
+                &doc,
                 &build.extraction_path,
                 build.is_array,
             );
@@ -147,8 +147,9 @@ fn check_unique_rows(
                         collection: build.collection.clone(),
                         constraint: "unique".to_string(),
                         detail: format!(
-                            "unique index backfill: duplicate value '{stored}' on '{}' \
+                            "unique index backfill: duplicate value '{}' on '{}' \
                              (existing '{prev}', new '{doc_id}')",
+                            crate::engine::sparse::btree_versioned::display_encoded(&stored),
                             build.extraction_path
                         ),
                     }));

@@ -91,7 +91,7 @@ fn an_insert_claims_its_unique_value_canonicalized() {
         vec![EngineKeySet::Unique {
             collection: USERS.to_owned(),
             index: "users_email".to_owned(),
-            values: SortedVec::new(vec![b"s:a@x.io".to_vec()]),
+            values: SortedVec::new(vec![b"s:a@x.io\x01".to_vec()]),
         }]
     );
 }
@@ -133,7 +133,7 @@ fn a_literal_update_claims_and_an_expression_update_locks_the_collection() {
         vec![EngineKeySet::Unique {
             collection: USERS.to_owned(),
             index: "users_email".to_owned(),
-            values: SortedVec::new(vec![b"s:new@x.io".to_vec()]),
+            values: SortedVec::new(vec![b"s:new@x.io\x01".to_vec()]),
         }]
     );
 

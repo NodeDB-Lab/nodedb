@@ -61,8 +61,7 @@ fn decode_body(body: &[u8], schema: Option<&StrictSchema>) -> crate::Result<serd
 /// Range-bound test matching the versioned range lookup: **inclusive lower,
 /// exclusive upper**, comparing **lexically** (byte order) on the field's
 /// string form. The field value here is stringified via
-/// `extract_index_values` (`json_scalar_to_string`), the exact encoding the
-/// index keys on, so the index-narrowed and full-scan paths admit the same
+/// `extract_index_values`, the exact encoding the index keys on, so the index-narrowed and full-scan paths admit the same
 /// rows. A `None` bound is unbounded on that end.
 fn value_in_bounds(value: &str, lower: Option<&[u8]>, upper: Option<&[u8]>) -> bool {
     let v = value.as_bytes();

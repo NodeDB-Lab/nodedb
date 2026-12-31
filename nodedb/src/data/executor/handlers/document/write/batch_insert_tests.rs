@@ -495,9 +495,8 @@ fn sum_balance(core: &CoreLoop, surrogate: Surrogate) -> String {
     doc_format::decode_document(&stored)
         .expect("target row must decode")
         .get("balance")
-        .and_then(|v| v.as_str())
+        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
         .expect("target row must carry a balance")
-        .to_string()
 }
 
 /// The orchestrator re-issues the copy through `dispatch_local`, which
@@ -790,7 +789,7 @@ fn target_unique_claims_use_the_complete_source_statement() {
         {
             let mut engine = DocumentEngine::new(&core.sparse, 0, TID);
             engine.register_collection(target);
-            for (surrogate, id, balance) in [(SUM_T1, SUM_A1, "1"), (SECOND, "a2", "2")] {
+            for (surrogate, id, balance) in [(SUM_T1, SUM_A1, 1), (SECOND, "a2", 2)] {
                 engine
                     .put(
                         SUM_TARGET,

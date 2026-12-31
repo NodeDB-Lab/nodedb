@@ -268,66 +268,67 @@ impl CoreLoop {
         let mut row_budget = RowBudget::new(budget);
         let mut fatal: Option<ErrorCode> = None;
 
-        let mut consider =
-            |doc_id: &nodedb_types::StorageKey, body: &[u8]| -> crate::Result<bool> {
-                let Ok(doc) = crate::data::executor::doc_format::decode_document_or_binary_tuple(
-                    body,
-                    strict_schema,
-                    "overlay range scan",
-                ) else {
-                    return Ok(true);
+        let mut consider = |doc_id: &nodedb_types::StorageKey,
+                            body: &[u8]|
+         -> crate::Result<bool> {
+            let Ok(doc) = crate::data::executor::doc_format::decode_typed_document_or_binary_tuple(
+                body,
+                strict_schema,
+                "overlay range scan",
+            ) else {
+                return Ok(true);
+            };
+            let vals = crate::engine::document::store::extract_index_values(&doc, field, false);
+            let Some(encoded_key) = vals.into_iter().find(|v| {
+                let lower_ok = match lower {
+                    Some((l, true)) => v.as_str() >= l,
+                    Some((l, false)) => v.as_str() > l,
+                    None => true,
                 };
-                let vals = crate::engine::document::store::extract_index_values(&doc, field, false);
-                let Some(encoded_key) = vals.into_iter().find(|v| {
-                    let lower_ok = match lower {
-                        Some((l, true)) => v.as_str() >= l,
-                        Some((l, false)) => v.as_str() > l,
-                        None => true,
-                    };
-                    let upper_ok = match upper {
-                        Some((u, true)) => v.as_str() <= u,
-                        Some((u, false)) => v.as_str() < u,
-                        None => true,
-                    };
-                    lower_ok && upper_ok
-                }) else {
-                    return Ok(true);
+                let upper_ok = match upper {
+                    Some((u, true)) => v.as_str() <= u,
+                    Some((u, false)) => v.as_str() < u,
+                    None => true,
                 };
-                match rls_then_where_with_resolved_schema(
-                    strict_schema,
-                    rls,
-                    residual,
-                    doc_id,
-                    body,
-                    identity_column,
-                    &crs,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(true),
-                    Err(e) => {
-                        fatal = Some(ErrorCode::from(e));
-                        return Ok(false);
-                    }
-                }
-                let mp = match strict_schema {
-                    Some(schema) => match strict_format::binary_tuple_to_msgpack(body, schema) {
-                        Some(mp) => mp,
-                        None => return Ok(true),
-                    },
-                    None => body.to_vec(),
-                };
-                let projected = if projection.is_empty() {
-                    mp
-                } else {
-                    project_msgpack_fields(&mp, projection)
-                };
-                if let Err(code) = row_budget.charge(projected.len().saturating_add(KEY_BYTES)) {
-                    fatal = Some(code);
+                lower_ok && upper_ok
+            }) else {
+                return Ok(true);
+            };
+            match rls_then_where_with_resolved_schema(
+                strict_schema,
+                rls,
+                residual,
+                doc_id,
+                body,
+                identity_column,
+                &crs,
+            ) {
+                Ok(true) => {}
+                Ok(false) => return Ok(true),
+                Err(e) => {
+                    fatal = Some(ErrorCode::from(e));
                     return Ok(false);
                 }
-                matched.push((encoded_key, doc_id.to_string(), projected));
-                Ok(true)
+            }
+            let mp = match strict_schema {
+                Some(schema) => match strict_format::binary_tuple_to_msgpack(body, schema) {
+                    Some(mp) => mp,
+                    None => return Ok(true),
+                },
+                None => body.to_vec(),
             };
+            let projected = if projection.is_empty() {
+                mp
+            } else {
+                project_msgpack_fields(&mp, projection)
+            };
+            if let Err(code) = row_budget.charge(projected.len().saturating_add(KEY_BYTES)) {
+                fatal = Some(code);
+                return Ok(false);
+            }
+            matched.push((encoded_key, doc_id.to_string(), projected));
+            Ok(true)
+        };
 
         let visit = self.sparse.versioned_visit_as_of(
             VersionedScanParams {
@@ -381,77 +382,6 @@ impl CoreLoop {
             Ok(payload) => self.response_with_payload(task, payload),
             Err(e) => self.response_error(task, ErrorCode::from(e)),
         }
-    }
-
-    /// Upgrade pre-v2 `INDEXES_VERSIONED` entries on startup in place into the
-    /// v2 order-preserving value encoding (`#759`), preserving every entry's
-    /// exact `(doc_id, sys_from)` and `TAG_LIVE`/`TAG_TOMBSTONE` byte. Uses
-    /// strict column declarations (or stored document field types on
-    /// schemaless collections) instead of guessing from string contents.
-    pub(in crate::data) fn migrate_secondary_index_format(&mut self) -> crate::Result<()> {
-        use crate::engine::sparse::btree_versioned::index_bounded::LegacyIndexScalarKind;
-        use nodedb_types::columnar::ColumnType;
-
-        let configs = &self.doc_configs;
-        let sparse = &self.sparse;
-        self.sparse
-            .migrate_indexes_in_place_to_v2(|db, tid, coll, field, doc_id| {
-                let key = (
-                    crate::types::DatabaseId::new(db),
-                    TenantId::new(tid),
-                    coll.to_string(),
-                );
-                let normalized = field
-                    .strip_prefix("$.")
-                    .or_else(|| field.strip_prefix('$'))
-                    .unwrap_or(field);
-                let strict_schema = configs.get(&key).and_then(|c| match &c.storage_mode {
-                    StorageMode::Strict { schema } => Some(schema),
-                    StorageMode::Schemaless => None,
-                });
-                if let Some(schema) = strict_schema
-                    && let Some(col) = schema.columns.iter().find(|c| c.name == normalized)
-                {
-                    return match col.column_type {
-                        ColumnType::Bool => LegacyIndexScalarKind::Bool,
-                        ColumnType::Int64 => LegacyIndexScalarKind::Int,
-                        ColumnType::Float64 | ColumnType::Decimal(_) => {
-                            LegacyIndexScalarKind::Float
-                        }
-                        _ => LegacyIndexScalarKind::Text,
-                    };
-                }
-                // Schemaless: inspect the stored document's actual JSON value
-                // type when available, defaulting to Text.
-                if let Ok(Some(body)) = sparse.get(db, tid, coll, &doc_id)
-                    && let Ok(doc) =
-                        crate::data::executor::doc_format::decode_document_or_binary_tuple(
-                            &body,
-                            strict_schema,
-                            "index migration type check",
-                        )
-                {
-                    let mut cur = &doc;
-                    for seg in normalized.split('.') {
-                        match cur.get(seg) {
-                            Some(next) => cur = next,
-                            None => return LegacyIndexScalarKind::Text,
-                        }
-                    }
-                    return match cur {
-                        serde_json::Value::Bool(_) => LegacyIndexScalarKind::Bool,
-                        serde_json::Value::Number(n) => {
-                            if n.is_i64() || n.is_u64() {
-                                LegacyIndexScalarKind::Int
-                            } else {
-                                LegacyIndexScalarKind::Float
-                            }
-                        }
-                        _ => LegacyIndexScalarKind::Text,
-                    };
-                }
-                LegacyIndexScalarKind::Text
-            })
     }
 }
 

@@ -125,7 +125,7 @@ fn a_build_below_an_applied_retire_leaves_the_set_without_the_owner() {
     assert!(!core.maintained_indexes.maintains_any(0, 1, COLLECTION));
     assert!(
         core.sparse
-            .versioned_index_lookup_as_of(0, 1, COLLECTION, "$.email", "s:a@x.test", None)
+            .versioned_index_lookup_as_of(0, 1, COLLECTION, "$.email", "s:a@x.test\x01", None)
             .expect("lookup")
             .is_empty()
     );
