@@ -83,9 +83,6 @@ fn extract_join_constraint(
             let mut keys = Vec::new();
             let mut non_equi = Vec::new();
             extract_equi_keys(expr, &mut keys, &mut non_equi, scope, left_ids, right_ids)?;
-            for (l_key, r_key) in &keys {
-                check_equi_key_types(l_key, r_key, scope)?;
-            }
             let cond = if non_equi.is_empty() {
                 None
             } else {
@@ -125,7 +122,18 @@ fn extract_join_constraint(
                             },
                         });
                     }
-                    None => keys.push((name.clone(), name)),
+                    None => {
+                        if let Some(right) = right_ref {
+                            for left in left_ids {
+                                check_equi_key_types(
+                                    scope,
+                                    (Some(left.as_str()), &name),
+                                    (Some(right), &name),
+                                )?;
+                            }
+                        }
+                        keys.push((name.clone(), name));
+                    }
                 }
             }
             Ok((keys, condition))
@@ -172,11 +180,11 @@ fn extract_equi_keys(
                 let r_op = resolve_join_operand(scope, r, left_ids, right_ids)?;
                 match (l_op.side, r_op.side) {
                     (OperandSide::Left, OperandSide::Right) => {
-                        check_equi_key_types(scope, &l_op, &r_op)?;
+                        check_equi_key_types(scope, l_op.column_ref(), r_op.column_ref())?;
                         keys.push((l_op.key, r_op.key));
                     }
                     (OperandSide::Right, OperandSide::Left) => {
-                        check_equi_key_types(scope, &r_op, &l_op)?;
+                        check_equi_key_types(scope, r_op.column_ref(), l_op.column_ref())?;
                         keys.push((r_op.key, l_op.key));
                     }
                     _ => non_equi.push(expr.clone()),
@@ -206,23 +214,28 @@ struct ResolvedJoinOperand {
     side: OperandSide,
 }
 
+impl ResolvedJoinOperand {
+    /// The relation and the column the operand reads.
+    fn column_ref(&self) -> (Option<&str>, &str) {
+        (self.table.as_deref(), &self.column)
+    }
+}
+
 /// Check that an equi-join key pair `(left, right)` compares compatible
 /// plan-time types under the shared comparison rule (`type_comparisons`).
 fn check_equi_key_types(
     scope: &TableScope,
-    left: &ResolvedJoinOperand,
-    right: &ResolvedJoinOperand,
+    left: (Option<&str>, &str),
+    right: (Option<&str>, &str),
 ) -> Result<()> {
+    let column = |(table, name): (Option<&str>, &str)| SqlExpr::Column {
+        table: table.map(str::to_string),
+        name: name.to_string(),
+    };
     let mut eq = SqlExpr::BinaryOp {
-        left: Box::new(SqlExpr::Column {
-            table: left.table.clone(),
-            name: left.column.clone(),
-        }),
+        left: Box::new(column(left)),
         op: BinaryOp::Eq,
-        right: Box::new(SqlExpr::Column {
-            table: right.table.clone(),
-            name: right.column.clone(),
-        }),
+        right: Box::new(column(right)),
     };
     crate::planner::compare_type::type_comparisons(&mut eq, &ColumnScope::Relations(scope))
 }

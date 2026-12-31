@@ -4,7 +4,8 @@ use super::*;
 
 #[test]
 fn coerced_eq_mixed_types() {
-    assert!(coerced_eq(&Value::Integer(5), &Value::String("5".into())));
+    assert!(!coerced_eq(&Value::Integer(5), &Value::String("5".into())));
+    assert!(coerced_eq(&Value::Integer(5), &Value::Float(5.0)));
     assert!(!coerced_eq(&Value::Integer(5), &Value::String("6".into())));
 }
 
@@ -30,7 +31,7 @@ fn predicate_order_has_no_display_text_fallback() {
     );
     assert_eq!(
         Value::String("10".into()).sql_order(&Value::Integer(9)),
-        Some(Ordering::Greater)
+        None
     );
 }
 
@@ -146,7 +147,7 @@ fn fractional_decimals_compare_exactly() {
     let high_text = Value::String("12345678901234567.02".into());
     assert_eq!(compare_values(&high_text, &low_text), Ordering::Greater);
     assert!(!coerced_eq(&low_text, &high_text));
-    assert!(coerced_eq(&low_text, &Value::Decimal(low)));
+    assert!(!coerced_eq(&low_text, &Value::Decimal(low)));
     let half = rust_decimal::Decimal::from_str("9007199254740993.5").unwrap();
     assert_eq!(
         Value::Decimal(half).sql_order(&Value::Integer(9_007_199_254_740_993)),
@@ -185,8 +186,11 @@ fn integral_decimals_compare_exactly() {
 fn integer_strings_compare_exactly_against_integers() {
     let text = Value::String("9007199254740993".into());
     assert!(!coerced_eq(&text, &Value::Integer(9_007_199_254_740_992)));
-    assert!(coerced_eq(&text, &Value::Integer(9_007_199_254_740_993)));
-    assert!(coerced_eq(&Value::String("5.0".into()), &Value::Integer(5)));
+    assert!(!coerced_eq(&text, &Value::Integer(9_007_199_254_740_993)));
+    assert!(!coerced_eq(
+        &Value::String("5.0".into()),
+        &Value::Integer(5)
+    ));
 }
 
 #[test]
