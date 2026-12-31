@@ -2,6 +2,7 @@
 
 //! Plan-time typing of comparisons, as PostgreSQL types them.
 
+mod arithmetic;
 mod function_call;
 mod group_row;
 pub mod operand_type;

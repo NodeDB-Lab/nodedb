@@ -25,14 +25,14 @@
 
 use crate::error::{Result, SqlError};
 use crate::resolver::ColumnScope;
-use crate::types::{BinaryOp, ColumnInfo, SqlDataType, SqlExpr, SqlValue};
+use crate::types::{BinaryOp, ColumnInfo, SqlDataType, SqlExpr, SqlValue, UnaryOp};
 
 use super::operand_type::{
     CompareClass, OperandType, PgType, column_type, operand_type, widen_pg_type,
 };
 use crate::planner::fold_value::ndb_to_sql_value;
 
-/// Type every comparison in `expr`, in place.
+/// Type every comparison and arithmetic operator in `expr`, in place.
 ///
 /// Reaches comparisons under `AND`, `OR`, `NOT`, arithmetic, function
 /// arguments, `CASE`, `IN`, `BETWEEN` and `IS [NOT] DISTINCT FROM`. A
@@ -47,8 +47,15 @@ pub fn type_comparisons(expr: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<(
             }
             match comparison_symbol(*op) {
                 Some(symbol) => resolve_pair(symbol, left, right, scope),
-                None => Ok(()),
+                None => super::arithmetic::type_arithmetic(*op, left, right, scope),
             }
+        }
+        SqlExpr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => {
+            type_comparisons(inner, scope)?;
+            super::arithmetic::type_negation(inner, scope)
         }
         SqlExpr::Between {
             expr: target,
@@ -447,7 +454,7 @@ fn epoch_literal(number: &mut SqlExpr, instant: PgType) -> Result<bool> {
 
 /// Read the untyped literal `expr` as `target`. `keep` checks the text and
 /// keeps it as written.
-fn coerce_untyped(expr: &mut SqlExpr, target: PgType, keep: bool) -> Result<()> {
+pub(super) fn coerce_untyped(expr: &mut SqlExpr, target: PgType, keep: bool) -> Result<()> {
     let SqlExpr::Literal(SqlValue::String(text)) = expr else {
         return Ok(());
     };
