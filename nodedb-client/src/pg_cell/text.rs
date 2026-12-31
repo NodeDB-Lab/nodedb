@@ -351,11 +351,17 @@ mod tests {
             Value::DateTime(at)
         );
         refused(&Type::TIMESTAMPTZ, "yesterday");
-        assert_eq!(
-            ok(&Type::INTERVAL, "1h30m"),
-            Value::Duration(NdbDuration::from_micros(5_400_000_000))
-        );
-        refused(&Type::INTERVAL, "01:30:00");
+        // The server renders an interval as PostgreSQL does. The short form
+        // reads too.
+        for text in ["01:30:00", "1h30m"] {
+            assert_eq!(
+                ok(&Type::INTERVAL, text),
+                Value::Duration(NdbDuration::from_micros(5_400_000_000)),
+                "{text}"
+            );
+        }
+        refused(&Type::INTERVAL, "01:60:00");
+        refused(&Type::INTERVAL, "soon");
     }
 
     #[test]
