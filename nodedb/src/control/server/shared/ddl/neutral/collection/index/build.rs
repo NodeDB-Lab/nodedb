@@ -130,7 +130,7 @@ fn check_unique_rows(
                 continue;
             }
             let extracted = crate::engine::document::store::extract_index_values(
-                &doc,
+                &crate::engine::document::store::stored_json(&doc),
                 &build.extraction_path,
                 build.is_array,
             );

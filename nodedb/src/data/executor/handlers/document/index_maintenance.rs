@@ -170,9 +170,11 @@ impl CoreLoop {
                 {
                     return Ok(std::ops::ControlFlow::Continue(()));
                 }
-                for raw in
-                    crate::engine::document::store::extract_index_values(&doc, path, is_array)
-                {
+                for raw in crate::engine::document::store::extract_index_values(
+                    &crate::engine::document::store::stored_json(&doc),
+                    path,
+                    is_array,
+                ) {
                     let stored = if case_insensitive {
                         raw.to_lowercase()
                     } else {

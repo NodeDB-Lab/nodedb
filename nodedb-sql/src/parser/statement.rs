@@ -4,7 +4,7 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Select, Statement, Visit, Visitor};
+use sqlparser::ast::{Select, Statement, Value, Visit, VisitMut, Visitor, VisitorMut};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
@@ -138,6 +138,10 @@ mod tests {
             "SELECT TOPK(idx, 5)",
         ] {
             parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+    }
+
+    #[test]
     fn every_string_spelling_parses_to_a_plain_string() {
         for (sql, text) in [
             (r"SELECT E'a\nb\\c'", "a\nb\\c"),

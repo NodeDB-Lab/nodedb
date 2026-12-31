@@ -115,14 +115,18 @@ fn version_values(
     {
         return Ok(BTreeSet::new());
     }
-    Ok(extract_index_values(&doc, b.path, b.is_array)
-        .into_iter()
-        .map(|v| {
-            if b.case_insensitive {
-                v.to_lowercase()
-            } else {
-                v
-            }
-        })
-        .collect())
+    Ok(extract_index_values(
+        &crate::engine::document::store::stored_json(&doc),
+        b.path,
+        b.is_array,
+    )
+    .into_iter()
+    .map(|v| {
+        if b.case_insensitive {
+            v.to_lowercase()
+        } else {
+            v
+        }
+    })
+    .collect())
 }

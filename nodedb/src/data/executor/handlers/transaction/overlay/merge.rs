@@ -254,9 +254,13 @@ impl CoreLoop {
                     return false;
                 }
             };
-            extract_index_values(&doc, path, is_array)
-                .into_iter()
-                .any(|v| normalize(v) == target)
+            extract_index_values(
+                &crate::engine::document::store::stored_json(&doc),
+                path,
+                is_array,
+            )
+            .into_iter()
+            .any(|v| normalize(v) == target)
         };
         // The compound-predicate leftover (e.g. the `other_col = 'y'` half of
         // `indexed_col = 'x' AND other_col = 'y'`) — re-checked on the RAW

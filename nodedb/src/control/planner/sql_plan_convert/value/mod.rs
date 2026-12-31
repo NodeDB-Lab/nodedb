@@ -14,8 +14,8 @@ pub(super) use assignments::{
 };
 pub(in crate::control::planner) use convert::sql_value_to_nodedb_value;
 pub(super) use convert::{
-    sql_value_to_bytes, sql_value_to_index_text, sql_value_to_index_text_opt, sql_value_to_msgpack,
-    sql_value_to_string,
+    sql_value_to_bytes, sql_value_to_index_text, sql_value_to_index_text_opt,
+    sql_value_to_key_bytes, sql_value_to_msgpack, sql_value_to_string,
 };
 pub(super) use document_body::document_row_body;
 pub(super) use msgpack_write::{

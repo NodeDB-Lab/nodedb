@@ -66,6 +66,13 @@ impl CoreLoop {
                         .transpose()
                 })
                 .collect::<crate::Result<Vec<_>>>()?;
+            let documents: Vec<_> = documents
+                .iter()
+                .map(|doc| {
+                    doc.as_ref()
+                        .map(crate::engine::document::store::stored_json)
+                })
+                .collect();
             let rows: Vec<_> = keys
                 .iter()
                 .zip(&documents)

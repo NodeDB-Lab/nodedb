@@ -243,7 +243,11 @@ fn top_level_values(
         if set.stored_effective(&path).is_some() {
             continue;
         }
-        for value in extract_index_values(&doc, &path, TOP_LEVEL_OWNER.is_array) {
+        for value in extract_index_values(
+            &crate::engine::document::store::stored_json(&doc),
+            &path,
+            TOP_LEVEL_OWNER.is_array,
+        ) {
             out.insert((path.clone(), value));
         }
     }

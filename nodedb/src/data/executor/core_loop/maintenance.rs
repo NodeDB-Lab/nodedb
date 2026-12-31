@@ -299,10 +299,14 @@ fn index_values_for(
     {
         return std::collections::HashSet::new();
     }
-    crate::engine::document::store::extract_index_values(doc, &index_path.path, index_path.is_array)
-        .into_iter()
-        .map(|v| maybe_lowercase(&v, index_path.case_insensitive))
-        .collect()
+    crate::engine::document::store::extract_index_values(
+        &crate::engine::document::store::stored_json(doc),
+        &index_path.path,
+        index_path.is_array,
+    )
+    .into_iter()
+    .map(|v| maybe_lowercase(&v, index_path.case_insensitive))
+    .collect()
 }
 
 #[cfg(test)]

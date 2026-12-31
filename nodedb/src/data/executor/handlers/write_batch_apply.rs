@@ -264,8 +264,18 @@ impl CoreLoop {
         ) else {
             return Ok(None);
         };
+        let earlier_json: Vec<_> = earlier_documents
+            .iter()
+            .map(|document| {
+                document
+                    .as_ref()
+                    .map(crate::engine::document::store::stored_json)
+            })
+            .collect();
+        let document = self.decode_stored_value(config, &candidate.stored)?;
+        let candidate_json = crate::engine::document::store::stored_json(&document);
         let mut rows = Vec::new();
-        for (task, document) in earlier.iter().zip(earlier_documents) {
+        for (task, document) in earlier.iter().zip(&earlier_json) {
             let Some(document) = document else {
                 continue;
             };
@@ -288,10 +298,9 @@ impl CoreLoop {
                 });
             }
         }
-        let document = self.decode_stored_value(config, &candidate.stored)?;
         rows.push(PostImage {
             surrogate: surrogate.as_u32(),
-            doc: Some(&document),
+            doc: Some(&candidate_json),
             judged: true,
         });
         self.check_unit_unique(

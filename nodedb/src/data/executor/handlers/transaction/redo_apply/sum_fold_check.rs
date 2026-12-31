@@ -414,7 +414,7 @@ impl CoreLoop {
                 }
             }
         }
-        Ok(image)
+        self.derived_typed_document(config, submitted)
     }
 
     /// Decode `body` as a typed row and inject typeguard defaults / evaluate
