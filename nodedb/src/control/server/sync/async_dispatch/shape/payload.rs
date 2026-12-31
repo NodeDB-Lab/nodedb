@@ -218,8 +218,12 @@ pub(super) fn finalize_snapshot(
 
     let row_redaction = redacting.then_some(req.redaction);
     let mut matching = Vec::new();
+    let mut carried_crdt_bytes = Vec::new();
 
     for mut row in docs {
+        if carried_crdt_bytes.is_empty() && !row.crdt_bytes.is_empty() {
+            carried_crdt_bytes = std::mem::take(&mut row.crdt_bytes);
+        }
         if !redact_document_row_bytes(row_redaction, req.store, &mut row.data) {
             warn!(
                 shape_id = req.shape_id,
@@ -243,6 +247,13 @@ pub(super) fn finalize_snapshot(
         if matches {
             matching.push(row);
         }
+    }
+
+    if !carried_crdt_bytes.is_empty()
+        && let Some(first) = matching.first_mut()
+        && first.crdt_bytes.is_empty()
+    {
+        first.crdt_bytes = carried_crdt_bytes;
     }
 
     // Each row keeps the stored interval its envelope named.

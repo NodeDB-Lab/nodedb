@@ -28,6 +28,7 @@ pub mod scheduler;
 pub mod sink_ledger;
 pub mod sink_tasks;
 pub mod slab_budget;
+pub mod source;
 pub mod streaming_mv;
 #[cfg(test)]
 pub(crate) mod test_utils;

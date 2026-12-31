@@ -35,6 +35,35 @@ impl TenantCrdtEngine {
             .map_or_else(Vec::new, |state| state.row_ids(loro_root(collection)))
     }
 
+    /// Snapshot of `collection`'s oplog version vector, if initialized.
+    pub fn oplog_vv(&self, collection: &str) -> Option<loro::VersionVector> {
+        self.collections
+            .get(collection)
+            .map(nodedb_crdt::state::CrdtState::oplog_vv)
+    }
+
+    /// Export compact Loro update bytes added to `collection` since `from_vv`.
+    /// Returns an empty vector if the collection has no CRDT state or the export
+    /// exceeds `max_bytes`.
+    pub fn export_updates_from_bounded(
+        &self,
+        collection: &str,
+        from_vv: Option<&loro::VersionVector>,
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        let Some(state) = self.collections.get(collection) else {
+            return Vec::new();
+        };
+        let bytes = match from_vv {
+            Some(vv) => state.export_updates_from(vv),
+            None => state.export_snapshot(),
+        };
+        match bytes {
+            Ok(b) if b.len() <= max_bytes => b,
+            _ => Vec::new(),
+        }
+    }
+
     /// Number of entries in the dead-letter queue.
     pub fn dlq_len(&self) -> usize {
         self.validator.dlq().len()

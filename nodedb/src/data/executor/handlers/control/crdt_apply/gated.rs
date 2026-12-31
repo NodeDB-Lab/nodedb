@@ -27,9 +27,10 @@ use crate::data::executor::core_loop::fail_stop::FailStopCause;
 use crate::data::executor::core_loop::newest_ordinals::collection_vshard;
 use crate::data::executor::sync_gate::SyncAdmit;
 use crate::data::executor::task::ExecutionTask;
-use crate::engine::crdt::tenant_state::{DeltaSigningAdmission, ValidatedApplyOutcome};
+use crate::engine::crdt::tenant_state::ValidatedApplyOutcome;
 
 use super::disposition::{GateDisposition, GateOutcome, ack_status_for};
+use super::gated_stage::{StagedSyncDelta, StagedSyncResult, apply_and_stage_sync_delta};
 use super::params::CrdtApplyParams;
 
 impl CoreLoop {
@@ -133,7 +134,13 @@ impl CoreLoop {
         // applied the identical log prefix and therefore has the identical
         // installed `constraint_versions[collection]` — the gate decision is
         // deterministic across replicas, no divergence.
-        let (outcome, materialized, declared_row_present, staged) = {
+        let StagedSyncResult {
+            outcome,
+            materialized,
+            declared_row_present,
+            staged,
+            crdt_bytes,
+        } = {
             let engine = match self.get_crdt_engine(task.request.database_id, tenant_id) {
                 Ok(e) => e,
                 Err(e) => {
@@ -141,65 +148,24 @@ impl CoreLoop {
                     return self.response_error(task, ErrorCode::from(e));
                 }
             };
-            let installed = engine.installed_constraint_version(collection);
-            if constraint_version_required > installed {
-                (GateOutcome::Pending { installed }, Ok(None), false, None)
-            } else {
-                // Staged: the state this apply displaces is kept until the
-                // merged row has landed in the sparse store, so a projection
-                // that fails can put it back and the CRDT state never runs
-                // ahead of its projection.
-                let (applied, staged) = engine.apply_committed_delta_staged(
+            apply_and_stage_sync_delta(
+                engine,
+                StagedSyncDelta {
                     collection,
+                    document_id,
                     delta,
-                    crate::engine::crdt::tenant_state::ApplyTarget::Document {
-                        document_id,
-                        surrogate,
-                    },
+                    surrogate,
                     peer_id,
-                    DeltaSigningAdmission {
-                        auth: nodedb_crdt::CrdtAuthContext {
-                            user_id: auth_user_id,
-                            tenant_id: tenant_id.as_u64(),
-                            auth_expires_at: 0,
-                            delta_signature,
-                            device_id: auth_device_id,
-                            seq_no: auth_seq_no,
-                        },
-                        required: signing_required,
-                        preverified: true,
-                    },
-                    &crs,
-                );
-                // On a Clean apply that actually imported something, read the
-                // merged row back and encode it while the engine borrow is
-                // still live so the bytes can be materialized into the sparse
-                // store below. A delta that imported nothing has nothing new to
-                // materialize.
-                let advanced = matches!(
-                    applied,
-                    ValidatedApplyOutcome::Clean {
-                        imported_ops: 1..,
-                        ..
-                    }
-                );
-                let mat = if advanced {
-                    Self::encode_merged_row(engine, collection, document_id).map(Some)
-                } else {
-                    Ok(None)
-                };
-                // Whether the row this frame declared is readable at all. Only
-                // consulted for a delta that imported nothing, where it is the
-                // difference between a replay of a write that is present and a
-                // write that was discarded before it ever landed.
-                let declared_row_present = engine.row_exists(collection, document_id);
-                (
-                    GateOutcome::Applied(applied),
-                    mat,
-                    declared_row_present,
-                    staged,
-                )
-            }
+                    constraint_version_required,
+                    tenant_id: tenant_id.as_u64(),
+                    auth_user_id,
+                    auth_device_id,
+                    auth_seq_no,
+                    delta_signature,
+                    signing_required,
+                },
+                &crs,
+            )
         };
         // engine borrow is dropped here; mark_dirty / sync_commit take
         // &mut self, and the sparse materialize takes &self.
@@ -388,17 +354,22 @@ impl CoreLoop {
                 matches!(disposition, GateDisposition::Applied),
                 materialized,
             ) {
-                (true, Some(merged)) => self.project_merged_row(
-                    task,
-                    &crate::data::executor::handlers::control::crdt_materialize::MergedProjection {
-                        tid: tenant_id.as_u64(),
-                        collection,
-                        document_id,
-                        surrogate,
-                        valid_time,
-                    },
-                    &merged,
-                ),
+                (true, Some(merged)) => {
+                    self.events.pending_crdt_bytes = crdt_bytes;
+                    let res = self.project_merged_row(
+                        task,
+                        &crate::data::executor::handlers::control::crdt_materialize::MergedProjection {
+                            tid: tenant_id.as_u64(),
+                            collection,
+                            document_id,
+                            surrogate,
+                            valid_time,
+                        },
+                        &merged,
+                    );
+                    self.events.pending_crdt_bytes.clear();
+                    res
+                }
                 (true, None) | (false, _) => Ok(()),
             }
         });

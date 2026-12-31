@@ -52,9 +52,16 @@ impl ApplyTarget<'_> {
     }
 
     /// Import `delta` into `state` and report the rows it wrote.
-    pub(super) fn import_with_write_set(&self, state: &CrdtState, delta: &[u8]) -> WriteSetImport {
+    pub(super) fn import_with_write_set(
+        &self,
+        state: &CrdtState,
+        root: &str,
+        delta: &[u8],
+    ) -> WriteSetImport {
         match self {
-            Self::Document { .. } => state.import_with_write_set(delta),
+            Self::Document { document_id, .. } => {
+                state.import_row_delta_merging_container(root, document_id, delta)
+            }
             Self::Collection => state.import_local_with_write_set(delta),
         }
     }

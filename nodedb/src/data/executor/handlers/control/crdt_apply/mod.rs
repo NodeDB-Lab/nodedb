@@ -7,6 +7,7 @@ mod disposition;
 mod entry;
 mod frontier;
 mod gated;
+mod gated_stage;
 mod gated_target;
 mod interval_only;
 mod local;

@@ -172,6 +172,7 @@ impl SpooledEvent {
             statement_digest: self.statement_digest.map(Arc::from),
             commit_hlc: self.commit_hlc,
             image_fault: self.image_fault.map(fault_of).transpose()?,
+            crdt_bytes: Vec::new(),
         })
     }
 }

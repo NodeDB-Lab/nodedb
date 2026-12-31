@@ -25,6 +25,7 @@ fn event(row_id: RowId, fault: Option<ImageFault>) -> WriteEvent {
         statement_digest: None,
         commit_hlc: Some(77),
         image_fault: fault,
+        crdt_bytes: Vec::new(),
     }
 }
 

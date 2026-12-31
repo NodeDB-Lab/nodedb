@@ -157,6 +157,7 @@ impl HeldAction {
             commit_hlc: self.commit_hlc,
             // Delivery holds no event whose image did not render.
             image_fault: None,
+            crdt_bytes: Vec::new(),
         })
     }
 }

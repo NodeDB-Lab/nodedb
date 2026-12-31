@@ -91,6 +91,7 @@ pub(crate) fn replayed_publish_events(
             statement_digest: None,
             commit_hlc: scope.commit_hlc,
             image_fault: None,
+            crdt_bytes: Vec::new(),
         });
     }
     events

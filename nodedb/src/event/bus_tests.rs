@@ -24,6 +24,7 @@ fn make_event(seq: u64) -> WriteEvent {
         statement_digest: None,
         commit_hlc: Some(crate::event::test_utils::test_commit_hlc()),
         image_fault: None,
+        crdt_bytes: Vec::new(),
     }
 }
 

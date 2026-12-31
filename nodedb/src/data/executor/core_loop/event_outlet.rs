@@ -28,6 +28,10 @@ pub(in crate::data::executor) struct EventOutlet {
     /// none for a collection outside it. Read lock-free. Holds no collection
     /// until boot wires the shared set via `set_event_interest`.
     pub(in crate::data::executor) interest: Arc<EventInterest>,
+    /// Optional Loro CRDT update bytes for the next emitted `WriteEvent`.
+    /// Set by CRDT apply handlers immediately before projecting the row and
+    /// cleared immediately after so bytes never leak across events.
+    pub(in crate::data::executor) pending_crdt_bytes: Vec<u8>,
 }
 
 impl EventOutlet {
@@ -39,6 +43,7 @@ impl EventOutlet {
             lsn: Lsn::ZERO,
             outcome_floor: None,
             interest: EventInterest::new(),
+            pending_crdt_bytes: Vec::new(),
         }
     }
 }

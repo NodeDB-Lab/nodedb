@@ -242,9 +242,13 @@ async fn push_delta(
 
     // A delete names only the document: the pre-image never leaves, and a
     // tombstone carries no interval.
-    let (payload, (valid_from_ms, valid_until_ms)) = match op {
-        nodedb_types::sync::wire::RowOp::Upsert => (delta.payload, delta.valid_interval),
-        nodedb_types::sync::wire::RowOp::Delete => (Vec::new(), (i64::MIN, i64::MAX)),
+    let (payload, (valid_from_ms, valid_until_ms), crdt_bytes) = match op {
+        nodedb_types::sync::wire::RowOp::Upsert => {
+            (delta.payload, delta.valid_interval, delta.crdt_bytes)
+        }
+        nodedb_types::sync::wire::RowOp::Delete => {
+            (Vec::new(), (i64::MIN, i64::MAX), delta.crdt_bytes)
+        }
     };
 
     // A row post-image, not a Loro delta — so this goes out as `RowPush`,
@@ -260,6 +264,7 @@ async fn push_delta(
         lsn: delta.lsn,
         peer_id: delta.peer_id,
         sequence: delta.sequence,
+        crdt_bytes,
     };
     match nodedb_types::sync::wire::SyncFrame::new_msgpack(
         nodedb_types::sync::wire::SyncMessageType::RowPush,

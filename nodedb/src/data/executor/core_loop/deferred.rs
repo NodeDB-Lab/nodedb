@@ -74,6 +74,7 @@ impl CoreLoop {
                 statement_digest: None,
                 commit_hlc: task.request.commit_hlc,
                 image_fault: write.image_fault,
+                crdt_bytes: Vec::new(),
             };
 
             self.send_write_event(event);

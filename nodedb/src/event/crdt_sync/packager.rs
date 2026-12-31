@@ -189,6 +189,7 @@ impl DeltaPackager {
             tenant_id: event.tenant_id.as_u64(),
             peer_id: ORIGIN_PEER_ID.load(Ordering::Relaxed),
             sequence,
+            crdt_bytes: event.crdt_bytes.clone(),
         };
 
         delivery.enqueue(delta);

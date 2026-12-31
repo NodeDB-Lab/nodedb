@@ -31,6 +31,7 @@ fn delta_with_record_lsn(collection: &str, doc: &str, record_lsn: Option<u64>) -
         tenant_id: 1,
         peer_id: 0,
         sequence: 1,
+        crdt_bytes: Vec::new(),
     }
 }
 

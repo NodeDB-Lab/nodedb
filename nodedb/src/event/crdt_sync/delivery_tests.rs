@@ -16,6 +16,7 @@ fn make_delta(collection: &str, lsn: u64) -> OutboundDelta {
         tenant_id: 1,
         peer_id: 42,
         sequence: lsn,
+        crdt_bytes: Vec::new(),
     }
 }
 

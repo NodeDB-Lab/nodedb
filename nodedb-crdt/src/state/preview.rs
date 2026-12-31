@@ -131,6 +131,18 @@ impl CrdtState {
         })?;
 
         // The source is quiescent, so Loro's fork cannot publish source state.
+        let existing_row = super::container_merge::existing_row_snapshot(
+            &self.doc,
+            expected_collection,
+            expected_row,
+        );
+        let competing_row = existing_row.as_ref().and_then(|_| {
+            super::container_merge::inspect_competing_delta_row(
+                delta,
+                expected_collection,
+                expected_row,
+            )
+        });
         let fork = self.doc.fork();
         let before_oplog = fork.oplog_vv();
         if before_oplog != authoritative_oplog {
@@ -160,6 +172,23 @@ impl CrdtState {
         // A delta that writes outside the root-map-of-row-maps shape is
         // refused with the write-set's own typed error.
         let write_set = write_set?;
+
+        // Reconcile competing container creations identically to live apply
+        // and WAL replay before computing the resulting frontier and post-image.
+        if write_set
+            .iter()
+            .any(|(collection, row)| collection == expected_collection && row == expected_row)
+            && let (Some(existing), Some(incoming)) = (&existing_row, &competing_row)
+        {
+            super::container_merge::reconcile_competing_container(
+                &fork,
+                self.peer_id,
+                expected_collection,
+                expected_row,
+                existing,
+                incoming,
+            )?;
+        }
 
         let resulting_frontier = fork.state_frontiers();
         let fork_state = CrdtState {
