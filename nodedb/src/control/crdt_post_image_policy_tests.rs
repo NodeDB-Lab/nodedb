@@ -322,3 +322,77 @@ fn verified_jwt_context_resolves_org_id_and_id_without_unresolved_variable() {
         Err(crate::Error::RejectedAuthz { .. })
     ));
 }
+
+#[test]
+fn crdt_policy_denies_overwriting_another_orgs_row_even_when_post_image_matches() {
+    let store = store_with(Some(RlsPredicate::Compare {
+        field: "org_id".into(),
+        op: CompareOp::Eq,
+        value: PredicateValue::AuthRef("org_id".into()),
+    }));
+    let principal = identity(false);
+    let claims = JwtClaims {
+        sub: "jwt-sub-org-a".into(),
+        tenant_id: 1,
+        roles: vec!["readwrite".into()],
+        exp: 2_000_000_000,
+        nbf: 0,
+        iat: 1_700_000_000,
+        iss: "https://issuer.example".into(),
+        aud: vec!["nodedb".into()],
+        user_id: 42,
+        jti: None,
+        sid: None,
+        token_use: None,
+        is_superuser: false,
+        extra: HashMap::from([("org_id".into(), serde_json::json!("org-a"))]),
+    };
+    let auth = AuthContext::from_verified_jwt(
+        &VerifiedJwtClaims::new_for_test(claims),
+        &principal,
+        "sync-preimage-test".into(),
+    );
+    let audit = NoopAuditEmitter;
+    let policy = ExternalCrdtPostImagePolicy::with_auth(
+        principal.tenant_id,
+        "orders",
+        auth,
+        PolicyServices {
+            rls: &store,
+            audit: &audit,
+            crs_set: nodedb_crs::CustomCrsSet::empty(),
+        },
+    );
+
+    let takeover = CrdtPreviewResult {
+        pre_image_msgpack: zerompk::to_msgpack_vec(&Some(Value::from(
+            serde_json::json!({"org_id": "org-b", "note": "secret"}),
+        )))
+        .expect("encode pre-image"),
+        post_image_msgpack: zerompk::to_msgpack_vec(&Some(Value::from(
+            serde_json::json!({"org_id": "org-a", "note": "overwritten"}),
+        )))
+        .expect("encode post-image"),
+        imported_ops: 1,
+        trimmed_ops: 0,
+        frontier_digest: [9; 32],
+    };
+    assert!(
+        matches!(
+            policy.evaluate(&takeover),
+            Err(crate::Error::RejectedAuthz { .. })
+        ),
+        "delta reassigning org_id from org-b to org-a must be denied"
+    );
+
+    let own_row = CrdtPreviewResult {
+        pre_image_msgpack: zerompk::to_msgpack_vec(&Some(Value::from(
+            serde_json::json!({"org_id": "org-a", "note": "old"}),
+        )))
+        .expect("encode pre-image"),
+        ..takeover
+    };
+    policy
+        .evaluate(&own_row)
+        .expect("updating org-a's own row must succeed");
+}
