@@ -21,7 +21,10 @@ impl CoreLoop {
     ///
     /// The two puts are emitted in ascending key order, the lock ordering
     /// `execute_kv_transfer` documents and follows.
-    pub(super) fn resolve_kv_transfer(&self, params: TransferParams<'_>) -> ResolveResult {
+    pub(in crate::data::executor::handlers::kv) fn resolve_kv_transfer(
+        &self,
+        params: TransferParams<'_>,
+    ) -> ResolveResult {
         let TransferParams {
             did,
             tid,
@@ -45,25 +48,45 @@ impl CoreLoop {
             return Err(ErrorCode::NotFound);
         };
         let dest_bytes = self.kv_resolve_read(did, tid, collection, dest_key, now_ms);
+        let dest_ref = dest_bytes.as_deref().filter(|b| !b.is_empty());
 
-        let computed = compute_transfer(
+        // Check existing pre-images BEFORE `compute_transfer` so unauthorized
+        // callers cannot distinguish TypeMismatch / InsufficientBalance from an
+        // authorization refusal.
+        self.admit_kv_image(
+            rls_write_check,
             &source_bytes,
-            dest_bytes.as_deref().filter(|b| !b.is_empty()),
-            field,
-            amount,
-            declared,
-        )
-        .map_err(|e| match e {
-            TransferError::Declared(error) => ErrorCode::from(error),
-            TransferError::TypeMismatch(detail) => ErrorCode::TypeMismatch {
-                collection: collection.to_string(),
-                detail,
+            source_key,
+            did,
+            tid,
+            collection,
+        )?;
+        if let Some(existing_dest) = dest_ref {
+            self.admit_kv_image(
+                rls_write_check,
+                existing_dest,
+                dest_key,
+                did,
+                tid,
+                collection,
+            )?;
+        }
+
+        let computed = compute_transfer(&source_bytes, dest_ref, field, amount, declared).map_err(
+            |e| match e {
+                TransferError::Declared(error) => ErrorCode::from(error),
+                TransferError::TypeMismatch(detail) => ErrorCode::TypeMismatch {
+                    collection: collection.to_string(),
+                    detail,
+                },
+                TransferError::InsufficientBalance { have, need } => {
+                    ErrorCode::InsufficientBalance {
+                        collection: collection.to_string(),
+                        detail: format!("source has {have}, need {need}"),
+                    }
+                }
             },
-            TransferError::InsufficientBalance { have, need } => ErrorCode::InsufficientBalance {
-                collection: collection.to_string(),
-                detail: format!("source has {have}, need {need}"),
-            },
-        })?;
+        )?;
 
         self.admit_kv_image(
             rls_write_check,

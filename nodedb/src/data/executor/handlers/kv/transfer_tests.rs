@@ -402,3 +402,100 @@ fn a_transfer_notes_its_write_and_refuses_a_foreign_collection() {
     assert_eq!(core.newest_ordinals.slice(&slice), Some(Some(70)));
     assert_eq!(core.watermark, crate::types::Lsn::new(9));
 }
+
+#[test]
+fn kv_transfer_denies_failing_preimage_when_both_post_images_pass() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _tx, _rx) = make_core_with_dir(dir.path());
+    let min_bal_100 = RlsWriteCheck::Predicate(
+        zerompk::to_msgpack_vec(&vec![crate::bridge::scan_filter::ScanFilter {
+            field: "bal".into(),
+            op: crate::bridge::scan_filter::FilterOp::Gte,
+            value: nodedb_types::Value::Float(100.0),
+            clauses: Vec::new(),
+            expr: None,
+        }])
+        .expect("encode rls filter"),
+    );
+    let wallet = |bal: f64| {
+        nodedb_types::json_to_msgpack(&serde_json::json!({"bal": bal})).expect("encode wallet")
+    };
+    let (src_body, dst_body) = (wallet(200.0), wallet(80.0));
+    for (key, body) in [
+        (b"src".as_slice(), &src_body),
+        (b"dst".as_slice(), &dst_body),
+    ] {
+        core.kv_engine
+            .put(crate::engine::kv::KvPutParams {
+                database_id: 0,
+                tenant_id: 2,
+                collection: "wallets",
+                key,
+                value: body,
+                ttl_ms: 0,
+                now_ms: current_ms(),
+                surrogate: crate::engine::kv::test_support::row_surrogate(key),
+            })
+            .expect("seed wallet");
+    }
+
+    let make_params = |amount: f64| TransferParams {
+        did: 0,
+        tid: 2,
+        collection: "wallets",
+        source_key: b"src",
+        dest_key: b"dst",
+        field: "bal",
+        amount: nodedb_physical::physical_plan::TransferAmount::Float(amount),
+        debit_surrogate: crate::engine::kv::test_support::row_surrogate(b"src"),
+        credit_surrogate: crate::engine::kv::test_support::row_surrogate(b"dst"),
+        rls_write_check: &min_bal_100,
+        declared: &[],
+    };
+
+    // Both post-images pass (`175 >= 100`, `105 >= 100`), `dst` pre-image (`80`) fails.
+    let refused = core.execute_kv_transfer(&task(2), make_params(25.0));
+    assert_eq!(refused.status, Status::Error);
+    assert!(matches!(
+        refused.error_code.as_deref(),
+        Some(ErrorCode::RejectedAuthz { .. })
+    ));
+    assert_eq!(
+        core.kv_engine.get(0, 2, "wallets", b"src", current_ms()),
+        Some(src_body)
+    );
+    assert_eq!(
+        core.kv_engine.get(0, 2, "wallets", b"dst", current_ms()),
+        Some(dst_body)
+    );
+
+    // Error-oracle ordering: amount > balance (`999 > 200`), still auth refusal first.
+    let oracle = core.execute_kv_transfer(&task(2), make_params(999.0));
+    assert!(matches!(
+        oracle.error_code.as_deref(),
+        Some(ErrorCode::RejectedAuthz { .. })
+    ));
+
+    // Resolve path enforces pre-image before `compute_transfer` too.
+    let resolved = core.resolve_kv_transfer(make_params(999.0));
+    assert!(matches!(resolved, Err(ErrorCode::RejectedAuthz { .. })));
+
+    // Stage path enforces pre-image before `compute_transfer` too.
+    let stage_op = KvOp::Transfer {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "wallets"),
+        declared_columns: nodedb_physical::physical_plan::KvDeclaredColumns::none(),
+        source_key: b"src".to_vec(),
+        dest_key: b"dst".to_vec(),
+        field: "bal".into(),
+        amount: nodedb_physical::physical_plan::TransferAmount::Float(999.0),
+        debit_surrogate: crate::engine::kv::test_support::row_surrogate(b"src"),
+        credit_surrogate: crate::engine::kv::test_support::row_surrogate(b"dst"),
+        rls_write_check: min_bal_100,
+    };
+    let staged =
+        core.execute_stage_kv_transfer(&task(2), 2, crate::types::TxnId::new(1), &stage_op);
+    assert!(matches!(
+        staged.error_code.as_deref(),
+        Some(ErrorCode::RejectedAuthz { .. })
+    ));
+}
