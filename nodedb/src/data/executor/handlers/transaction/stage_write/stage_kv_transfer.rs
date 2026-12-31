@@ -301,6 +301,18 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
 
+        // Check existing pre-images BEFORE `compute_transfer` so unauthorized
+        // callers cannot distinguish TypeMismatch / InsufficientBalance from an
+        // authorization refusal.
+        if let Err(e) = self.stage_admit_kv_image(&source_ctx, &source_bytes, rls_write_check) {
+            return self.response_error(task, e);
+        }
+        if let Some(existing_dest) = dest_bytes.as_deref()
+            && let Err(e) = self.stage_admit_kv_image(&dest_ctx, existing_dest, rls_write_check)
+        {
+            return self.response_error(task, e);
+        }
+
         // Each row keeps its own live expiry under BASE ∪ OVERLAY. A
         // destination with no live row gets none.
         let source_expiry = match self.stage_kv_expiry_of(&source_ctx, source_key) {

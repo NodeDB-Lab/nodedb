@@ -123,6 +123,20 @@ impl CoreLoop {
         } else {
             Some(dest_bytes.as_slice())
         };
+        // Check existing pre-images BEFORE `compute_transfer` so unauthorized
+        // callers cannot distinguish TypeMismatch / InsufficientBalance from an
+        // authorization refusal.
+        for (key, body) in [
+            (source_key, Some(source_bytes.as_slice())),
+            (dest_key, dest_ref),
+        ] {
+            if let Some(bytes) = body
+                && let Err(e) =
+                    self.admit_kv_image(rls_write_check, bytes, key, did, tid, collection)
+            {
+                return self.response_error(task, e);
+            }
+        }
         let computed = match compute_transfer(&source_bytes, dest_ref, field, amount, declared) {
             Ok(c) => c,
             Err(TransferError::Declared(e)) => return self.response_error(task, e),
@@ -151,23 +165,14 @@ impl CoreLoop {
         let source_balance_after = computed.source_balance_after;
         let dest_balance_after = computed.dest_balance_after;
 
-        // Both post-images are decided before either is persisted: a transfer
-        // is one write, so a policy that rejects the credit must not leave the
-        // debit applied.
-        if let Err(e) = self.admit_kv_image(
-            rls_write_check,
-            &new_source,
-            source_key,
-            did,
-            tid,
-            collection,
-        ) {
-            return self.response_error(task, e);
-        }
-        if let Err(e) =
-            self.admit_kv_image(rls_write_check, &new_dest, dest_key, did, tid, collection)
-        {
-            return self.response_error(task, e);
+        // Check both post-images before either row is persisted.
+        for (key, bytes) in [
+            (source_key, new_source.as_slice()),
+            (dest_key, new_dest.as_slice()),
+        ] {
+            if let Err(e) = self.admit_kv_image(rls_write_check, bytes, key, did, tid, collection) {
+                return self.response_error(task, e);
+            }
         }
         for (k, v) in [(source_key, &new_source), (dest_key, &new_dest)] {
             if let Err(e) = self.check_kv_constraints(did, tid, collection, v, k) {
