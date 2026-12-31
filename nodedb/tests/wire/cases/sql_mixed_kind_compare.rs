@@ -5,8 +5,8 @@
 //!
 //! A pair of kinds that cannot compare makes every comparison operator
 //! NULL, so neither a predicate nor its NOT form keeps the row. A bool
-//! compares only with a bool. Two strings compare as text. A string reads
-//! as a number against a number. Each predicate runs in a shape the plain
+//! compares only with a bool. Two strings compare as text. A string never
+//! compares with a number. Each predicate runs in a shape the plain
 //! filter path takes and in a NOT shape the expression path takes, and both
 //! give one answer.
 
@@ -100,8 +100,8 @@ async fn a_bool_is_not_a_number() {
     .await;
 }
 
-/// Two strings compare as text, so `'10' < '9'`. A string against a number
-/// reads as the number.
+/// Two strings compare as text, so `'10' < '9'`. A string does not compare
+/// with a number.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_strings_compare_as_text() {
     let srv = seeded().await;
@@ -112,10 +112,10 @@ async fn two_strings_compare_as_text() {
     check(
         &srv,
         &[
-            ("n < '9'", &["r1", "r2", "r3"][..]),
-            ("NOT (n >= '9')", &["r1", "r2", "r3"][..]),
-            ("n > 9", &["r1"][..]),
-            ("NOT (n <= 9)", &["r1"][..]),
+            ("n < '9'", &["r1", "r3"][..]),
+            ("NOT (n >= '9')", &["r1", "r3"][..]),
+            ("n > 9", &[][..]),
+            ("NOT (n <= 9)", &[][..]),
         ],
     )
     .await;

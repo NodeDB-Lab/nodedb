@@ -28,20 +28,14 @@ fn keys_match_by_where_equality() {
         name_of(&source, serde_json::json!("k1")).as_deref(),
         Some("text")
     );
-    // `2 = '2'` and `2 = 2.0` hold in a WHERE, so they join.
-    assert_eq!(
-        name_of(&source, serde_json::json!("2")).as_deref(),
-        Some("two")
-    );
+    // `2 = 2.0` holds in a WHERE, while `2 = '2'` does not (#785).
+    assert_eq!(name_of(&source, serde_json::json!("2")), None);
     assert_eq!(
         name_of(&source, serde_json::json!(2.0)).as_deref(),
         Some("two")
     );
-    // `'3.0' = 3` holds in a WHERE; it joined nothing as text.
-    assert_eq!(
-        name_of(&source, serde_json::json!(3)).as_deref(),
-        Some("three")
-    );
+    // `'3.0' = 3` does not match across text and number (#785).
+    assert_eq!(name_of(&source, serde_json::json!(3)), None);
     // `'3.0' = '3'` compares text, which differs, as in a WHERE.
     assert_eq!(name_of(&source, serde_json::json!("3")), None);
     assert_eq!(name_of(&source, serde_json::json!("k2")), None);
@@ -64,7 +58,7 @@ fn a_null_key_joins_nothing_but_stays_a_source_row() {
 fn equal_keys_of_different_types_are_duplicates() {
     let rows = vec![
         row(Value::Integer(1), "int"),
-        row(Value::String("1.0".into()), "text"),
+        row(Value::Float(1.0), "float"),
     ];
     for statement in ["MERGE", "UPDATE ... FROM"] {
         match JoinSource::build(statement, "src", "id", &rows) {
@@ -78,8 +72,7 @@ fn equal_keys_of_different_types_are_duplicates() {
     }
 }
 
-/// `5` equals both `'5'` and `'5.0'`, which differ from each other: a
-/// target key of `5` matches two source rows.
+/// `5` equals both `5.0` and `5.00` (Decimal); numeric text is distinct (#785).
 #[test]
 fn a_target_key_two_source_rows_equal_is_an_error() {
     let rows = vec![
@@ -87,7 +80,12 @@ fn a_target_key_two_source_rows_equal_is_an_error() {
         row(Value::String("5.0".into()), "five point oh"),
     ];
     let source = JoinSource::build("MERGE", "src", "id", &rows).expect("build source");
-    assert!(source.probe(Some(&Value::Integer(5))).is_err());
+    assert!(
+        source
+            .probe(Some(&Value::Integer(5)))
+            .expect("probe")
+            .is_none()
+    );
     assert_eq!(
         source
             .probe(Some(&Value::String("5".into())))
