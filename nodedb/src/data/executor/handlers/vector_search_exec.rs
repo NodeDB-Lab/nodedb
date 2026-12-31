@@ -141,6 +141,22 @@ impl CoreLoop {
         };
         // A historical read sees committed rows only, never staged ones.
         let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
+        let empty_nulls = |core: &Self| {
+            let attach_body = !skip_payload_fetch || has_residual_bytes;
+            super::vector_search_nulls::empty_index_null_response(
+                core,
+                task,
+                database_id,
+                tid,
+                collection,
+                field_name,
+                top_k,
+                attach_body,
+                rls_filters,
+                filters,
+                filter_bitmap,
+            )
+        };
         let Some(collection_ref) = self.vector_collections.get(&effective_key) else {
             if let Some(txn_id) = overlay_txn {
                 return staged_only(self, txn_id, resolved_metric);
@@ -154,7 +170,11 @@ impl CoreLoop {
                         super::vector::dimension_mismatch(configured_dim, query_vector.len()),
                     );
                 }
-                return super::vector_search::empty_hits_response(self, task);
+                return if cut.at.is_none() {
+                    empty_nulls(self)
+                } else {
+                    super::vector_search::empty_hits_response(self, task)
+                };
             }
             return self.response_error(
                 task,
@@ -181,19 +201,7 @@ impl CoreLoop {
             if let Some(txn_id) = overlay_txn {
                 return staged_only(self, txn_id, effective_metric);
             }
-            return super::vector_search_nulls::empty_index_null_response(
-                self,
-                task,
-                database_id,
-                tid,
-                collection,
-                field_name,
-                top_k,
-                !skip_payload_fetch || has_residual_bytes,
-                rls_filters,
-                filters,
-                filter_bitmap,
-            );
+            return empty_nulls(self);
         }
 
         // The codec is fixed when the index is created. A search hint that

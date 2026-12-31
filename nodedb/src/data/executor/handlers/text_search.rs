@@ -279,14 +279,10 @@ impl CoreLoop {
                 {
                     let vec_data =
                         self.current_primary_vector(txn_id, &coll_key, vfield, surrogate, at)?;
-                    let arr: Vec<serde_json::Value> = vec_data
-                        .into_iter()
-                        .map(|x| {
-                            serde_json::Number::from_f64(f64::from(x))
-                                .map_or(serde_json::Value::Null, serde_json::Value::Number)
-                        })
-                        .collect();
-                    map.insert(vfield.clone(), serde_json::Value::Array(arr));
+                    map.insert(
+                        vfield.clone(),
+                        super::vector_row_column::vector_json_value(&vec_data),
+                    );
                 }
                 map.insert(
                     "score".to_string(),

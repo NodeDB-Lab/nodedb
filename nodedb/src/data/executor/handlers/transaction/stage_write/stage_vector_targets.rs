@@ -29,6 +29,7 @@ use crate::data::executor::handlers::vector_direct_targets::{
 use crate::data::executor::handlers::vector_direct_update::{
     VectorPayloadPatch, merge_vector_direct_update_row,
 };
+use crate::data::executor::handlers::vector_row_column::filters_reference_vector_field;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TxnId;
 
@@ -122,6 +123,9 @@ impl CoreLoop {
                 if let Some(overlay) = overlay {
                     let identity_column =
                         self.identity_column(scope.database_id, scope.tid, scope.collection);
+                    let vector_field = self
+                        .vector_primary_field(scope.database_id, scope.tid, scope.collection)
+                        .filter(|field| filters_reference_vector_field(&[], &filters, field));
                     for item in overlay.iter_for_collection(&scope.coll_key) {
                         let (surrogate, staged) = item?;
                         let Staged::Put(_) = &*staged else {
@@ -134,11 +138,15 @@ impl CoreLoop {
                             continue;
                         };
                         let key = StorageKey::for_surrogate(surrogate);
+                        let vector_col = vector_field
+                            .as_deref()
+                            .map(|field| (field, row.vector.as_slice()));
                         if vector_sidecar_matches(
                             &key,
                             &row.sidecar.bytes,
                             &filters,
                             &identity_column,
+                            vector_col,
                             &crs,
                         )? {
                             out.push((surrogate, row));

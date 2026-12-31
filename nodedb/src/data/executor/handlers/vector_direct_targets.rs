@@ -14,6 +14,9 @@ use nodedb_types::{StorageKey, Surrogate};
 use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
+use crate::data::executor::handlers::vector_row_column::{
+    filters_reference_vector_field, with_vector_column,
+};
 use crate::data::executor::scan_normalize::sparse_row_to_native_doc;
 use crate::data::executor::sparse_body_format::SparseBodyFormatRef;
 
@@ -42,18 +45,22 @@ pub(in crate::data::executor) fn vector_sidecar_matches(
     sidecar: &[u8],
     filters: &[ScanFilter],
     identity_column: &str,
+    vector_col: Option<(&str, &[f32])>,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> Result<bool, ErrorCode> {
     if filters.is_empty() {
         return Ok(true);
     }
-    let (_id, mp) = sparse_row_to_native_doc(
+    let (_id, mut mp) = sparse_row_to_native_doc(
         key,
         sidecar,
         SparseBodyFormatRef::VectorSidecar,
         identity_column,
     )
     .map_err(ErrorCode::from)?;
+    if let Some((field, vector)) = vector_col {
+        mp = with_vector_column(&mp, field, vector).map_err(ErrorCode::from)?;
+    }
     ScanFilter::all_match_binary(filters, &mp, crs).map_err(ErrorCode::from)
 }
 
@@ -106,12 +113,35 @@ impl CoreLoop {
     ) -> Result<Vec<Surrogate>, ErrorCode> {
         let crs = self.crs_context();
         let identity_column = self.identity_column(database_id, tid, collection);
+        let vector_field = self
+            .vector_primary_field(database_id, tid, collection)
+            .filter(|field| filters_reference_vector_field(&[], filters, field));
         // The filter error is held and returned once the scan ends.
         let mut matched: Result<(), ErrorCode> = Ok(());
         let mut out = Vec::new();
         self.sparse
             .scan_documents_while(database_id, tid, collection, |key, body| {
-                match vector_sidecar_matches(key, body, filters, &identity_column, &crs) {
+                let vector_storage = match vector_field.as_deref() {
+                    Some(field) => match self.committed_primary_vector(
+                        database_id,
+                        tid,
+                        collection,
+                        field,
+                        key.surrogate(),
+                    ) {
+                        Ok(vec) => Some((field, vec)),
+                        Err(e) => {
+                            matched = Err(ErrorCode::from(e));
+                            return Ok(std::ops::ControlFlow::Break(()));
+                        }
+                    },
+                    None => None,
+                };
+                let vector_col = vector_storage
+                    .as_ref()
+                    .map(|(field, vec)| (*field, vec.as_slice()));
+                match vector_sidecar_matches(key, body, filters, &identity_column, vector_col, &crs)
+                {
                     Ok(true) => out.push(key.surrogate()),
                     Ok(false) => {}
                     Err(e) => {

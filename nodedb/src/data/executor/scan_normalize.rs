@@ -188,10 +188,23 @@ impl CoreLoop {
         let tenant_id = crate::types::TenantId::new(tid);
         let format = self.sparse_body_format(database_id, tenant_id, collection);
         let identity_column = self.identity_column(did, tid, collection);
+        let vector_field = if matches!(
+            format,
+            crate::data::executor::sparse_body_format::SparseBodyFormat::VectorSidecar
+        ) {
+            self.vector_primary_field(did, tid, collection)
+        } else {
+            None
+        };
         // Each row at its current version, so a bitemporal collection scans.
         self.for_each_current_row(did, tid, collection, |id, raw| {
-            let (id_s, mp) =
+            let (id_s, mut mp) =
                 sparse_row_to_relational_doc(id, raw, format.as_format_ref(), &identity_column)?;
+            if let Some(ref field) = vector_field {
+                let vector =
+                    self.committed_primary_vector(did, tid, collection, field, id.surrogate())?;
+                mp = super::handlers::vector_row_column::with_vector_column(&mp, field, &vector)?;
+            }
             f(&id_s, &mp).map(|()| std::ops::ControlFlow::Continue(()))
         })
     }
