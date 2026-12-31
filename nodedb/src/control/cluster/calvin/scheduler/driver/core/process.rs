@@ -157,10 +157,11 @@ impl Scheduler {
         txn: SequencedTxn,
     ) {
         let txn_id = TxnId::new(txn.epoch, txn.position);
-        // Lock-table owner: distinct from the apply-slot only when a producer
-        // set `lock_owner` (e.g. a read reservation). Defaults to the apply-slot
-        // id, so today's behavior is unchanged.
-        let lock_owner = txn.lock_owner.map(TxnId::from).unwrap_or(txn_id);
+        let reservation = txn.lock_owner.map(TxnId::from);
+        // Committed transactions always own locks under their sequencer
+        // `(epoch, position)` identity so lock acquisition order never inverts
+        // across vShards (#781).
+        let lock_owner = txn_id;
 
         // Record this delivery with the sequencer's per-`(epoch, vShard)` count.
         // A count >= 1 is the authoritative expected total (every position of the
@@ -231,7 +232,7 @@ impl Scheduler {
         .entered();
         let Acquisition { outcome, promoted } = {
             let mut lm = self.lock_manager.lock().unwrap_or_else(|p| p.into_inner());
-            lm.acquire(lock_owner, keys.clone())
+            lm.promote_reservation_and_acquire(txn_id, reservation, keys.clone())
         };
 
         match outcome {

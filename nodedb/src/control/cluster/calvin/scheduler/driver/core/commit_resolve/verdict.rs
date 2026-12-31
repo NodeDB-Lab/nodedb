@@ -235,11 +235,30 @@ impl Scheduler {
                 txn_id,
                 crate::control::cluster::calvin::scheduler::driver::core::owed::OwedKind::Vote,
             ));
+            let missing_participants: Vec<u32> = self
+                .pending
+                .get(&txn_id)
+                .map(|pending| {
+                    let tally = self.registry.vote_tally(nodedb_cluster::calvin::TxnId::new(
+                        txn_id.epoch,
+                        txn_id.position,
+                    ));
+                    pending
+                        .txn
+                        .tx_class
+                        .participating_vshards()
+                        .iter()
+                        .map(|v| v.as_u32())
+                        .filter(|v| !tally.as_ref().is_some_and(|votes| votes.contains_key(v)))
+                        .collect()
+                })
+                .unwrap_or_default();
             tracing::warn!(
                 vshard_id = self.vshard_id,
                 epoch = txn_id.epoch,
                 position = txn_id.position,
                 vote_owed,
+                ?missing_participants,
                 "calvin: staged txn still awaiting the cross-shard verdict past its stall \
                  deadline; HOLDING locks and waiting (never aborting — a peer may have already \
                  committed). The verdict is guaranteed to arrive."
