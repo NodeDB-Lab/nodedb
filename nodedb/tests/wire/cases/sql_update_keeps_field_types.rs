@@ -8,7 +8,8 @@
 //! autocommit and inside a transaction.
 //!
 //! Two checks tell a typed field from its text:
-//! - `d = '1.5'` holds for the decimal `1.50`. Text `'1.50'` is not `'1.5'`.
+//! - `d = 1.5` holds for the decimal `1.50` (and `d = '1.5'` does not match a
+//!   stored decimal under strict number-vs-text semantics).
 //! - `at < '2020-03-05 11:00:00'` holds for the instant 10:30. Its ISO text
 //!   `2020-03-05T10:30...` orders after the literal byte by byte.
 
@@ -48,7 +49,7 @@ async fn check_types_survive(srv: &TestServer, collection: &str, update: &[Strin
     let one = vec!["r1".to_string()];
     for predicate in [
         "d = 1.5",
-        "d = '1.5'",
+        "d = 1.50",
         "at < '2020-03-05 11:00:00'",
         "at > TIMESTAMP '2020-03-05 10:00:00'",
         "n = 2",
@@ -56,6 +57,8 @@ async fn check_types_survive(srv: &TestServer, collection: &str, update: &[Strin
         let sql = format!("SELECT id FROM {collection} WHERE {predicate}");
         assert_eq!(keys(srv, &sql).await, one, "{sql}");
     }
+    let sql = format!("SELECT id FROM {collection} WHERE d = '1.5'");
+    assert!(keys(srv, &sql).await.is_empty(), "{sql}");
     let sql = format!("SELECT d FROM {collection} WHERE id = 'r1'");
     assert_eq!(keys(srv, &sql).await, vec!["1.50".to_string()], "{sql}");
 }

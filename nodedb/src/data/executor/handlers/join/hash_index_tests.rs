@@ -42,13 +42,20 @@ fn plain_and_native_rows_with_equal_keys_match() {
             );
         }
     }
-    // Text that reads as the number matches it, as a WHERE `=` does.
+    // Under #785, numeric text is distinct from numbers; equal floats match ints.
     let build_docs = vec![(String::new(), plain(&[("k", Value::Integer(1))]))];
     let index = HashIndex::build(&build_docs, &["k"]).expect("build");
-    let other = native(&[("k", Value::String("1".into()))]);
+    let same_num = native(&[("k", Value::Float(1.0))]);
     assert_eq!(
-        index.probe(&other, &["k"], &build_docs).expect("probe"),
+        index.probe(&same_num, &["k"], &build_docs).expect("probe"),
         vec![0]
+    );
+    let text_num = native(&[("k", Value::String("1".into()))]);
+    assert!(
+        index
+            .probe(&text_num, &["k"], &build_docs)
+            .expect("probe")
+            .is_empty()
     );
     let unequal = native(&[("k", Value::String("x".into()))]);
     assert!(

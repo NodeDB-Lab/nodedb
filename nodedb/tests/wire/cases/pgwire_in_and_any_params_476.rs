@@ -512,22 +512,34 @@ async fn schemaless_untyped_collection_text_array_param() {
         .await,
         vec!["u1", "u3"]
     );
-    assert_eq!(
+    // Under #785 semantics, text values do not compare equal to stored integers
+    // on schemaless fields — text array/scalar params match 0 rows for `age`.
+    assert!(
         text_col(
             server.pg_port,
             "SELECT id FROM loose476 WHERE age = ANY($1) ORDER BY id",
             &[],
             &[Some("{10,30}")],
         )
-        .await,
-        vec!["u1", "u3"]
+        .await
+        .is_empty()
     );
-    assert_eq!(
+    assert!(
         text_col(
             server.pg_port,
             "SELECT id FROM loose476 WHERE age IN ($1, $2) ORDER BY id",
             &[],
             &[Some("10"), Some("30")],
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(
+        text_col(
+            server.pg_port,
+            "SELECT id FROM loose476 WHERE age = ANY($1) ORDER BY id",
+            &[tokio_postgres::types::Type::INT8_ARRAY.oid()],
+            &[Some("{10,30}")],
         )
         .await,
         vec!["u1", "u3"]

@@ -202,16 +202,15 @@ fn null_aware_anti_compares_composite_keys_row_wise() {
     assert_eq!(count(&one(I(1), I(1)), &one(I(1), I(1))), 0, "exact match");
 }
 
-/// Keys join by `Value::sql_order`: text that reads as a number joins
-/// it, and `NOT IN` drops a row an incomparable set value makes
-/// UNKNOWN.
+/// Keys join by `Value::sql_order`: numeric text is distinct from numbers
+/// (`#785`), and `NOT IN` drops a row an incomparable set value makes UNKNOWN.
 #[test]
 fn keys_join_by_sql_order_and_not_in_rejects_unknown() {
     let text = |s: &str| keyed(Value::String(s.into()));
     let build = vec![text("5"), keyed(Value::Integer(5)), text("abc")];
-    assert_eq!(join_rows(&[text("5.0")], &build, "inner"), 1);
-    assert_eq!(join_rows(&[keyed(Value::Integer(5))], &build, "inner"), 2);
-    assert_eq!(join_rows(&[text("5")], &build, "inner"), 2);
+    assert_eq!(join_rows(&[text("5.0")], &build, "inner"), 0);
+    assert_eq!(join_rows(&[keyed(Value::Integer(5))], &build, "inner"), 1);
+    assert_eq!(join_rows(&[text("5")], &build, "inner"), 1);
 
     let bools = vec![keyed(Value::Bool(true))];
     assert_eq!(
@@ -226,7 +225,7 @@ fn keys_join_by_sql_order_and_not_in_rejects_unknown() {
     let numbers = vec![keyed(Value::Integer(6)), text("7")];
     assert_eq!(
         join_rows(&[keyed(Value::Integer(5))], &numbers, NULL_AWARE_ANTI),
-        1
+        0
     );
     assert_eq!(join_rows(&[text("6")], &numbers, NULL_AWARE_ANTI), 0);
 }

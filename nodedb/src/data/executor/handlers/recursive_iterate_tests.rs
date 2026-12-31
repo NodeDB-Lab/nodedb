@@ -227,7 +227,7 @@ fn a_linked_union_all_returns_the_root_once() {
     );
 }
 
-/// The link compares by WHERE equality: a text parent `'0'` follows the
+/// The link compares by WHERE equality: a float parent `0.0` follows the
 /// integer id `0`.
 #[test]
 fn the_link_matches_by_where_equality() {
@@ -235,10 +235,7 @@ fn the_link_matches_by_where_equality() {
         row("a", &[("id", Value::Integer(0))]),
         row(
             "b",
-            &[
-                ("id", Value::Integer(1)),
-                ("parent", Value::String("0".into())),
-            ],
+            &[("id", Value::Integer(1)), ("parent", Value::Float(0.0))],
         ),
     ];
     let base = [eq_filter("id", Value::Integer(0))];

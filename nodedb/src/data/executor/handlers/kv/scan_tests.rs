@@ -26,14 +26,14 @@ fn probe_uses_the_first_plain_equality() {
     );
 }
 
-/// Numeric, numeric-string, datetime and text literals all probe, each
-/// under the key its coerced equals are filed under.
+/// Numeric, datetime and text literals all probe, each under the key its
+/// coerced equals are filed under. Numeric strings probe under text keys.
 #[test]
 fn every_comparable_literal_probes() {
     let five = kv_index_key(&Value::Integer(5));
     assert_eq!(
         eq_index_probe(&[eq("n", Value::String("5".into()))]),
-        Some(("n", five.clone()))
+        Some(("n", kv_index_key(&Value::String("5".into()))))
     );
     assert_eq!(
         eq_index_probe(&[eq("n", Value::Float(5.0))]),
@@ -121,9 +121,8 @@ fn keys(names: &[&str]) -> Vec<Vec<u8>> {
     names.iter().map(|name| name.as_bytes().to_vec()).collect()
 }
 
-/// An integer literal reaches the rows storing it as an integer, as a
-/// numeric string and as an equal float, and only those: the other rows
-/// stay out, so the scan read the index.
+/// An integer literal reaches the rows storing it as an integer or as
+/// an equal float, and keeps numeric strings separate.
 #[test]
 fn an_int_literal_reaches_every_equal_stored_form_through_the_index() {
     let mut engine = engine_indexed_on_n();
@@ -133,10 +132,10 @@ fn an_int_literal_reaches_every_equal_stored_form_through_the_index() {
     put(&mut engine, b"other", Value::Integer(6));
     put(&mut engine, b"word", Value::String("five".into()));
 
-    let expected = keys(&["float", "int", "text"]);
-    assert_eq!(probed(&engine, Value::Integer(5)), expected);
-    assert_eq!(probed(&engine, Value::String("5".into())), expected);
-    assert_eq!(probed(&engine, Value::Float(5.0)), expected);
+    let numeric = keys(&["float", "int"]);
+    assert_eq!(probed(&engine, Value::Integer(5)), numeric);
+    assert_eq!(probed(&engine, Value::Float(5.0)), numeric);
+    assert_eq!(probed(&engine, Value::String("5".into())), keys(&["text"]));
 }
 
 /// A datetime literal reaches the rows storing its instant, as a
@@ -187,17 +186,30 @@ fn updates_and_deletes_keep_the_index_consistent() {
     put(&mut engine, b"c", Value::String("unrelated".into()));
 
     put(&mut engine, b"a", Value::Float(7.0));
-    assert_eq!(probed(&engine, five.clone()), keys(&["b"]));
+    assert!(probed(&engine, five.clone()).is_empty());
+    assert_eq!(probed(&engine, Value::String("5".into())), keys(&["b"]));
     assert_eq!(probed(&engine, seven.clone()), keys(&["a"]));
 
     put(&mut engine, b"b", Value::String("7".into()));
     assert!(engine.index_lookup_eq(0, 1, "c", "n", &five).is_empty());
-    assert_eq!(probed(&engine, seven.clone()), keys(&["a", "b"]));
+    assert!(
+        engine
+            .index_lookup_eq(0, 1, "c", "n", &Value::String("5".into()))
+            .is_empty()
+    );
+    assert_eq!(probed(&engine, seven.clone()), keys(&["a"]));
+    assert_eq!(probed(&engine, Value::String("7".into())), keys(&["b"]));
 
     assert_eq!(engine.delete(0, 1, "c", &[b"a".to_vec()], NOW), 1);
-    assert_eq!(probed(&engine, seven.clone()), keys(&["b"]));
+    assert!(probed(&engine, seven.clone()).is_empty());
+    assert_eq!(probed(&engine, Value::String("7".into())), keys(&["b"]));
     assert_eq!(engine.delete(0, 1, "c", &[b"b".to_vec()], NOW), 1);
     assert!(engine.index_lookup_eq(0, 1, "c", "n", &seven).is_empty());
+    assert!(
+        engine
+            .index_lookup_eq(0, 1, "c", "n", &Value::String("7".into()))
+            .is_empty()
+    );
     assert_eq!(
         engine.index_lookup_eq(0, 1, "c", "n", &Value::String("unrelated".into())),
         keys(&["c"])
@@ -266,7 +278,7 @@ fn a_late_index_without_backfill_still_finds_older_rows() {
             now_ms: NOW,
         })
         .expect("register index");
-    put(&mut engine, b"new", Value::String("5".into()));
+    put(&mut engine, b"new", Value::Float(5.0));
     put(&mut engine, b"new_other", Value::Integer(7));
 
     assert_eq!(

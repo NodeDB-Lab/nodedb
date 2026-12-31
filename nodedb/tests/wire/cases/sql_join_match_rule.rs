@@ -3,10 +3,11 @@
 //! Equality joins match rows as a WHERE `=` compares them.
 //!
 //! Schemaless fields carry no plan-time type, so the runtime comparison
-//! decides. Text that reads as a number equals that number: `'5' = 5` and
-//! `'5.0' = 5`. Two strings compare as text: `'5' <> '5.0'`. A pair of kinds
-//! with no order, such as a number and a bool, is UNKNOWN: `NOT IN` drops the
-//! row, as a NULL in the set does.
+//! decides. Equal numbers compare equal across integer and float (`5 = 5.0`),
+//! while text never compares equal to a number (`'5' <> 5`, `'5.0' <> 5`).
+//! Two strings compare as text: `'5' <> '5.0'`. A pair of kinds with no order,
+//! such as a number and text or a number and a bool, is UNKNOWN: `NOT IN` drops
+//! the row, as a NULL in the set does.
 //!
 //! Each case runs on one core and on four, where the rows of one join spread
 //! over cores and partitions.
@@ -85,16 +86,7 @@ async fn an_inner_join_pairs_rows_by_where_equality() {
         };
         assert_eq!(
             rows(&srv, sql).await,
-            pairs(&[
-                ("l1", "r1"),
-                ("l1", "r2"),
-                ("l2", "r1"),
-                ("l2", "r2"),
-                ("l3", "r1"),
-                ("l3", "r2"),
-                ("l4", "r2"),
-                ("l5", "r3"),
-            ]),
+            pairs(&[("l1", "r1"), ("l2", "r2"), ("l3", "r2"), ("l5", "r3"),]),
             "{sql}"
         );
     }
@@ -105,13 +97,17 @@ async fn in_and_exists_match_by_where_equality() {
     for srv in servers().await {
         seeded(&srv).await;
         let sql = "SELECT id FROM jm_l WHERE k IN (SELECT k FROM jm_set) ORDER BY id";
-        assert_eq!(ids(&srv, sql).await, names(&["l2", "l3", "l4"]), "{sql}");
+        assert_eq!(ids(&srv, sql).await, names(&["l4"]), "{sql}");
         let sql = "SELECT id FROM jm_l WHERE EXISTS \
                    (SELECT 1 FROM jm_set s WHERE s.k = jm_l.k) ORDER BY id";
-        assert_eq!(ids(&srv, sql).await, names(&["l2", "l3", "l4"]), "{sql}");
+        assert_eq!(ids(&srv, sql).await, names(&["l4"]), "{sql}");
         let sql = "SELECT id FROM jm_l WHERE NOT EXISTS \
                    (SELECT 1 FROM jm_set s WHERE s.k = jm_l.k) ORDER BY id";
-        assert_eq!(ids(&srv, sql).await, names(&["l1", "l5"]), "{sql}");
+        assert_eq!(
+            ids(&srv, sql).await,
+            names(&["l1", "l2", "l3", "l5"]),
+            "{sql}"
+        );
     }
 }
 
@@ -121,13 +117,9 @@ async fn not_in_drops_a_row_an_incomparable_set_value_makes_unknown() {
         seeded(&srv).await;
         let sql = "SELECT id FROM jm_l WHERE k NOT IN (SELECT k FROM jm_set) ORDER BY id";
         assert_eq!(ids(&srv, sql).await, names(&["l1", "l5"]), "{sql}");
-        // `'abc' <> 7` has no order, so `'abc' NOT IN (7)` is UNKNOWN.
+        // Text values do not compare with number `7`, so only numeric rows qualify.
         let sql = "SELECT id FROM jm_l WHERE k NOT IN (SELECT k FROM jm_num) ORDER BY id";
-        assert_eq!(
-            ids(&srv, sql).await,
-            names(&["l1", "l2", "l3", "l4"]),
-            "{sql}"
-        );
+        assert_eq!(ids(&srv, sql).await, names(&["l2", "l3"]), "{sql}");
         // No value of `jm_l` compares with `true`.
         let sql = "SELECT id FROM jm_l WHERE k NOT IN (SELECT k FROM jm_bool) ORDER BY id";
         assert!(ids(&srv, sql).await.is_empty(), "{sql}");
@@ -145,7 +137,7 @@ async fn update_from_matches_by_where_equality() {
                 "INSERT INTO jm_t { id: 't2', k: 'abc', note: 'none' }",
                 "INSERT INTO jm_t { id: 't3', k: '5.0', note: 'none' }",
                 "CREATE COLLECTION jm_src WITH (engine='document_schemaless')",
-                "INSERT INTO jm_src { id: 'x1', k: '5', v: 'hit' }",
+                "INSERT INTO jm_src { id: 'x1', k: 5.0, v: 'hit' }",
                 "UPDATE jm_t SET note = jm_src.v FROM jm_src WHERE jm_t.k = jm_src.k",
             ],
         )

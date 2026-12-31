@@ -120,7 +120,7 @@ fn cross_type_keys_colocate_and_spill_cleans_up_on_drop_overlay() {
     let txn_id = TxnId::new(102);
     let stage_id = 9;
 
-    // Cross-type equivalent join keys: 5, 5.0, '5', '5.0', Decimal('5.00').
+    // Cross-type equivalent numeric join keys: 5, 5.0, Decimal('5'), Decimal('5.0'), Decimal('5.00').
     let pad = "p".repeat(16 * 1024);
     let rows = vec![
         msgpack_row(vec![
@@ -132,11 +132,11 @@ fn cross_type_keys_colocate_and_spill_cleans_up_on_drop_overlay() {
             ("pad", Value::String(pad.clone())),
         ]),
         msgpack_row(vec![
-            ("k", Value::String("5".into())),
+            ("k", Value::Decimal(Decimal::new(5, 0))),
             ("pad", Value::String(pad.clone())),
         ]),
         msgpack_row(vec![
-            ("k", Value::String("5.0".into())),
+            ("k", Value::Decimal(Decimal::new(50, 1))),
             ("pad", Value::String(pad.clone())),
         ]),
         msgpack_row(vec![
@@ -168,7 +168,7 @@ fn cross_type_keys_colocate_and_spill_cleans_up_on_drop_overlay() {
     let non_empty_slots = staged.partitions.iter().filter(|s| !s.is_empty()).count();
     assert_eq!(
         non_empty_slots, 1,
-        "Integer/Float/String/Decimal '5' keys must all co-locate into one partition"
+        "Integer/Float/Decimal 5 keys must all co-locate into one partition"
     );
     let spill_dir = source_spill_dir(&core.data_dir, core.core_id, txn_id, stage_id);
     assert!(spill_dir.is_dir(), "spill directory must exist on disk");
