@@ -160,6 +160,12 @@ pub(super) fn relation_read(plan: &SqlPlan) -> Option<(&str, Option<&str>)> {
         alias,
         projection,
         ..
+    })
+    | SqlPlan::RangeScan(RangeScanPlan {
+        collection,
+        alias,
+        projection,
+        ..
     }) = plan
         && projection.is_empty()
     {
@@ -218,6 +224,9 @@ fn collect_sides(
         | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
             collection, alias, ..
         })
+        | SqlPlan::RangeScan(RangeScanPlan {
+            collection, alias, ..
+        })
         | SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection, alias, ..
         }) => out.push(JoinSide {
@@ -227,8 +236,7 @@ fn collect_sides(
         }),
         // Reads over one collection that carry no alias slot: the merged row
         // qualifies their columns by the collection name.
-        SqlPlan::RangeScan(RangeScanPlan { collection, .. })
-        | SqlPlan::SpatialScan { collection, .. }
+        SqlPlan::SpatialScan { collection, .. }
         | SqlPlan::VectorSearch { collection, .. }
         | SqlPlan::MultiVectorSearch { collection, .. }
         | SqlPlan::SparseSearch { collection, .. }

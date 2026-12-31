@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared range-and-ORDER-BY-to-index rewrite for the document engines (`#759`).
+//! Shared range-and-ORDER-BY-to-index rewrite for the document engines.
 
 use crate::planner::computed_tail;
 use crate::types::*;
@@ -258,8 +258,11 @@ pub(crate) fn try_document_index_range(params: &ScanParams, engine: EngineType) 
         } else {
             params.sort_keys.clone()
         },
-        limit: params.limit,
-        offset: params.offset,
+        // The query tail skips OFFSET, so the scan reads through it.
+        limit: params
+            .limit
+            .map(|limit| limit.saturating_add(params.offset)),
+        offset: 0,
         case_insensitive: false,
         temporal: params.temporal,
         projection: computed_tail::body_projection(&params.projection),

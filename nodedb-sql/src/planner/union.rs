@@ -141,6 +141,15 @@ fn plan_set_expr(
             temporal,
             statement_output,
         ),
+        // An arm in parentheses is a query of its own, with its own ORDER BY,
+        // LIMIT and OFFSET.
+        SetExpr::Query(query) => {
+            if statement_output {
+                super::select::plan_statement_query(query, catalog, functions, temporal)
+            } else {
+                super::select::plan_nested_arm(query, catalog, functions, temporal)
+            }
+        }
         _ => Err(SqlError::Unsupported {
             detail: format!("set expression: {expr}"),
         }),

@@ -73,12 +73,17 @@ pub(super) fn collect_star_sides(
             alias,
             projection,
             ..
+        })
+        | SqlPlan::RangeScan(RangeScanPlan {
+            collection,
+            alias,
+            projection,
+            ..
         }) => (collection, alias.as_deref(), projection, false),
         SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection, alias, ..
         }) => (collection, alias.as_deref(), &[], false),
-        SqlPlan::RangeScan(RangeScanPlan { collection, .. })
-        | SqlPlan::SpatialScan { collection, .. }
+        SqlPlan::SpatialScan { collection, .. }
         | SqlPlan::VectorSearch { collection, .. }
         | SqlPlan::MultiVectorSearch { collection, .. }
         | SqlPlan::SparseSearch { collection, .. }

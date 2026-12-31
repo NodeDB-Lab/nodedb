@@ -653,6 +653,7 @@ mod sql_hybrid_search_projection;
 mod sql_index_drop_ddl_forms;
 mod sql_index_lifecycle;
 mod sql_index_lifecycle_restart;
+mod sql_index_range_plan_shapes;
 mod sql_insert_conflict_columnar;
 mod sql_insert_conflict_kv;
 mod sql_insert_conflict_kv_bare_value;

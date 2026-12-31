@@ -3,7 +3,7 @@
 //! Join-side embedding, collection extraction, and scan-qualifier helpers
 //! split out of `spec.rs`.
 
-use nodedb_sql::types::{DocumentIndexLookupPlan, SqlPlan, TimeseriesScanPlan};
+use nodedb_sql::types::{DocumentIndexLookupPlan, RangeScanPlan, SqlPlan, TimeseriesScanPlan};
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
@@ -173,6 +173,9 @@ pub(in crate::control::planner::sql_plan_convert) fn scan_qualifier(
             collection, alias, ..
         }
         | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+            collection, alias, ..
+        })
+        | SqlPlan::RangeScan(RangeScanPlan {
             collection, alias, ..
         })
         | SqlPlan::TimeseriesScan(TimeseriesScanPlan {
