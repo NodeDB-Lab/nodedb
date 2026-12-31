@@ -439,6 +439,18 @@ pub(super) fn push_outer_sides(
         }
         return push_outer_sides(right, catalog, database_id, out);
     }
+    // A tail that only filters, orders or limits emits its input's columns.
+    if let SqlPlan::Subquery {
+        input,
+        projection,
+        window_functions,
+        ..
+    } = plan
+        && projection.iter().all(|p| matches!(p, Projection::Star))
+        && window_functions.is_empty()
+    {
+        return push_outer_sides(input, catalog, database_id, out);
+    }
     if let SqlPlan::Cte(CtePlan { definitions, outer }) = plan {
         let overlay = CteTypesCatalog::build(catalog, definitions, database_id)?;
         return collect_cte_star_sides(outer, definitions, &overlay, database_id, true, out);
