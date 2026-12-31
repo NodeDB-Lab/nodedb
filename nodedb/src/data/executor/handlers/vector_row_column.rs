@@ -9,6 +9,7 @@
 //! clause all render the row this way, so `SELECT *`, `RETURNING *` and a
 //! copy of the row (`INSERT ... SELECT`, `MERGE`) carry the vector.
 
+use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::{StorageKey, Surrogate, Value};
 
 use crate::data::executor::core_loop::CoreLoop;
@@ -16,9 +17,39 @@ use crate::types::{DatabaseId, TenantId, TxnId};
 
 use super::transaction::overlay::{Staged, StagedVectorRow};
 
+/// Whether any predicate in `rls` or `filters` references `vec_field`
+/// (case-insensitive, ignoring an optional leading `$.`).
+pub(in crate::data::executor) fn filters_reference_vector_field(
+    rls: &[ScanFilter],
+    filters: &[ScanFilter],
+    vec_field: &str,
+) -> bool {
+    let matches = |name: &str| {
+        name.strip_prefix("$.")
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(vec_field)
+    };
+    ScanFilter::referenced_fields(rls)
+        .into_iter()
+        .chain(ScanFilter::referenced_fields(filters))
+        .any(|name| matches(&name))
+}
+
 /// The vector as a row value: an array of floats.
 pub(in crate::data::executor) fn vector_value(vector: &[f32]) -> Value {
     Value::Array(vector.iter().map(|x| Value::Float(f64::from(*x))).collect())
+}
+
+/// The vector as a JSON array value.
+pub(in crate::data::executor) fn vector_json_value(vector: &[f32]) -> serde_json::Value {
+    let arr: Vec<serde_json::Value> = vector
+        .iter()
+        .map(|x| {
+            serde_json::Number::from_f64(f64::from(*x))
+                .map_or(serde_json::Value::Null, serde_json::Value::Number)
+        })
+        .collect();
+    serde_json::Value::Array(arr)
 }
 
 /// `row`, a msgpack map, with `vector` added under `field`.

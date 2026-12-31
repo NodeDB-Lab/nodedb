@@ -175,19 +175,33 @@ impl CoreLoop {
                 let admitted = |doc_id: &StorageKey| {
                     prefilter.is_none_or(|pf| pf.contains(doc_id.surrogate()))
                 };
+                let vector_field = match stored {
+                    StoredBody::VectorSidecar => {
+                        self.vector_primary_field(database_id, tid, collection)
+                    }
+                    StoredBody::Document(_) => None,
+                };
+                let filters_read_vector = vector_field.as_deref().is_some_and(|field| {
+                    crate::data::executor::handlers::vector_row_column::filters_reference_vector_field(
+                        rls_predicates,
+                        filter_predicates,
+                        field,
+                    )
+                });
                 let held = HeldEvalError::default();
                 let predicate = |doc_id: &StorageKey, body: &[u8]| {
                     admitted(doc_id)
-                        && held.check(|| {
-                            stored.matches_governed(
-                                rls_predicates,
-                                filter_predicates,
-                                doc_id,
-                                body,
-                                &identity_column,
-                                &crs,
-                            )
-                        })
+                        && (filters_read_vector
+                            || held.check(|| {
+                                stored.matches_governed(
+                                    rls_predicates,
+                                    filter_predicates,
+                                    doc_id,
+                                    body,
+                                    &identity_column,
+                                    &crs,
+                                )
+                            }))
                 };
                 let audit_budget = if keep == usize::MAX { budget_bytes } else { 0 };
                 let raw = self.sparse.versioned_scan_all_budgeted(
@@ -197,7 +211,11 @@ impl CoreLoop {
                         coll: collection,
                         sys_cutoff: None,
                         valid_at_ms: *valid_at_ms,
-                        limit: keep,
+                        limit: if filters_read_vector {
+                            usize::MAX
+                        } else {
+                            keep
+                        },
                     },
                     audit_budget,
                     &predicate,
@@ -207,6 +225,9 @@ impl CoreLoop {
                 let mut budget = scan_budget::RowBudget::new(audit_budget);
                 let mut rows: Vec<(StorageKey, Vec<u8>)> = Vec::with_capacity(raw.len());
                 for row in raw {
+                    if rows.len() >= keep {
+                        break;
+                    }
                     // A sidecar version renders to its values and the vector
                     // its version held, while the index keeps that vector.
                     let msgpack_body = match stored {
@@ -234,6 +255,19 @@ impl CoreLoop {
                         StoredBody::Document(Some(schema)) => strict_audit_body(&row.body, schema)?,
                         StoredBody::Document(None) => row.body,
                     };
+                    if filters_read_vector
+                        && !rls_then_where_with_resolved_schema(
+                            None,
+                            rls_predicates,
+                            filter_predicates,
+                            &row.doc_id,
+                            &msgpack_body,
+                            &identity_column,
+                            &crs,
+                        )?
+                    {
+                        continue;
+                    }
                     let with_ts = inject_temporal_columns(
                         &msgpack_body,
                         row.system_from,

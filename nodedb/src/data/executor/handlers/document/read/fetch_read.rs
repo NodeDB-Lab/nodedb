@@ -25,7 +25,9 @@ use crate::data::executor::handlers::scan_budget::{KEY_BYTES, RowBudget};
 use crate::data::executor::handlers::transaction::overlay::{
     DocBaseRow, DocOverlayView, SidecarRowShape, staged_vector_scan_body, staged_vector_sidecar,
 };
-use crate::data::executor::handlers::vector_row_column::with_vector_column;
+use crate::data::executor::handlers::vector_row_column::{
+    filters_reference_vector_field, with_vector_column,
+};
 use crate::data::executor::row_shape::sparse_row_to_native_doc;
 use crate::data::executor::scan_normalize::sparse_row_to_doc;
 use crate::data::executor::sparse_body_format::SparseBodyFormatRef;
@@ -119,6 +121,10 @@ struct RowSink<'a> {
     filters: &'a [ScanFilter],
     prefilter: Option<&'a SurrogateBitmap>,
     crs: &'a CrsContext<'static>,
+    /// True when the collection is vector-primary and `rls` or `filters`
+    /// references its vector field. The row is rendered with its vector
+    /// before predicate evaluation, reusing the rendered bytes if kept.
+    filters_read_vector: bool,
     keep: usize,
     /// The kept-byte bound. A limit of `0` means none.
     budget: RowBudget,
@@ -160,6 +166,30 @@ impl RowSink<'_> {
         Ok(true)
     }
 
+    /// Filter an already-rendered vector-primary row (carrying its vector
+    /// field) and keep it without rendering a second time.
+    fn offer_rendered(
+        &mut self,
+        key: &StorageKey,
+        render: impl FnOnce() -> crate::Result<Vec<u8>>,
+    ) -> crate::Result<bool> {
+        if self
+            .prefilter
+            .is_some_and(|pf| !pf.contains(key.surrogate()))
+        {
+            return Ok(false);
+        }
+        let row = render()?;
+        if !ScanFilter::rls_then_where_binary(self.rls, self.filters, &row, self.crs)? {
+            return Ok(false);
+        }
+        self.budget
+            .charge(row.len().saturating_add(KEY_BYTES))
+            .map_err(crate::Error::DataPlane)?;
+        self.rows.push((*key, row));
+        Ok(true)
+    }
+
     /// Offer the base row `key` with its stored `body`.
     fn offer_base(
         &mut self,
@@ -167,6 +197,9 @@ impl RowSink<'_> {
         key: &StorageKey,
         body: &[u8],
     ) -> crate::Result<bool> {
+        if self.filters_read_vector && matches!(shaper.stored, StoredBody::VectorSidecar) {
+            return self.offer_rendered(key, || shaper.stored_row(key, body));
+        }
         self.offer(shaper, key, body, || shaper.stored_row(key, body))
     }
 
@@ -179,8 +212,20 @@ impl RowSink<'_> {
     ) -> crate::Result<bool> {
         match shaper.stored {
             // A staged vector-primary row holds its sidecar and its vector.
-            // The filter reads the sidecar as it reads a stored one, and the
-            // kept row carries the staged vector.
+            // When predicates reference the vector field, render once with
+            // the staged vector before evaluating; otherwise filter the
+            // sidecar directly.
+            StoredBody::VectorSidecar if self.filters_read_vector => {
+                self.offer_rendered(key, || {
+                    staged_vector_scan_body(
+                        SidecarRowShape::Normalized,
+                        key,
+                        staged,
+                        shaper.identity_column,
+                        shaper.vector_field,
+                    )
+                })
+            }
             StoredBody::VectorSidecar => {
                 let sidecar = staged_vector_sidecar(staged)?;
                 self.offer(shaper, key, &sidecar, || {
@@ -249,11 +294,15 @@ impl CoreLoop {
             vector_field: vector_field.as_deref(),
             at: sys_cutoff,
         };
+        let filters_read_vector = vector_field
+            .as_deref()
+            .is_some_and(|field| filters_reference_vector_field(rls, filters, field));
         let mut sink = RowSink {
             rls,
             filters,
             prefilter,
             crs: &crs,
+            filters_read_vector,
             keep,
             budget: RowBudget::new(if keep == usize::MAX { budget_bytes } else { 0 }),
             rows: Vec::new(),

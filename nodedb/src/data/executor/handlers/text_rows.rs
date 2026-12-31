@@ -49,6 +49,11 @@ impl<'c> TextRowGate<'c> {
         self.filters.is_empty() && self.rls.is_empty()
     }
 
+    /// Whether any filter or RLS predicate references `field`.
+    pub(in crate::data::executor) fn references_vector_field(&self, field: &str) -> bool {
+        super::vector_row_column::filters_reference_vector_field(&self.rls, &self.filters, field)
+    }
+
     /// Whether `rls` admits the row image (fail-closed) and every residual
     /// filter passes. Errors in `rls` collapse to `false`; errors in
     /// residual `filters` propagate on RLS-visible rows.
@@ -101,13 +106,23 @@ impl CoreLoop {
             format.as_format_ref()
         };
         let identity_column = self.identity_column(database_id.as_u64(), tid, collection);
+        let coll_key = (database_id, tenant, collection.to_string());
+        let vector_field = self
+            .vector_primary_field(database_id.as_u64(), tid, collection)
+            .filter(|field| gate.references_vector_field(field));
         let admits = |key: &StorageKey,
                       bytes: &[u8],
-                      format: SparseBodyFormatRef<'_>|
+                      format: SparseBodyFormatRef<'_>,
+                      txn_id: Option<crate::types::TxnId>|
          -> crate::Result<bool> {
-            gate.admits(&text_row_image(key, bytes, format, &identity_column)?)
+            let mut image = text_row_image(key, bytes, format, &identity_column)?;
+            if let Some(ref field) = vector_field {
+                let vector =
+                    self.current_primary_vector(txn_id, &coll_key, field, key.surrogate(), cut.at)?;
+                image = super::vector_row_column::with_vector_column(&image, field, &vector)?;
+            }
+            gate.admits(&image)
         };
-        let coll_key = (database_id, tenant, collection.to_string());
         let staged_rows = self.search_staged_rows(task, &coll_key, cut)?;
 
         let deadline = DeadlineCheck::for_task(task);
@@ -127,7 +142,7 @@ impl CoreLoop {
                         return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
                     }
                     let key = StorageKey::for_surrogate(surrogate);
-                    if admits(&key, &bytes, body_format)? {
+                    if admits(&key, &bytes, body_format, None)? {
                         eligible.insert(surrogate);
                     }
                 }
@@ -144,7 +159,7 @@ impl CoreLoop {
                                         ErrorCode::DeadlineExceeded,
                                     ));
                                 }
-                                if admits(key, bytes, body_format)? {
+                                if admits(key, bytes, body_format, None)? {
                                     eligible.insert(key.surrogate());
                                 }
                                 Ok(ControlFlow::Continue(()))
@@ -160,6 +175,7 @@ impl CoreLoop {
                             key,
                             bytes,
                             body_format,
+                            None,
                         ) {
                             Ok(admitted) => admitted,
                             Err(e) => {
@@ -193,6 +209,7 @@ impl CoreLoop {
             }
         }
         if let Some(rows) = staged_rows {
+            let staged_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
             for item in rows.overlay.iter_for_collection(&coll_key) {
                 if deadline.expired() {
                     return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
@@ -203,6 +220,7 @@ impl CoreLoop {
                         &StorageKey::for_surrogate(Surrogate::new(surrogate)),
                         &rows.row(surrogate, body)?,
                         rows.format(),
+                        staged_txn,
                     )?,
                     Staged::Tombstone => false,
                 };

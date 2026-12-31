@@ -292,6 +292,7 @@ mod insert_select_policy;
 mod insert_select_relation;
 mod insert_select_sources;
 mod issue_785_compare_types;
+mod issue_787_788_789_vector;
 mod join_provider_spill;
 mod join_side_qualifier;
 mod join_subquery_outer_key;

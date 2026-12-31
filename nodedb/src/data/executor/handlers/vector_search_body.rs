@@ -153,16 +153,51 @@ impl CoreLoop {
             None => StagedRead::Base,
         };
         let (database_id, tid, collection) = coll_key;
-        match read {
-            StagedRead::Row(body) => Ok(Some(body)),
-            StagedRead::Hidden => Ok(None),
-            StagedRead::Base => self.engine_row_body_at(
-                database_id.as_u64(),
-                tid.as_u64(),
-                collection,
-                &storage_key,
-                at,
-            ),
-        }
+        let db = database_id.as_u64();
+        let tenant = tid.as_u64();
+        let body = match read {
+            StagedRead::Row(body) => {
+                if let Some(field) = self.vector_primary_field(db, tenant, collection)
+                    && let Some(rows) = staged
+                    && let Some(staged_entry) =
+                        rows.overlay.get(coll_key, storage_key.surrogate().0)?
+                    && let super::transaction::overlay::Staged::Put(raw) = staged_entry.as_ref()
+                {
+                    let vec_data =
+                        super::transaction::overlay::StagedVectorRow::from_bytes(raw)?.vector;
+                    return Ok(Some(super::vector_row_column::with_vector_column(
+                        &body, &field, &vec_data,
+                    )?));
+                }
+                return Ok(Some(body));
+            }
+            StagedRead::Hidden => return Ok(None),
+            StagedRead::Base => {
+                match self.engine_row_body_at(db, tenant, collection, &storage_key, at)? {
+                    Some(bytes) => bytes,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let body = match self.sparse_body_format(*database_id, *tid, collection) {
+            crate::data::executor::sparse_body_format::SparseBodyFormat::VectorSidecar => {
+                match self.vector_primary_field(db, tenant, collection) {
+                    Some(field) => {
+                        let vector = self.primary_vector_at(
+                            db,
+                            tenant,
+                            collection,
+                            &field,
+                            storage_key.surrogate(),
+                            at,
+                        )?;
+                        super::vector_row_column::with_vector_column(&body, &field, &vector)?
+                    }
+                    None => body,
+                }
+            }
+            _ => body,
+        };
+        Ok(Some(body))
     }
 }

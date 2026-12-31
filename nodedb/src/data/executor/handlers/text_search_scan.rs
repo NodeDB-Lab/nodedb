@@ -230,11 +230,13 @@ impl CoreLoop {
         };
         let identity_column = self.identity_column(database_id.as_u64(), p.tid, p.collection);
         let coll_key = (database_id, tenant, p.collection.to_string());
+        let vector_field = self.vector_primary_field(database_id.as_u64(), p.tid, p.collection);
         let staged_rows = self.search_staged_rows(task, &coll_key, cut)?;
 
         let mut emit = |key: &StorageKey,
                         bytes: &[u8],
-                        format: SparseBodyFormatRef<'_>|
+                        format: SparseBodyFormatRef<'_>,
+                        txn_id: Option<crate::types::TxnId>|
          -> crate::Result<ControlFlow<()>> {
             if deadline.expired() {
                 return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
@@ -245,7 +247,12 @@ impl CoreLoop {
             {
                 return Ok(ControlFlow::Continue(()));
             }
-            let image = text_row_image(key, bytes, format, &identity_column)?;
+            let mut image = text_row_image(key, bytes, format, &identity_column)?;
+            if let Some(ref field) = vector_field {
+                let vector =
+                    self.current_primary_vector(txn_id, &coll_key, field, key.surrogate(), cut.at)?;
+                image = super::vector_row_column::with_vector_column(&image, field, &vector)?;
+            }
             let value = decode_scanned_row(bytes, Some(image.as_slice()), format)?;
             sink.push(
                 key.surrogate(),
@@ -285,7 +292,7 @@ impl CoreLoop {
                     if staged_row(&key)? {
                         continue;
                     }
-                    if emit(&key, &bytes, body_format)?.is_break() {
+                    if emit(&key, &bytes, body_format, None)?.is_break() {
                         stopped = true;
                         break;
                     }
@@ -306,7 +313,7 @@ impl CoreLoop {
                                 if staged_row(key)? {
                                     return Ok(ControlFlow::Continue(()));
                                 }
-                                let flow = emit(key, bytes, body_format)?;
+                                let flow = emit(key, bytes, body_format, None)?;
                                 stopped = flow.is_break();
                                 Ok(flow)
                             },
@@ -336,7 +343,7 @@ impl CoreLoop {
                             if staged_row(key)? {
                                 continue;
                             }
-                            if emit(key, bytes, body_format)?.is_break() {
+                            if emit(key, bytes, body_format, None)?.is_break() {
                                 stopped = true;
                                 break;
                             }
@@ -348,6 +355,7 @@ impl CoreLoop {
         if let Some(rows) = &staged_rows
             && !stopped
         {
+            let staged_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
             for item in rows.overlay.iter_for_collection(&coll_key) {
                 if deadline.expired() {
                     return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
@@ -357,7 +365,7 @@ impl CoreLoop {
                     continue;
                 };
                 let key = StorageKey::for_surrogate(Surrogate::new(surrogate));
-                let flow = emit(&key, &rows.row(surrogate, body)?, rows.format())?;
+                let flow = emit(&key, &rows.row(surrogate, body)?, rows.format(), staged_txn)?;
                 if flow.is_break() {
                     break;
                 }
