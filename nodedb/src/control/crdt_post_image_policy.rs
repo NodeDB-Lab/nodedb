@@ -199,6 +199,27 @@ impl CrdtPostImagePolicy for ExternalCrdtPostImagePolicy<'_> {
         if policies.is_empty() {
             return Ok(());
         }
+        // Check the existing pre-image first (fail-closed on decode error or
+        // policy rejection) so a writer cannot overwrite another owner's row
+        // by submitting a delta that reassigns the policy field.
+        if preview.pre_image_msgpack.len() > nodedb_crdt::DEFAULT_MAX_POST_IMAGE_BYTES {
+            return self.deny();
+        }
+        let pre_image: Option<Value> = match zerompk::from_msgpack(&preview.pre_image_msgpack) {
+            Ok(value) => value,
+            Err(_) => return self.deny(),
+        };
+        if let Some(pre_value) = pre_image {
+            let pre_document = serde_json::Value::from(pre_value);
+            self.services.rls.check_write_with_auth(
+                self.tenant_id.as_u64(),
+                self.collection,
+                &pre_document,
+                &self.auth,
+                self.services.audit,
+                &nodedb_crs::CrsContext::new(self.services.crs_set),
+            )?;
+        }
         if preview.post_image_msgpack.len() > nodedb_crdt::DEFAULT_MAX_POST_IMAGE_BYTES {
             return self.deny();
         }
