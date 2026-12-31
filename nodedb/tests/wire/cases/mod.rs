@@ -678,6 +678,7 @@ mod sql_lateral;
 mod sql_lateral_as_of;
 mod sql_lateral_multicore;
 mod sql_lateral_row_shape;
+mod sql_lateral_star_scalar_filter;
 mod sql_limit_offset_bounds;
 mod sql_maintenance;
 mod sql_materialized_view_refresh;

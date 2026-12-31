@@ -221,7 +221,10 @@ pub(crate) fn finish_joined_select(joined: JoinedSelect<'_>) -> Result<SqlPlan> 
     let in_tail = laterals.read_from_rows(&projection)
         || !matches!(distinct, SelectDistinct::None)
         || !window_functions.is_empty();
-    let projection = if in_tail {
+    // A star beside an evaluated entry also takes a tail, so it lists the
+    // same columns.
+    let tail = in_tail || crate::planner::cp_projection::star_beside_evaluated(&projection);
+    let projection = if tail {
         laterals.list_columns(projection)
     } else {
         projection
