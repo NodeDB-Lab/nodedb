@@ -209,6 +209,18 @@ impl CrdtState {
         Ok(())
     }
 
+    /// Snapshot of this document's current oplog version vector.
+    pub fn oplog_vv(&self) -> loro::VersionVector {
+        self.doc.oplog_vv()
+    }
+
+    /// Export operations added since `from_vv` as compact Loro update bytes.
+    pub fn export_updates_from(&self, from_vv: &loro::VersionVector) -> Result<Vec<u8>> {
+        self.doc
+            .export(loro::ExportMode::updates(from_vv))
+            .map_err(|e| CrdtError::Loro(format!("export updates: {e}")))
+    }
+
     /// Insert a block-map into one row's movable list and populate scalar fields.
     /// The raw document handle never leaves this state object. The insert
     /// commits on return, on success and on error.

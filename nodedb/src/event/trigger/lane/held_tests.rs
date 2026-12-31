@@ -22,6 +22,7 @@ fn a_held_event_round_trips_its_row_and_op() {
         statement_digest: None,
         commit_hlc: Some(5),
         image_fault: None,
+        crdt_bytes: Vec::new(),
     };
     let held = HeldAction::of(&event).expect("a row write is held");
     let back = HeldAction::from_bytes(&held.to_bytes().expect("encode")).expect("decode");
@@ -58,6 +59,7 @@ fn an_edge_or_heartbeat_is_not_held() {
         statement_digest: None,
         commit_hlc: None,
         image_fault: None,
+        crdt_bytes: Vec::new(),
     };
     assert!(HeldAction::of(&event).is_none());
     event.op = WriteOp::Insert;

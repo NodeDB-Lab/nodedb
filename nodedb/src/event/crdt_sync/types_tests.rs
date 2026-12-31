@@ -16,6 +16,7 @@ fn outbound_delta_roundtrip() {
         tenant_id: 1,
         peer_id: 42,
         sequence: 7,
+        crdt_bytes: Vec::new(),
     };
     let bytes = zerompk::to_msgpack_vec(&delta).unwrap();
     let decoded: OutboundDelta = zerompk::from_msgpack(&bytes).unwrap();

@@ -116,6 +116,7 @@ fn envelopes_unwrap_to_their_rows() {
         data: row.clone(),
         valid_from_ms: i64::MIN,
         valid_until_ms: i64::MAX,
+        crdt_bytes: Vec::new(),
     }]);
     let plain = unwrap_envelopes(&payload).expect("unwrap");
     let mut expected = Vec::new();

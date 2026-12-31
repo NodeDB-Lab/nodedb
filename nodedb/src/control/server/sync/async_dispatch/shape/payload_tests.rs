@@ -46,6 +46,7 @@ fn scan_payload(rows: &[(&str, serde_json::Value)]) -> Vec<u8> {
             data: nodedb_types::json_to_msgpack(body).expect("encode stored row"),
             valid_from_ms: VALID.0,
             valid_until_ms: VALID.1,
+            crdt_bytes: Vec::new(),
         })
         .collect();
     encode_stamped_document_rows(&encoded)
@@ -240,6 +241,7 @@ fn unreadable_row_under_a_policy_sends_no_snapshot() {
         data: not_a_row,
         valid_from_ms: VALID.0,
         valid_until_ms: VALID.1,
+        crdt_bytes: Vec::new(),
     }]);
 
     assert_eq!(

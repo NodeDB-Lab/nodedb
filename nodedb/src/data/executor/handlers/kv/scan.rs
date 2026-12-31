@@ -287,6 +287,7 @@ impl CoreLoop {
                 data,
                 valid_from_ms: i64::MIN,
                 valid_until_ms: i64::MAX,
+                crdt_bytes: Vec::new(),
             })
             .collect();
         if let Some(ref m) = self.metrics {

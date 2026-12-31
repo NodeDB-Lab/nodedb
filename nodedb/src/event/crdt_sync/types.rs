@@ -49,6 +49,9 @@ pub struct OutboundDelta {
     pub peer_id: u64,
     /// Monotonic sequence per collection for ordering enforcement.
     pub sequence: u64,
+    /// Optional Loro CRDT update bytes for this row write. Empty for SQL-only
+    /// or non-CRDT writes.
+    pub crdt_bytes: Vec<u8>,
 }
 
 /// Operation type for outbound deltas.

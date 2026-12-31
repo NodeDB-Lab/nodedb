@@ -26,6 +26,7 @@ fn event(index: u32) -> WriteEvent {
         statement_digest: None,
         commit_hlc: None,
         image_fault: None,
+        crdt_bytes: Vec::new(),
     }
 }
 

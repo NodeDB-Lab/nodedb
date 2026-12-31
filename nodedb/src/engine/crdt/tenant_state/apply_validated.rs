@@ -227,7 +227,8 @@ impl TenantCrdtEngine {
             Ok(candidate) => candidate,
             Err(error) => return ValidatedApplyOutcome::CandidateUnavailable { error },
         };
-        let imported = target.import_with_write_set(&candidate, delta);
+        let root = loro_root(collection);
+        let imported = target.import_with_write_set(&candidate, root, delta);
         let admission = match imported.outcome {
             Ok(admission) => admission,
             // Well-formed operations that arrived without their causal history
@@ -248,7 +249,6 @@ impl TenantCrdtEngine {
             Ok(write_set) => write_set,
             Err(fault) => return self.reject_shape_fault(collection, delta, peer_id, &fault),
         };
-        let root = loro_root(collection);
         if write_set
             .iter()
             .any(|(written, row)| written != root || !target.admits_row(row))

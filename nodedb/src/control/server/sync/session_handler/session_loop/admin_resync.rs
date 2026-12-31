@@ -85,6 +85,7 @@ pub(super) fn family_resync(
             data,
             valid_from_ms: i64::MIN,
             valid_until_ms: i64::MAX,
+            crdt_bytes: Vec::new(),
         })
         .collect();
     let doc_count = rows.len();

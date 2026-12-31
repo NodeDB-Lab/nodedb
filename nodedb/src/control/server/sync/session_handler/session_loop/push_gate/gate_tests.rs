@@ -31,6 +31,7 @@ fn delta(op: DeltaOp, payload: Vec<u8>, prior: Option<Vec<u8>>) -> OutboundDelta
         tenant_id: 1,
         peer_id: 0,
         sequence: 1,
+        crdt_bytes: Vec::new(),
     }
 }
 
@@ -367,6 +368,7 @@ async fn non_default_database_row_is_routed_and_masked() {
         statement_digest: None,
         commit_hlc: Some(crate::event::test_utils::test_commit_hlc()),
         image_fault: None,
+        crdt_bytes: Vec::new(),
     };
     assert!(state.delta_packager.package_and_enqueue(
         &event,

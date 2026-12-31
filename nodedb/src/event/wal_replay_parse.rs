@@ -93,6 +93,7 @@ pub(super) fn parse_put_record(
             statement_digest: None,
             commit_hlc,
             image_fault: None,
+            crdt_bytes: Vec::new(),
         }));
     }
 
@@ -148,6 +149,7 @@ pub(super) fn parse_put_record(
             statement_digest: None,
             commit_hlc,
             image_fault: None,
+            crdt_bytes: Vec::new(),
         }));
     }
 
@@ -222,6 +224,7 @@ pub(super) fn parse_graph_node_label_record(
         statement_digest: None,
         commit_hlc,
         image_fault: None,
+        crdt_bytes: Vec::new(),
     })
 }
 
@@ -267,6 +270,7 @@ pub(super) fn parse_delete_record(
             statement_digest: None,
             commit_hlc,
             image_fault: None,
+            crdt_bytes: Vec::new(),
         });
     }
 
@@ -294,6 +298,7 @@ pub(super) fn parse_delete_record(
             statement_digest: None,
             commit_hlc,
             image_fault: None,
+            crdt_bytes: Vec::new(),
         });
     }
 
@@ -344,6 +349,7 @@ pub(super) fn parse_delete_record(
             statement_digest: None,
             commit_hlc,
             image_fault: None,
+            crdt_bytes: Vec::new(),
         });
     }
 

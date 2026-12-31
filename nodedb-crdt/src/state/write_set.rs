@@ -407,6 +407,55 @@ impl CrdtState {
         WriteSetImport { outcome, write_set }
     }
 
+    /// [`Self::import_with_write_set`] with deterministic competing-container
+    /// merge for `(expected_collection, expected_row)`.
+    ///
+    /// Matches [`CrdtState::preview_delta`](crate::state::CrdtState::preview_delta)
+    /// bit-for-bit across live apply and WAL replay.
+    pub fn import_row_delta_merging_container(
+        &self,
+        expected_collection: &str,
+        expected_row: &str,
+        data: &[u8],
+    ) -> WriteSetImport {
+        let existing = super::container_merge::existing_row_snapshot(
+            &self.doc,
+            expected_collection,
+            expected_row,
+        );
+        let incoming = existing.as_ref().and_then(|_| {
+            super::container_merge::inspect_competing_delta_row(
+                data,
+                expected_collection,
+                expected_row,
+            )
+        });
+        let (mut outcome, write_set) = collect_write_set(&self.doc, || self.import_raw(data));
+        if outcome.is_ok()
+            && let Ok(rows) = &write_set
+            && rows
+                .iter()
+                .any(|(coll, row)| coll == expected_collection && row == expected_row)
+            && let (Some(existing), Some(incoming)) = (&existing, &incoming)
+            && let Err(err) = super::container_merge::reconcile_competing_container(
+                &self.doc,
+                self.peer_id,
+                expected_collection,
+                expected_row,
+                existing,
+                incoming,
+            )
+        {
+            outcome = Err(err);
+        }
+        if let Ok(rows) = &write_set {
+            for (coll, row_id) in rows {
+                self.record_row_lamport(coll, row_id);
+            }
+        }
+        WriteSetImport { outcome, write_set }
+    }
+
     /// [`Self::import_local`] that also reports the `(collection, row_id)`
     /// pairs the import wrote.
     ///

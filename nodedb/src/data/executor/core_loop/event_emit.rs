@@ -270,6 +270,7 @@ impl CoreLoop {
             statement_digest: task.request.statement_digest.clone(),
             commit_hlc: task.request.commit_hlc,
             image_fault,
+            crdt_bytes: std::mem::take(&mut self.events.pending_crdt_bytes),
         };
 
         // The install pass of a committed-redo apply holds its events until
@@ -360,6 +361,7 @@ impl CoreLoop {
             statement_digest: None,
             commit_hlc: None,
             image_fault: None,
+            crdt_bytes: Vec::new(),
         };
 
         producer.emit(event);

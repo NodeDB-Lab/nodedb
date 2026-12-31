@@ -24,6 +24,7 @@ pub(super) struct RowStamp {
     identity: RowIdentity,
     valid_from_ms: i64,
     valid_until_ms: i64,
+    crdt_bytes: Vec<u8>,
 }
 
 /// How a scanned collection renders its rows' identities.
@@ -53,6 +54,20 @@ impl CoreLoop {
         rule: StampRule<'_>,
         rows: impl Iterator<Item = (&'r StorageKey, &'r [u8])>,
     ) -> crate::Result<HashMap<String, RowStamp>> {
+        let mut collection_crdt_bytes = self
+            .crdt_engines
+            .get(&(
+                crate::types::DatabaseId::new(database_id),
+                crate::types::TenantId::new(tid),
+            ))
+            .map(|engine| {
+                engine.export_updates_from_bounded(
+                    collection,
+                    None,
+                    nodedb_crdt::state::DEFAULT_MAX_DELTA_BYTES,
+                )
+            })
+            .unwrap_or_default();
         let mut stamps = HashMap::new();
         for (key, body) in rows {
             let (valid_from_ms, valid_until_ms) = self
@@ -66,12 +81,14 @@ impl CoreLoop {
                 })?;
             let identity =
                 stored_row_identity(body, rule.strict_schema, Some(rule.identity_column), *key);
+            let crdt_bytes = std::mem::take(&mut collection_crdt_bytes);
             stamps.insert(
                 key.to_string(),
                 RowStamp {
                     identity,
                     valid_from_ms,
                     valid_until_ms,
+                    crdt_bytes,
                 },
             );
         }
@@ -96,6 +113,7 @@ pub(super) fn encode_stamped(
             data,
             valid_from_ms: stamp.valid_from_ms,
             valid_until_ms: stamp.valid_until_ms,
+            crdt_bytes: stamp.crdt_bytes,
         });
     }
     Ok(encode_stamped_document_rows(&stamped))

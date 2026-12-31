@@ -78,6 +78,7 @@ fn write_event(seq: u64) -> WriteEvent {
             .ok()
             .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok()),
         image_fault: None,
+        crdt_bytes: Vec::new(),
     }
 }
 

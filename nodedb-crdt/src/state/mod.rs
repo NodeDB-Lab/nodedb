@@ -7,6 +7,7 @@
 //! where each row is itself a `LoroMap` of field→value.
 
 pub mod changed_rows;
+pub mod container_merge;
 pub mod core;
 pub(crate) mod document_cell;
 pub mod frontier_digest;
@@ -29,6 +30,7 @@ mod write_fork;
 pub mod write_set;
 
 pub use changed_rows::TrackedImport;
+pub use container_merge::ORIGIN_MERGE_PEER_ID;
 pub use core::CrdtState;
 pub use import_admission::{
     CrdtImportLimits, DEFAULT_MAX_IMPORT_BYTES, DEFAULT_MAX_IMPORT_OPS, ImportAdmission,

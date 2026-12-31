@@ -25,6 +25,9 @@ pub struct StampedRow {
     pub data: Vec<u8>,
     pub valid_from_ms: i64,
     pub valid_until_ms: i64,
+    /// Optional Loro CRDT snapshot/update bytes for this row or collection.
+    /// Omitted from the wire map when empty for full backwards compatibility.
+    pub crdt_bytes: Vec<u8>,
 }
 
 /// The MessagePack marker of a signed 64-bit integer.
@@ -35,13 +38,18 @@ const INT64: u8 = 0xd3;
 pub fn encode_stamped_document_rows(rows: &[StampedRow]) -> Vec<u8> {
     let data_size: usize = rows
         .iter()
-        .map(|row| row.id.len() + row.data.len() + 64)
+        .map(|row| row.id.len() + row.data.len() + row.crdt_bytes.len() + 80)
         .sum();
     let mut buf = Vec::with_capacity(data_size + 8);
     msgpack_write_array_header(&mut buf, rows.len());
     for row in rows {
-        // A fixmap with four entries.
-        buf.push(0x84);
+        if row.crdt_bytes.is_empty() {
+            // A fixmap with four entries.
+            buf.push(0x84);
+        } else {
+            // A fixmap with five entries.
+            buf.push(0x85);
+        }
         write_str(&mut buf, "id");
         write_str(&mut buf, &row.id);
         write_str(&mut buf, "data");
@@ -52,8 +60,46 @@ pub fn encode_stamped_document_rows(rows: &[StampedRow]) -> Vec<u8> {
         write_str(&mut buf, "valid_until_ms");
         buf.push(INT64);
         buf.extend_from_slice(&row.valid_until_ms.to_be_bytes());
+        if !row.crdt_bytes.is_empty() {
+            write_str(&mut buf, "crdt_bytes");
+            write_bin(&mut buf, &row.crdt_bytes);
+        }
     }
     buf
+}
+
+fn write_bin(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = bytes.len();
+    if let Ok(len) = u8::try_from(len) {
+        buf.push(0xc4);
+        buf.push(len);
+    } else if let Ok(len) = u16::try_from(len) {
+        buf.push(0xc5);
+        buf.extend_from_slice(&len.to_be_bytes());
+    } else {
+        buf.push(0xc6);
+        buf.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    buf.extend_from_slice(bytes);
+}
+
+fn read_bin(bytes: &[u8], pos: usize) -> Option<Vec<u8>> {
+    let tag = *bytes.get(pos)?;
+    let (start, len) = match tag {
+        0xc4 => (pos + 2, usize::from(*bytes.get(pos + 1)?)),
+        0xc5 => {
+            let b: [u8; 2] = bytes.get(pos + 1..pos + 3)?.try_into().ok()?;
+            (pos + 3, usize::from(u16::from_be_bytes(b)))
+        }
+        0xc6 => {
+            let b: [u8; 4] = bytes.get(pos + 1..pos + 5)?.try_into().ok()?;
+            (pos + 5, u32::from_be_bytes(b) as usize)
+        }
+        _ => return None,
+    };
+    bytes
+        .get(start..start.checked_add(len)?)
+        .map(<[u8]>::to_vec)
 }
 
 /// Split a stamped snapshot payload into its rows. Zero or more envelope
@@ -91,11 +137,15 @@ pub fn scan_stamped_rows(bytes: &[u8]) -> crate::Result<Vec<StampedRow>> {
                     .and_then(|(start, _)| read_i64(row, start))
                     .ok_or_else(|| shape_error(at, "an envelope with no integer valid bound"))
             };
+            let crdt_bytes = extract_field(row, 0, "crdt_bytes")
+                .and_then(|(start, _)| read_bin(row, start))
+                .unwrap_or_default();
             rows.push(StampedRow {
                 id: id.to_owned(),
                 data: data.to_vec(),
                 valid_from_ms: bound("valid_from_ms")?,
                 valid_until_ms: bound("valid_until_ms")?,
+                crdt_bytes,
             });
             at = end;
         }

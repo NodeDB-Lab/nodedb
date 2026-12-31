@@ -203,6 +203,10 @@ pub struct RowPushMsg {
     /// Per-collection monotonic sequence, for ordering diagnostics.
     #[serde(default)]
     pub sequence: u64,
+    /// Optional Loro CRDT update bytes for this row write, when Origin holds
+    /// Loro history for the collection. Empty for SQL-only / non-CRDT writes.
+    #[serde(default)]
+    pub crdt_bytes: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -268,6 +272,7 @@ mod tests {
             lsn: 7,
             peer_id: 1,
             sequence: 3,
+            crdt_bytes: Vec::new(),
         };
         let frame = SyncFrame::new_msgpack(SyncMessageType::RowPush, &msg).unwrap();
         let decoded: RowPushMsg = SyncFrame::from_bytes(&frame.to_bytes())
@@ -275,5 +280,29 @@ mod tests {
             .decode_body()
             .unwrap();
         assert_eq!((decoded.valid_from_ms, decoded.valid_until_ms), (100, 200));
+        assert!(decoded.crdt_bytes.is_empty());
+    }
+
+    #[test]
+    fn row_push_roundtrips_crdt_bytes() {
+        let ops = vec![0x6c, 0x6f, 0x72, 0x6f, 1, 2, 3];
+        let msg = RowPushMsg {
+            collection: "docs".into(),
+            document_id: "d1".into(),
+            payload: vec![0x80],
+            op: RowOp::Upsert,
+            valid_from_ms: 100,
+            valid_until_ms: 200,
+            lsn: 7,
+            peer_id: 1,
+            sequence: 3,
+            crdt_bytes: ops.clone(),
+        };
+        let frame = SyncFrame::new_msgpack(SyncMessageType::RowPush, &msg).unwrap();
+        let decoded: RowPushMsg = SyncFrame::from_bytes(&frame.to_bytes())
+            .unwrap()
+            .decode_body()
+            .unwrap();
+        assert_eq!(decoded.crdt_bytes, ops);
     }
 }

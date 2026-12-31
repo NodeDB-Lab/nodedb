@@ -102,7 +102,7 @@ impl CoreLoop {
         // the merged row back and encode it while the borrow is live, carrying
         // the materialized bytes out.
         let mut imported_authoritative = false;
-        let (materialized, staged) = {
+        let (materialized, staged, crdt_bytes) = {
             let engine = match self.get_crdt_engine(task.request.database_id, tenant_id) {
                 Ok(e) => e,
                 Err(e) => {
@@ -110,6 +110,7 @@ impl CoreLoop {
                     return self.response_error(task, ErrorCode::from(e));
                 }
             };
+            let before_vv = engine.oplog_vv(collection);
             // Staged: the state this apply displaces is kept until the merged
             // row has landed in the sparse store, so a projection that fails
             // puts it back and the CRDT state never runs ahead of it.
@@ -128,6 +129,7 @@ impl CoreLoop {
                 },
                 &crs,
             );
+            let mut crdt_bytes = Vec::new();
             let materialized = match outcome {
                 // Loro names every operation by `(peer, counter)` and trims
                 // the ones the document already holds. A re-delivered delta
@@ -138,6 +140,11 @@ impl CoreLoop {
                 } => Ok(None),
                 ValidatedApplyOutcome::Clean { .. } => {
                     imported_authoritative = true;
+                    crdt_bytes = engine.export_updates_from_bounded(
+                        collection,
+                        before_vv.as_ref(),
+                        nodedb_crdt::state::DEFAULT_MAX_DELTA_BYTES,
+                    );
                     Self::encode_merged_row(engine, collection, document_id)
                         .map(Some)
                         .map_err(|error| LocalRefusal::Unprojected { error })
@@ -179,27 +186,32 @@ impl CoreLoop {
                     })
                 }
             };
-            (materialized, staged)
+            (materialized, staged, crdt_bytes)
         };
         // Engine borrow dropped here. Project the merged row: a present row
         // as a put, a row the import deleted as a delete. A row that does
         // not encode or a projection that does not land undoes the staged
         // install, so nothing was applied.
         let materialized = match materialized {
-            Ok(Some(merged)) => self
-                .project_merged_row(
-                    task,
-                    &MergedProjection {
-                        tid: tenant_id.as_u64(),
-                        collection,
-                        document_id,
-                        surrogate,
-                        valid_time,
-                    },
-                    &merged,
-                )
-                .map(|()| Some(merged))
-                .map_err(|error| LocalRefusal::Unprojected { error }),
+            Ok(Some(merged)) => {
+                self.events.pending_crdt_bytes = crdt_bytes;
+                let res = self
+                    .project_merged_row(
+                        task,
+                        &MergedProjection {
+                            tid: tenant_id.as_u64(),
+                            collection,
+                            document_id,
+                            surrogate,
+                            valid_time,
+                        },
+                        &merged,
+                    )
+                    .map(|()| Some(merged))
+                    .map_err(|error| LocalRefusal::Unprojected { error });
+                self.events.pending_crdt_bytes.clear();
+                res
+            }
             other => other,
         };
         if let Some(staged) = staged {

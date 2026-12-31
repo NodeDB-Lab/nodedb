@@ -190,6 +190,7 @@ pub(super) fn parse_kv_put_family(
             user_id: None,
             statement_digest: None,
             commit_hlc,
+            crdt_bytes: Vec::new(),
         });
     }
 
@@ -221,6 +222,7 @@ pub(super) fn parse_kv_put_family(
             user_id: None,
             statement_digest: None,
             commit_hlc,
+            crdt_bytes: Vec::new(),
         });
     }
 
@@ -250,6 +252,7 @@ pub(super) fn parse_kv_put_family(
             statement_digest: None,
             commit_hlc,
             image_fault: None,
+            crdt_bytes: Vec::new(),
         });
     }
     None

@@ -93,5 +93,6 @@ pub fn write_event_in(
         statement_digest: None,
         commit_hlc: Some(test_commit_hlc()),
         image_fault: None,
+        crdt_bytes: Vec::new(),
     }
 }

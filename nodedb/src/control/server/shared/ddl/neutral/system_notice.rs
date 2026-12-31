@@ -62,6 +62,7 @@ impl SystemNotice<'_> {
             tenant_id: self.tenant_id,
             peer_id: self.state.node_id,
             sequence: 0,
+            crdt_bytes: Vec::new(),
         };
         self.state.crdt_sync_delivery.enqueue(delta);
     }

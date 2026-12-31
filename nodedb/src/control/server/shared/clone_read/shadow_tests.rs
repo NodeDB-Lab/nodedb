@@ -141,6 +141,7 @@ fn kv_envelopes_shadow_by_id_not_by_a_body_key() {
         data: msgpack_scan::build_str_map(body),
         valid_from_ms: i64::MIN,
         valid_until_ms: i64::MAX,
+        crdt_bytes: Vec::new(),
     };
     let plan = kv_scan(true);
     let shape = plain_row_scan(&plan).expect("an envelope scan is a row scan");

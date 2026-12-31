@@ -9,6 +9,7 @@ fn stamp(identity: &str) -> RowStamp {
         identity: RowIdentity::from_user_key(identity),
         valid_from_ms: 100,
         valid_until_ms: 200,
+        crdt_bytes: Vec::new(),
     }
 }
 
