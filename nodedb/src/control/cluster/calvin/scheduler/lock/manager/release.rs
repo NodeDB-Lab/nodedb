@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::control::cluster::calvin::scheduler::lock::lock_entry::LockMode;
 use crate::control::cluster::calvin::scheduler::lock::lock_key::{LockKey, TxnId};
 
 use super::types::LockManager;
@@ -61,12 +62,25 @@ impl LockManager {
     /// request: it moves into `held_locks` and joins `newly_promoted`.
     pub(super) fn promote_waiters(&mut self, key: &LockKey, newly_promoted: &mut BTreeSet<TxnId>) {
         let mut granted: Vec<TxnId> = Vec::new();
+        let mut evicted_reservations: Vec<TxnId> = Vec::new();
         let Some(entry) = self.table.get_mut(key) else {
             return;
         };
         while let Some(&(next, mode)) = entry.waiters.front() {
             if !entry.holders.is_empty() && !entry.mode.compatible(mode) {
-                break;
+                // Never let uncommitted `Shared` reservations stall a committed
+                // transaction at the front of the FIFO queue (#781).
+                if !next.is_reservation()
+                    && entry
+                        .holders
+                        .iter()
+                        .all(|(h, held)| h.is_reservation() && *held == LockMode::Shared)
+                {
+                    evicted_reservations.extend(entry.holders.drain(..).map(|(h, _)| h));
+                    entry.mode = LockMode::Shared;
+                } else {
+                    break;
+                }
             }
             entry.waiters.pop_front();
             entry.hold(next, mode);
@@ -74,6 +88,26 @@ impl LockManager {
         }
         if entry.holders.is_empty() && entry.waiters.is_empty() {
             self.table.remove(key);
+        }
+
+        for holder in evicted_reservations {
+            if let Some(held) = self.held_locks.get_mut(&holder) {
+                held.remove(key);
+                if held.is_empty() {
+                    self.held_locks.remove(&holder);
+                }
+            }
+            if let Some(requested) = self
+                .pending_keys
+                .get(&holder)
+                .and_then(|request| request.get(key))
+                && let Some(entry) = self.table.get_mut(key)
+            {
+                entry
+                    .waiters
+                    .push_back((holder, LockMode::Shared.merge(*requested)));
+                self.waiting.entry(holder).or_default().insert(key.clone());
+            }
         }
 
         for next in granted {

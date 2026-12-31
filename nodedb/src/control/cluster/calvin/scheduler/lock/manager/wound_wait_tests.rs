@@ -126,10 +126,10 @@ fn older_intent_writer_wounds_a_collection_reservation() {
 }
 
 #[test]
-fn younger_writer_waits() {
+fn committed_writer_wounds_older_uncommitted_reservation() {
     let mut lm = LockManager::new();
     let r = reservation(1, 1);
-    let writer = txn(2, 0); // younger than the reservation
+    let writer = txn(2, 0); // younger commit epoch than reservation mint epoch
 
     assert_eq!(
         lm.acquire_shared(r, key("k")).outcome,
@@ -137,13 +137,15 @@ fn younger_writer_waits() {
     );
     assert_eq!(
         lm.acquire(writer, exclusive(&["k"])).outcome,
-        AcquireOutcome::Blocked
+        AcquireOutcome::Ready,
+        "committed txns never wait on uncommitted Shared reservations (#781)"
     );
 
     let entry = lm.table.get(&key("k")).unwrap();
-    assert!(entry.holds(r), "the shared holder still holds");
-    assert!(!entry.holds(writer));
-    assert!(entry.has_waiter(writer));
+    assert_eq!(entry.mode, LockMode::Exclusive);
+    assert_eq!(entry.holder_ids(), vec![writer]);
+    assert!(entry.waiters.is_empty());
+    lm.assert_consistent();
 }
 
 #[test]
@@ -197,8 +199,8 @@ fn multi_key_atomic_wound_takes_both() {
 #[test]
 fn multi_key_wait_takes_no_conflicting_key() {
     let mut lm = LockManager::new();
-    let s1 = reservation(1, 5); // younger than R
-    let s2 = reservation(0, 0); // older than R
+    let s1 = reservation(1, 5); // younger uncommitted reservation
+    let s2 = txn(0, 0); // committed shared holder (never wounded)
     let r = txn(1, 1);
 
     assert_eq!(
@@ -210,17 +212,19 @@ fn multi_key_wait_takes_no_conflicting_key() {
         AcquireOutcome::Ready
     );
 
-    // R is younger than the holder on k2, so it wounds nobody and waits on
-    // both keys behind their shared holders.
+    // k2 is held by a committed txn, so r blocks on k2 while wounding the
+    // uncommitted Shared reservation on k1 (#781).
     assert_eq!(
         lm.acquire(r, exclusive(&["k1", "k2"])).outcome,
         AcquireOutcome::Blocked
     );
-    for (k, holder) in [("k1", s1), ("k2", s2)] {
-        let entry = lm.table.get(&key(k)).unwrap();
-        assert_eq!(entry.holder_ids(), vec![holder]);
-        assert!(entry.has_waiter(r));
-    }
+    let k1 = lm.table.get(&key("k1")).unwrap();
+    assert_eq!(k1.holder_ids(), vec![r]);
+    assert!(k1.waiters.is_empty());
+    let k2 = lm.table.get(&key("k2")).unwrap();
+    assert_eq!(k2.holder_ids(), vec![s2]);
+    assert!(k2.has_waiter(r));
+    lm.assert_consistent();
 }
 
 #[test]

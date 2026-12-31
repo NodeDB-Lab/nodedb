@@ -101,16 +101,16 @@ fn reap_skips_self_upgraded_reservation() {
 fn reap_promotes_waiter() {
     let mut lm = LockManager::new();
     let r = resv(1, 0);
-    let writer = txn(5, 0);
+    // Younger reservation within the lease window (`>= 100`): waits behind `r`
+    // under reservation-vs-reservation wound-wait and survives the reap.
+    let waiter = resv(150, 0);
 
     assert_eq!(
         lm.acquire_shared(r, key("k")).outcome,
         AcquireOutcome::Ready
     );
-    // A younger writer waits behind the shared reservation (wound-wait
-    // younger-waits, since the writer's epoch is greater than r's).
     assert_eq!(
-        lm.acquire(writer, keyset(&["k"])).outcome,
+        lm.acquire(waiter, keyset(&["k"])).outcome,
         AcquireOutcome::Blocked
     );
     assert!(
@@ -119,20 +119,20 @@ fn reap_promotes_waiter() {
             .unwrap()
             .waiters
             .iter()
-            .any(|(w, _)| *w == writer)
+            .any(|(w, _)| *w == waiter)
     );
 
     let promoted = lm.reap_expired_shared(100);
     assert_eq!(
         promoted,
-        vec![writer],
-        "reaping the stuck reservation unblocks the younger writer"
+        vec![waiter],
+        "reaping the stuck reservation unblocks the younger waiter"
     );
 
     let entry = lm.table.get(&key("k")).unwrap();
     assert_eq!(entry.mode, LockMode::Exclusive);
     assert_eq!(entry.holders.len(), 1);
-    assert_eq!(entry.holder_ids()[0], writer);
+    assert_eq!(entry.holder_ids()[0], waiter);
 }
 
 #[test]

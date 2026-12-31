@@ -79,7 +79,17 @@ impl LockManager {
             Some(ConflictResolution::Block) => {
                 for ((key, mode), state) in request.iter().zip(&states) {
                     match state {
-                        KeyState::Conflict => self.enqueue(txn, key, *mode, &mut promoted),
+                        KeyState::Conflict => {
+                            // Even when another key blocks this committed txn,
+                            // still wound any uncommitted `Shared` reservation
+                            // on this key so releasing the blocker promotes it
+                            // without stalling behind the reservation (#781).
+                            if !txn.is_reservation() && self.can_wound_key(txn, key) {
+                                self.wound(txn, key, *mode);
+                            } else {
+                                self.enqueue(txn, key, *mode, &mut promoted);
+                            }
+                        }
                         KeyState::Free | KeyState::Held | KeyState::Join => {
                             self.grant(txn, key, *mode)
                         }
@@ -93,6 +103,57 @@ impl LockManager {
             outcome,
             promoted: promoted.into_iter().collect(),
         }
+    }
+
+    /// Hand off any uncommitted `Shared` reservation held by `reservation` to
+    /// committed `txn_id` (`!txn_id.is_reservation()`), then acquire `keys`
+    /// under `txn_id` so committed transactions always lock in sequencer
+    /// `(epoch, position)` order (#781).
+    pub fn promote_reservation_and_acquire(
+        &mut self,
+        txn_id: TxnId,
+        reservation: Option<TxnId>,
+        keys: BTreeMap<LockKey, LockMode>,
+    ) -> Acquisition {
+        let mut promoted: BTreeSet<TxnId> = BTreeSet::new();
+        if let Some(res_id) = reservation
+            && res_id != txn_id
+        {
+            let mut res_keys: BTreeSet<LockKey> =
+                self.held_locks.remove(&res_id).unwrap_or_default();
+            if let Some(pending) = self.pending_keys.remove(&res_id) {
+                res_keys.extend(pending.into_keys());
+            }
+            let waited = self.waiting.remove(&res_id).unwrap_or_default();
+            for key in &res_keys {
+                if let Some(entry) = self.table.get_mut(key) {
+                    let held_mode = entry.mode_of(res_id);
+                    entry.drop_holder(res_id);
+                    if waited.contains(key) {
+                        entry.waiters.retain(|(w, _)| *w != res_id);
+                    }
+                    if let Some(mode) = held_mode
+                        && entry.waiters.is_empty()
+                        && keys.contains_key(key)
+                    {
+                        entry.hold(txn_id, mode);
+                        self.held_locks
+                            .entry(txn_id)
+                            .or_default()
+                            .insert(key.clone());
+                    } else {
+                        self.promote_waiters(key, &mut promoted);
+                    }
+                }
+                self.wake_watchers(key);
+            }
+        }
+        let mut acq = self.acquire(txn_id, keys);
+        if !promoted.is_empty() {
+            promoted.extend(acq.promoted);
+            acq.promoted = promoted.into_iter().collect();
+        }
+        acq
     }
 
     /// Record `txn` as holder of every key of `request`.
