@@ -74,7 +74,7 @@ fn target_hash_matches_source_partition_hash_across_types_and_strict_schema() {
 
     for seed in [0u64, 1, 7] {
         let src_h = nodedb_query::partition_hash_seeded(&msgpack_src, &["k"], seed).expect("src_h");
-        for join_col in ["k_int", "s.k_flt", "k_str", "k_dec"] {
+        for join_col in ["k_int", "s.k_flt", "k_dec"] {
             let bucket =
                 target_join_route_key(key, &bt, Some(&schema), "_id", join_col, coll, false)
                     .expect("route key")
@@ -85,6 +85,19 @@ fn target_hash_matches_source_partition_hash_across_types_and_strict_schema() {
                 "seed={seed}, join_col={join_col} must match source partition_hash_seeded"
             );
         }
+        // Under #785, Text("5") is distinct from Integer(5) and matches Text("5").
+        let str_bucket =
+            target_join_route_key(key, &bt, Some(&schema), "_id", "k_str", coll, false)
+                .expect("route key")
+                .expect("non-null bucket");
+        let src_str_h = nodedb_query::partition_hash_seeded(
+            &msgpack_obj(vec![("k", Value::String("5".into()))]),
+            &["k"],
+            seed,
+        )
+        .expect("src_str_h");
+        assert_eq!(hash_target_route_key(&str_bucket, seed), src_str_h);
+        assert_ne!(hash_target_route_key(&str_bucket, seed), src_h);
     }
 
     // Schemaless identity_column injection for MERGE when body omits `_id`.

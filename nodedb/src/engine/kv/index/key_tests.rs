@@ -13,11 +13,11 @@ fn equal_bytes_share_a_key() {
     assert_ne!(kv_index_key(&text("\u{1}\u{2}")), key);
 }
 
-/// An integer, its numeric string, and the equal float share a key.
+/// An integer and the equal float share a key; numeric text is distinct.
 #[test]
 fn equal_numbers_share_a_key() {
     let key = kv_index_key(&Value::Integer(5));
-    assert_eq!(kv_index_key(&text("5")), key);
+    assert_ne!(kv_index_key(&text("5")), key);
     assert_eq!(kv_index_key(&Value::Float(5.0)), key);
     assert_eq!(kv_probe_key(&Value::Integer(5)), Some(key));
     assert_ne!(

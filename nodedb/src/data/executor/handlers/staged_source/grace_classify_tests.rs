@@ -235,7 +235,7 @@ fn update_from_join_fast_vs_forced_spill_parity_and_cursor_cleanup() {
         &mut core,
         coll,
         1,
-        vec![("k", Value::String("1".into())), ("v", Value::Integer(10))],
+        vec![("k", Value::Float(1.0)), ("v", Value::Integer(10))],
     );
     seed_base(
         &mut core,
@@ -264,7 +264,7 @@ fn update_from_join_fast_vs_forced_spill_parity_and_cursor_cleanup() {
             ("pad", Value::String(pad.clone())),
         ]),
         row_bytes(vec![
-            ("sk", Value::String("2".into())),
+            ("sk", Value::Float(2.0)),
             ("sv", Value::Integer(202)),
             ("pad", Value::String(pad.clone())),
         ]),
@@ -366,7 +366,7 @@ fn merge_fast_vs_forced_spill_parity_and_stage_direct() {
     let pad = "m".repeat(16 * 1024);
     let src_rows = vec![
         row_bytes(vec![
-            ("sk", Value::String("1".into())),
+            ("sk", Value::Float(1.0)),
             ("sv", Value::Integer(100)),
             ("act", Value::String("upd".into())),
             ("pad", Value::String(pad.clone())),
@@ -564,7 +564,7 @@ fn grace_repartition_and_max_depth_and_duplicate_key_parity() {
     assert_eq!(err, Some(ErrorCode::ResourcesExhausted));
     assert!(!source_spill_dir(&core.data_dir, core.core_id, TxnId::new(21), 1).exists());
 
-    // Cross-type duplicate keys (`5` and `'5'`) fail identically on fast path & spill path even on empty target.
+    // Cross-type duplicate keys (`5` and `5.0`) fail identically on fast path & spill path even on empty target.
     let dup_pad = "d".repeat(20 * 1024);
     let dups = vec![
         row_bytes(vec![
@@ -573,7 +573,7 @@ fn grace_repartition_and_max_depth_and_duplicate_key_parity() {
             ("pad", Value::String(dup_pad.clone())),
         ]),
         row_bytes(vec![
-            ("sk", Value::String("5".into())),
+            ("sk", Value::Float(5.0)),
             ("sv", Value::Integer(2)),
             ("pad", Value::String(dup_pad.clone())),
         ]),
