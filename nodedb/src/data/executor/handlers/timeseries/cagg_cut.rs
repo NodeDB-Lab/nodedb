@@ -87,12 +87,25 @@ impl CoreLoop {
         cut: &RefreshCut,
         now_ms: i64,
     ) -> crate::Result<()> {
-        let (db, tid) = (database_id.as_u64(), tenant_id.as_u64());
         self.ensure_ts_registry(tenant_id, database_id, root)?;
-        self.load_cagg_images(db, tid, root);
+        self.load_cagg_images(database_id.as_u64(), tenant_id.as_u64(), root);
         // Every row of every record before the cut lands in a partition, and
         // no row after it can: nothing else of the group is in flight.
         self.flush_ts_collection(tenant_id, database_id, root, now_ms)?;
+        self.finish_cagg_refresh_cut(database_id, tenant_id, root, cut, now_ms)
+    }
+
+    /// Post-flush half of `apply_cagg_refresh_cut`: record the cut, advance
+    /// the rewrite ordinal, and persist the aggregate image.
+    pub(super) fn finish_cagg_refresh_cut(
+        &mut self,
+        database_id: DatabaseId,
+        tenant_id: TenantId,
+        root: &str,
+        cut: &RefreshCut,
+        now_ms: i64,
+    ) -> crate::Result<()> {
+        let (db, tid) = (database_id.as_u64(), tenant_id.as_u64());
         let live = self.ts_live_partitions(database_id, tenant_id, root);
         let outcome = self.continuous_agg_mgr.apply_cut(db, tid, root, cut, &live);
         tracing::debug!(
@@ -121,6 +134,61 @@ impl CoreLoop {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Intercept a `TimeseriesOp::RefreshAggregate` cut whose memtable spans
+    /// enough buckets to offload onto `ts_flush_worker`, fencing only its own
+    /// collection so unrelated collections keep executing uninterrupted (#790).
+    pub(in crate::data::executor) fn hold_cagg_refresh_cut(
+        &mut self,
+        task: ExecutionTask,
+    ) -> Option<ExecutionTask> {
+        if let Some(coll) = ts_op_collection(task.plan()) {
+            let key = (
+                task.request.database_id,
+                task.request.tenant_id,
+                coll.to_owned(),
+            );
+            if self.ts_replay.flush_worker.is_fenced(&key) {
+                self.ts_replay.flush_worker.push_fenced(&key, task);
+                return None;
+            }
+        }
+        let (root, cut) = match task.plan() {
+            PhysicalPlan::Timeseries(
+                nodedb_physical::physical_plan::TimeseriesOp::RefreshAggregate { collection, cut },
+            ) => (collection.as_str().to_owned(), cut.clone()),
+            _ => return Some(task),
+        };
+        let (db, tid) = (task.request.database_id, task.request.tenant_id);
+        let key = (db, tid, root.clone());
+        let now_ms = self.ingest_now_ms();
+        if let Err(e) = self.ensure_ts_registry(tid, db, &root) {
+            let resp = self.response_error(&task, e);
+            self.complete_run(task, false, resp);
+            return None;
+        }
+        self.load_cagg_images(db.as_u64(), tid.as_u64(), &root);
+        match self.try_offload_ts_flush(tid, db, &root, now_ms) {
+            Ok(true) => {
+                self.ts_replay.flush_worker.park_cut(
+                    key,
+                    crate::data::executor::core_loop::ts_flush_worker::PendingTsCaggCut {
+                        task,
+                        root,
+                        cut,
+                        now_ms,
+                    },
+                );
+                None
+            }
+            Ok(false) => Some(task),
+            Err(e) => {
+                let resp = self.response_error(&task, e);
+                self.complete_run(task, false, resp);
+                None
+            }
+        }
     }
 
     /// Hold a refresh wait until its cut is fully folded. Returns the task
@@ -254,6 +322,25 @@ impl CoreLoop {
                 "failed to send a REFRESH CONTINUOUS AGGREGATE answer: response queue full"
             );
         }
+    }
+}
+
+fn ts_op_collection(plan: &PhysicalPlan) -> Option<&str> {
+    fn inner_collection(op: &nodedb_physical::physical_plan::TimeseriesOp) -> Option<&str> {
+        use nodedb_physical::physical_plan::TimeseriesOp;
+        match op {
+            TimeseriesOp::Scan { collection, .. }
+            | TimeseriesOp::Ingest { collection, .. }
+            | TimeseriesOp::Truncate { collection, .. }
+            | TimeseriesOp::RefreshAggregate { collection, .. }
+            | TimeseriesOp::Partitions { collection, .. }
+            | TimeseriesOp::ReadAggregate { collection, .. } => Some(collection.as_str()),
+            TimeseriesOp::ResolveIngest(inner) => inner_collection(&inner.ingest),
+        }
+    }
+    match plan {
+        PhysicalPlan::Timeseries(op) => inner_collection(op),
+        _ => None,
     }
 }
 

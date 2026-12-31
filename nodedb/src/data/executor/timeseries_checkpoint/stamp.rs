@@ -97,16 +97,25 @@ fn stamp_error(path: &Path, action: &str, detail: &dyn std::fmt::Display) -> cra
     }
 }
 
+/// Encode `stamp` with its leading format-version byte.
+pub(in crate::data::executor) fn encode_ts_stamp(
+    dir: &Path,
+    stamp: &TsReplayStamp,
+) -> crate::Result<Vec<u8>> {
+    let mut bytes = vec![TS_STAMP_FORMAT_VERSION];
+    let body = zerompk::to_msgpack_vec(stamp)
+        .map_err(|e| stamp_error(&dir.join(TS_STAMP_FILE), "encode", &e))?;
+    bytes.extend_from_slice(&body);
+    Ok(bytes)
+}
+
 /// Write `stamp` into `dir` durably: data fsynced before the rename, `dir`
 /// fsynced after it.
 pub(in crate::data::executor) fn write_ts_stamp(
     dir: &Path,
     stamp: &TsReplayStamp,
 ) -> crate::Result<()> {
-    let mut bytes = vec![TS_STAMP_FORMAT_VERSION];
-    let body = zerompk::to_msgpack_vec(stamp)
-        .map_err(|e| stamp_error(&dir.join(TS_STAMP_FILE), "encode", &e))?;
-    bytes.extend_from_slice(&body);
+    let bytes = encode_ts_stamp(dir, stamp)?;
     nodedb_wal::segment::atomic_write_fsync(dir, TS_STAMP_FILE, &bytes)
         .map_err(|e| stamp_error(&dir.join(TS_STAMP_FILE), "write", &e))
 }

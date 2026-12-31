@@ -63,6 +63,7 @@ impl CoreLoop {
         // A refresh wait waits for its cut to fold.
         if let Some(task) = self.hold_fenced(qt.task)
             && let Some(task) = self.hold_plain_reindex(task)
+            && let Some(task) = self.hold_cagg_refresh_cut(task)
             && let Some(task) = self.hold_cagg_refresh_await(task)
             && let Some(task) = self.hold_cagg_read(task)
         {
@@ -134,6 +135,7 @@ impl CoreLoop {
         if !self.has_install_fence() {
             self.poll_build_completions();
             self.poll_pending_reindex();
+            self.poll_ts_flush_completions();
         }
         self.answer_reindex_waiters();
         // A held refresh wait or aggregate read folds its own backlog here,

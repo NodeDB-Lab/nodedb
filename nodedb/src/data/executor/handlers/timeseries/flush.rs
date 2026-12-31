@@ -93,6 +93,9 @@ impl CoreLoop {
         how: TsFlushStamp,
     ) -> crate::Result<()> {
         let key = (database_id, tid, collection.to_string());
+        // Install any in-flight offloaded flush of this collection first so
+        // its rows leave the memtable before a synchronous flush runs (#790).
+        self.drain_pending_ts_flush(&key)?;
         let segment_dir = super::paths::ts_collection_dir(
             &self.data_dir,
             database_id.as_u64(),

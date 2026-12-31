@@ -41,4 +41,4 @@ pub use error::SegmentError;
 pub use file_names::{column_file_name, symbol_file_name};
 pub use mmap::{ColumnMmap, observability};
 pub use reader::ColumnarSegmentReader;
-pub use writer::{ColumnarSegmentWriter, write_partition_meta};
+pub use writer::{ColumnarSegmentWriter, StagedPartitionOptions, write_partition_meta};
