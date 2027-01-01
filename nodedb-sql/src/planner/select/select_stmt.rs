@@ -363,12 +363,12 @@ pub(super) fn plan_select(
 
     // 8c. Subqueries join around the scan, and WHERE's drop rows. A window
     // reads only the rows WHERE keeps, so it evaluates over the join's rows.
-    // An evaluated entry projects there too: the join keys each field
-    // `<table>.<column>`, and the tail names the fields that way. DISTINCT
+    // An evaluated entry, and a column beside a star, project there too: the
+    // join keys each field `<table>.<column>`, as the tail does. DISTINCT
     // reads the projected rows, so it removes duplicates in that tail.
     if joined
         && (!window_functions.is_empty()
-            || crate::planner::cp_projection::holds_evaluated_entry(&projection)
+            || crate::planner::cp_projection::reads_merged_rows(&projection)
             || matches!(distinct, SelectDistinct::All))
     {
         let (plan, scope) = super::joined_windows::plan_windows_over_joined_rows(

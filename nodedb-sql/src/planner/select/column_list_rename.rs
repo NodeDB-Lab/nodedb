@@ -7,21 +7,33 @@ use crate::error::{Result, SqlError};
 use crate::types::*;
 
 use super::derived_output::{is_star, output_name, rekey_join_output, tail};
+use super::derived_star;
 
 /// The rows of the body of relation `name`, keyed by its output names once
 /// the alias column list `declared` renames them by position.
 ///
-/// `output` holds the columns the body's rows carry, in order. An empty list
-/// renames nothing.
+/// `output` holds the columns the body's rows carry, in order, and `open` says
+/// that the rows can hold more. With no list, a body that selects a star takes
+/// its own output names, as [`derived_star::own_names`] decides.
 pub(crate) fn body_under_column_list(
     body: SqlPlan,
     name: &str,
     output: &[ColumnInfo],
+    open: bool,
     declared: &[String],
 ) -> Result<SqlPlan> {
-    if declared.is_empty() {
-        return Ok(rekey_join_output(body));
-    }
+    let own_names;
+    let declared = if declared.is_empty() {
+        match derived_star::own_names(&body, output, open) {
+            Some(names) => {
+                own_names = names;
+                own_names.as_slice()
+            }
+            None => return Ok(rekey_join_output(body)),
+        }
+    } else {
+        declared
+    };
     if output.is_empty() {
         return Err(SqlError::Unsupported {
             detail: format!(
@@ -69,16 +81,21 @@ pub(crate) fn body_under_column_list(
             ),
         });
     }
-    let emitted = emitted_names(&body)
-        .filter(|emitted| emitted.len() == output.len())
-        .unwrap_or_else(|| output.iter().map(|column| column.name.clone()).collect());
-    let projection = emitted
+    let body = super::side_star_body(&body).unwrap_or(body);
+    let sources: Vec<SqlExpr> = match emitted_names(&body) {
+        Some(emitted) if emitted.len() == output.len() => emitted
+            .into_iter()
+            .map(|name| SqlExpr::Column { table: None, name })
+            .collect(),
+        _ => output
+            .iter()
+            .map(|column| derived_star::source_of(&body, &column.name))
+            .collect(),
+    };
+    let projection = sources
         .into_iter()
         .zip(names)
-        .map(|(name, alias)| Projection::Computed {
-            expr: SqlExpr::Column { table: None, name },
-            alias,
-        })
+        .map(|(expr, alias)| Projection::Computed { expr, alias })
         .collect();
     Ok(tail(body, projection))
 }
@@ -338,13 +355,28 @@ fn has_colliding_computed_alias(projection: &[Projection]) -> bool {
 /// for a body with no SELECT list of its own, or with a star in it.
 ///
 /// An unaliased expression is keyed by its text over the relation, `n + 1`,
-/// while the output column is named by its text as written, `x.n + 1`.
-fn emitted_names(body: &SqlPlan) -> Option<Vec<String>> {
+/// while the output column is named by its text as written, `x.n + 1`. An
+/// aggregate is keyed the same way: `max(n)` for `max(x.n)`.
+pub(super) fn emitted_names(body: &SqlPlan) -> Option<Vec<String>> {
     match body {
         SqlPlan::Cte(CtePlan { outer, .. }) => return emitted_names(outer),
         SqlPlan::Subquery {
             input, projection, ..
         } if projection.is_empty() => return emitted_names(input),
+        SqlPlan::Aggregate {
+            group_by,
+            group_by_aliases,
+            output_order,
+            aggregates,
+            ..
+        } => {
+            return crate::planner::agg_naming::aggregate_row_columns(
+                group_by,
+                group_by_aliases,
+                aggregates,
+                output_order,
+            );
+        }
         _ => {}
     }
     let mut body = body.clone();
@@ -360,6 +392,7 @@ fn emitted_names(body: &SqlPlan) -> Option<Vec<String>> {
 
 /// `item` emitted as `name`. `None` for an item that is no single column.
 fn renamed_item(item: &Projection, name: &str) -> Option<Projection> {
+    output_name(item)?;
     let expr = match item {
         Projection::Column(column) => match column.rsplit_once('.') {
             Some((table, column)) => SqlExpr::Column {

@@ -48,6 +48,30 @@ fn a_star_over_an_open_outer_side_lists_the_inner_columns() {
     }
 }
 
+/// A LATERAL plan evaluates no entry beside a star, so the tail does. The
+/// mutation that turns this red: the join keeps the list it is given.
+#[test]
+fn an_evaluated_entry_beside_a_star_takes_a_tail() {
+    const NARROW_HASH: &str =
+        "LATERAL (SELECT o.amount, o.id FROM orders o WHERE o.user_id = u.id) x";
+    for lateral in [LOOP, TOP_K, HASH, NARROW_HASH] {
+        let sql = format!("SELECT x.*, u.id + 1 AS w FROM users u, {lateral}");
+        let plan = plan_select_sql(&sql);
+        assert_eq!(tail_list(&plan).last().unwrap(), "w", "{sql}");
+        let SqlPlan::Subquery { input, .. } = &plan else {
+            panic!("{sql}: expected a tail, got {plan:?}");
+        };
+        if let SqlPlan::Join { projection, .. } = input.as_ref() {
+            assert!(
+                projection
+                    .iter()
+                    .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_))),
+                "{sql}: {projection:?}"
+            );
+        }
+    }
+}
+
 /// An inner `SELECT *` exposes every stored field, so the star stays.
 #[test]
 fn an_inner_star_keeps_the_outer_star() {

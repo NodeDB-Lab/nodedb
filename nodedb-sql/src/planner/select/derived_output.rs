@@ -143,8 +143,12 @@ fn rekey_branch(branch: SqlPlan) -> SqlPlan {
     }
 }
 
-/// The bare name `item` emits. `None` for a star.
+/// The bare name `item` emits. `None` for a star, also for the star of one
+/// side that [`side_star_body`] renamed.
 pub(super) fn output_name(item: &Projection) -> Option<&str> {
+    if renamed_side(item).is_some() {
+        return None;
+    }
     match item {
         Projection::Column(qualified) => Some(
             qualified
@@ -232,10 +236,9 @@ fn bare_side_star(side: &str) -> Projection {
     }
 }
 
-/// `projection` with each star [`side_star_body`] renamed written back as
-/// the star it stands for, for a reader that expands stars.
-pub fn with_side_stars(projection: &[Projection]) -> std::borrow::Cow<'_, [Projection]> {
-    let side_of = |item: &Projection| match item {
+/// The side whose star `item` is, when `item` is a [`bare_side_star`].
+fn renamed_side(item: &Projection) -> Option<&str> {
+    match item {
         Projection::Computed {
             expr:
                 SqlExpr::Column {
@@ -243,15 +246,25 @@ pub fn with_side_stars(projection: &[Projection]) -> std::borrow::Cow<'_, [Proje
                     name,
                 },
             alias,
-        } if name == "*" && alias == "*" => Some(side.clone()),
+        } if name == "*" && alias == "*" => Some(side),
         _ => None,
-    };
-    if !projection.iter().any(|item| side_of(item).is_some()) {
+    }
+}
+
+/// `projection` with each star [`side_star_body`] renamed written back as
+/// the star it stands for, for a reader that expands stars.
+pub fn with_side_stars(projection: &[Projection]) -> std::borrow::Cow<'_, [Projection]> {
+    if !projection.iter().any(|item| renamed_side(item).is_some()) {
         return std::borrow::Cow::Borrowed(projection);
     }
     projection
         .iter()
-        .map(|item| side_of(item).map_or_else(|| item.clone(), Projection::QualifiedStar))
+        .map(|item| {
+            renamed_side(item).map_or_else(
+                || item.clone(),
+                |side| Projection::QualifiedStar(side.to_string()),
+            )
+        })
         .collect()
 }
 

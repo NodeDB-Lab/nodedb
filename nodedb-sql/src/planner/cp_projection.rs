@@ -151,6 +151,18 @@ pub fn holds_evaluated_entry(projection: &[Projection]) -> bool {
     })
 }
 
+/// Whether `projection` reads a column by name over a join of one relation
+/// with its subqueries: an evaluated entry, or any column beside a star.
+///
+/// Without a star the join emits a column itself. Beside one it emits every
+/// merged field and no other, and a named column finds its value only under
+/// the key `qualifier.column`.
+pub fn reads_merged_rows(projection: &[Projection]) -> bool {
+    let is_star = |p: &Projection| matches!(p, Projection::Star | Projection::QualifiedStar(_));
+    holds_evaluated_entry(projection)
+        || projection.iter().any(is_star) && !projection.iter().all(is_star)
+}
+
 /// The projection a scan that emits only its evaluated columns runs beside a
 /// star.
 ///

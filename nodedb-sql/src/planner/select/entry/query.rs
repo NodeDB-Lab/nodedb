@@ -176,7 +176,7 @@ fn plan_query_at(
                 temporal,
             )?;
             // The outer query reads the body by its output names.
-            let body = body_under_column_list(cte_plan, &name, &star, &declared)?;
+            let body = body_under_column_list(cte_plan, &name, &star, info.open_schema, &declared)?;
             definitions.push((name.clone(), body));
             stars.push((name.clone(), rename_star_columns(star, &declared)));
             relations.push((name, rename_output_columns(info, &declared)));

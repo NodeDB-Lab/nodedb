@@ -15,6 +15,7 @@ mod constant_select;
 mod cte_catalog;
 mod derived_from;
 mod derived_output;
+mod derived_star;
 mod distinct_on_scan;
 mod entry;
 mod entry_ann;

@@ -257,8 +257,8 @@ pub(super) fn convert_cte(
     convert_one(&resolved, tenant_id, ctx)
 }
 
-/// `definitions` with each body that selects a star emitted under its output
-/// names. `None` when no definition selects a star.
+/// `definitions` with each star of one join side emitted under bare column
+/// names. `None` when no definition selects such a star.
 fn definitions_by_output_name(
     definitions: &[(String, SqlPlan)],
     tenant_id: TenantId,
@@ -266,7 +266,7 @@ fn definitions_by_output_name(
 ) -> crate::Result<Option<Vec<(String, SqlPlan)>>> {
     if !definitions
         .iter()
-        .any(|(_, body)| super::output_schema::named_rows::selects_star(body))
+        .any(|(_, body)| nodedb_sql::planner::select::side_star_body(body).is_some())
     {
         return Ok(None);
     }
@@ -395,10 +395,14 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
             | QueryOp::LateralTopK { .. }
             | QueryOp::LateralLoop { .. },
         ) => true,
-        // A tail that keeps every field passes its input's row keys through.
+        // A tail that keeps every field, or every field of a side (`t.*`),
+        // passes its input's row keys through.
         PhysicalPlan::Query(QueryOp::PostProcess {
             input, projection, ..
-        }) => projection.is_empty() && is_merged_doc_body(input),
+        }) => {
+            (projection.is_empty() || projection.iter().any(|name| name.ends_with(".*")))
+                && is_merged_doc_body(input)
+        }
         PhysicalPlan::Query(
             QueryOp::ProviderScan { .. }
             | QueryOp::SetOp { .. }

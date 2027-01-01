@@ -10,7 +10,7 @@
 //! place keeps the planner's HAVING rewrite and the physical spec builder from
 //! drifting into two different names for the same column.
 
-use crate::types::{AggregateExpr, SqlExpr};
+use crate::types::{AggOutputSlot, AggregateExpr, SqlExpr};
 
 /// The accumulator name for an aggregate, accounting for `DISTINCT`.
 pub fn aggregate_function_name(a: &AggregateExpr) -> String {
@@ -182,6 +182,31 @@ pub fn group_key_final_names(
         .map(|(row, (alias, renamed))| match (alias, renamed) {
             (Some(alias), true) => (*alias).to_string(),
             _ => row.clone(),
+        })
+        .collect()
+}
+
+/// The key each output column of a final aggregate row is under, in
+/// SELECT-list order. `None` for a plan that records no order.
+pub fn aggregate_row_columns(
+    group_by: &[SqlExpr],
+    group_by_aliases: &[Option<String>],
+    aggregates: &[AggregateExpr],
+    output_order: &[AggOutputSlot],
+) -> Option<Vec<String>> {
+    if output_order.is_empty() {
+        return None;
+    }
+    let row_names = group_key_row_names(group_by);
+    let aliases: Vec<&str> = aggregates.iter().map(|a| a.alias.as_str()).collect();
+    let final_names = group_key_final_names(&row_names, group_by_aliases, &aliases);
+    output_order
+        .iter()
+        .map(|slot| match slot {
+            AggOutputSlot::GroupKey(index) => final_names.get(*index).cloned(),
+            AggOutputSlot::Aggregate(index) => aliases
+                .get(*index)
+                .map(|alias| aggregate_final_name(alias, &row_names, &final_names)),
         })
         .collect()
 }

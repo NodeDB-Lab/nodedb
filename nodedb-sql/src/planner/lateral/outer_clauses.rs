@@ -25,7 +25,7 @@ use super::predicate_walk::{
 };
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
-use crate::planner::cp_projection::cp_entries_over_merged_rows;
+use crate::planner::cp_projection::{cp_entries_over_merged_rows, star_beside_evaluated};
 use crate::planner::join::distinct_on::{
     DistinctOn, SelectDistinct, plan_distinct_on, select_distinct,
 };
@@ -174,7 +174,8 @@ impl LateralClauses<'_> {
             .iter()
             .any(|p| matches!(p, Projection::Computed { .. }));
         let direct = match &body {
-            LateralBody::Join(_) => !renames_inner,
+            // A join evaluates no entry beside a star.
+            LateralBody::Join(_) => !renames_inner && !star_beside_evaluated(body.projection()),
             LateralBody::TopK(_) | LateralBody::Loop(_) => {
                 !names_output && !renames_inner && joined.is_empty()
             }

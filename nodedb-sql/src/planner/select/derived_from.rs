@@ -75,7 +75,13 @@ pub(in crate::planner::select) fn try_plan_derived_from(
         temporal,
     )?;
     // The outer query reads the body by its output names.
-    let body = body_under_column_list(inner_plan, &alias_name, &star, &declared)?;
+    let body = body_under_column_list(
+        inner_plan,
+        &alias_name,
+        &star,
+        relation.open_schema,
+        &declared,
+    )?;
     let derived_catalog = CteCatalog {
         inner: catalog,
         relations: vec![(

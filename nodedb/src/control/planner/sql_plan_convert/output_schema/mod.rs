@@ -6,7 +6,6 @@ pub mod columns;
 pub mod cte_types;
 pub mod join_types;
 mod lateral_star;
-pub mod named_rows;
 pub mod returning;
 pub mod set_op_columns;
 mod star_sides;
