@@ -710,6 +710,7 @@ mod sql_recursive_cte_join_links;
 mod sql_recursive_cte_select_list;
 mod sql_replace_empty_needle;
 mod sql_rls_predicate_parse;
+mod sql_scalar_chain_over_index;
 mod sql_schedules;
 mod sql_search_sort_distinct_limit;
 mod sql_search_subquery_composition;

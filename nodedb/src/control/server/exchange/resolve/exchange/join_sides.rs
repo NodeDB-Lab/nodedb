@@ -91,10 +91,11 @@ pub(in crate::control::server::exchange::resolve) fn merged_join_sides(
 
 /// Whether a join side is a derived relation that carries a name of its own.
 ///
-/// Such a side reads no collection and has an alias. The nested left side of
-/// a chain of joins reads no collection either when its first relation is
-/// embedded, as an array read is. It has no alias, and the outer query still
-/// reads its relations by their own qualifiers.
+/// Such a side reads no collection and has an alias. The nested side of a
+/// chain of joins reads no collection either when its first relation is
+/// embedded, as an array read or an index lookup is. The planner gives it no
+/// alias, and the outer query still reads its relations by their own
+/// qualifiers.
 pub(super) fn names_derived_side(collection: &str, alias: Option<&str>) -> bool {
     collection.is_empty() && alias.is_some_and(|alias| !alias.is_empty())
 }
