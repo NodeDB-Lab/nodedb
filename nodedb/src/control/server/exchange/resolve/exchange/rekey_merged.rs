@@ -22,33 +22,14 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use nodedb_physical::physical_plan::{GatheredSource, RenamedColumn};
-use nodedb_query::expr::COMPUTED_KEY_MARK;
+use nodedb_query::expr::relation_row_key;
 use nodedb_query::msgpack_scan;
 use nodedb_types::object_msgpack::{ObjectFormat, ObjectView};
 
+use crate::control::planner::row_keys::match_side_prefix;
+
 /// Sentinel owner marking a column seen on two or more distinct sides.
 const MULTI_OWNER: usize = usize::MAX;
-
-/// Match the longest side qualifier prefix in `sides` against `key`.
-///
-/// Using longest prefix instead of `split_once('.')` preserves field names
-/// that contain dots (e.g. `t.a.b` -> side `t`, column `a.b`) and nested
-/// qualifiers (e.g. `d.t.g` with side `d.t` -> side `d.t`, column `g`).
-fn match_side_prefix<'a>(key: &'a str, sides: &[String]) -> Option<(usize, &'a str)> {
-    let mut best: Option<(usize, usize, &'a str)> = None;
-    for (idx, side) in sides.iter().enumerate() {
-        if let Some(rest) = key.strip_prefix(side.as_str())
-            && let Some(column) = rest.strip_prefix('.')
-            && !column.is_empty()
-        {
-            let is_longer = best.is_none_or(|(_, best_len, _)| side.len() > best_len);
-            if is_longer {
-                best = Some((idx, side.len(), column));
-            }
-        }
-    }
-    best.map(|(idx, _, column)| (idx, column))
-}
 
 fn record_owners_from_row(
     row: &[u8],
@@ -113,7 +94,7 @@ fn rekey_row_with_owners(
             let shown = crate::control::planner::computed_row_key::computed_display_name(column);
             let multi = owners.get(shown.as_ref()).copied() == Some(MULTI_OWNER);
             let output = if multi {
-                let internal = format!("{COMPUTED_KEY_MARK}{idx}:{shown}");
+                let internal = relation_row_key(idx, &shown);
                 rekeyed_keys.insert((idx, internal.clone(), shown.into_owned(), true));
                 internal
             } else {
@@ -168,7 +149,7 @@ fn record_rekeyed_sources(
             let shown = crate::control::planner::computed_row_key::computed_display_name(column);
             let multi = owners.get(shown.as_ref()).copied() == Some(MULTI_OWNER);
             renamed.output = if multi {
-                format!("{COMPUTED_KEY_MARK}{idx}:{shown}")
+                relation_row_key(idx, &shown)
             } else {
                 shown.into_owned()
             };

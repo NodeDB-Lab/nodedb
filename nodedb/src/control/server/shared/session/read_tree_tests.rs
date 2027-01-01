@@ -97,6 +97,8 @@ fn embedded_join(left_bitmap: PhysicalPlan, right_bitmap: PhysicalPlan) -> Physi
         right_rls_filters: Vec::new(),
         left_scan_filters: Vec::new(),
         right_scan_filters: Vec::new(),
+        left_rows: Default::default(),
+        right_rows: Default::default(),
     })
 }
 

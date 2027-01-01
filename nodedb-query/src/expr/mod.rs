@@ -22,6 +22,7 @@ pub use math_domain::{MathDomain, MathDomainClass};
 pub use out_of_range::OutOfRange;
 pub use types::{
     BinaryOp, COMPUTED_KEY_MARK, CastType, ComputedColumn, GroupKeySpec, SqlExpr, WHOLE_ROW_COLUMN,
+    is_relation_row_key, relation_row_key,
 };
 
 #[cfg(test)]

@@ -9,9 +9,10 @@
 //! budget and fails loudly past it. The rows are then shaped by the same
 //! materialized SELECT shaper every protocol uses.
 
-use nodedb_physical::physical_plan::{QueryOp, QuerySource};
+use nodedb_physical::physical_plan::{QueryOp, QuerySource, SideRows};
 
 use crate::bridge::envelope::{PhysicalPlan, Response};
+use crate::control::planner::row_keys::{merged_join_sides, rekey_rows};
 use crate::control::server::exchange::{
     ReadRequester, ReadScope, Resolved, resolve_and_materialize,
 };
@@ -59,11 +60,13 @@ pub(crate) async fn read_query_rows(
             ),
         });
     };
+    let rows = match merged_join_sides(&source.plan) {
+        Some(sides) if source.rows == SideRows::Derived => rekey_rows(shaped.rows, &sides),
+        Some(_) | None => shaped.rows,
+    };
     let shaper = RowShaper::decode(&source.column_map)?;
     let crs = crate::control::crs_context::crs_context_for(ctx.state);
-    shaped
-        .rows
-        .into_iter()
+    rows.into_iter()
         .map(|row| {
             shaper.shape_value(
                 &nodedb_types::Value::Object(row.into_iter().collect()),

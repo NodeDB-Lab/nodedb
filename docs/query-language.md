@@ -1390,6 +1390,23 @@ SET TENANT = 'acme';
 SET TENANT = DEFAULT;
 ```
 
+### Row key probe
+
+A diagnostic for a query that returns an unexpected `NULL`. It compares the
+columns each step of a plan reads with the columns the step below it writes.
+
+| `SET nodedb.row_key_probe` | Effect |
+|---|---|
+| `'off'` | No comparison. The default |
+| `'log'` | One error line in the server log for each mismatch. The query runs |
+| `'refuse'` | The query ends with an internal error that names the step and the column |
+
+- `NODEDB_ROW_KEY_PROBE` takes the same values. It sets the mode for a session that sets none, and for statements that no session runs, such as a trigger body.
+- With `NODEDB_ROW_KEY_PROBE` on, the server also compares the rows of each nested query with the columns its plan states. That reads every key of those rows, so keep it for a diagnosis.
+- A report holds column names and never a value.
+- A read of a collection with undeclared fields gives no report, because its rows can hold any field.
+- The comparison of rows leaves out a nested query whose last step is a join. A join writes no key for a column with no value.
+
 ## Change Tracking
 
 ```sql

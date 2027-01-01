@@ -120,6 +120,8 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
             right_rls_filters,
             left_scan_filters,
             right_scan_filters,
+            left_rows,
+            right_rows,
         }) => {
             hash_join_arm::resolve_hash_join(
                 state,
@@ -145,6 +147,8 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
                     right_rls_filters,
                     left_scan_filters,
                     right_scan_filters,
+                    left_rows,
+                    right_rows,
                 },
             )
             .await

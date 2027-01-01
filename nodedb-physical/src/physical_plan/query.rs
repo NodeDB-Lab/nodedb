@@ -324,6 +324,12 @@ pub enum QueryOp {
         right_collection: QualifiedCollection,
         left_alias: Option<String>,
         right_alias: Option<String>,
+        /// What the rows of the left side are.
+        #[serde(default)]
+        left_rows: super::SideRows,
+        /// What the rows of the right side are.
+        #[serde(default)]
+        right_rows: super::SideRows,
         on: Vec<(String, String)>,
         join_type: String,
         limit: usize,

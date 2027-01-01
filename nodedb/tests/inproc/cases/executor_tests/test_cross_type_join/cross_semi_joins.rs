@@ -116,6 +116,8 @@ fn cross_join_uses_inline_right_scalar_aggregate_for_post_filter() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 
@@ -240,6 +242,8 @@ fn cross_join_uses_unaliased_scalar_aggregate_key_for_post_filter() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 
@@ -415,6 +419,8 @@ fn semi_join_uses_nested_scalar_subquery_result_as_inline_right() {
                 right_rls_filters: Vec::new(),
                 left_scan_filters: Vec::new(),
                 right_scan_filters: Vec::new(),
+                left_rows: Default::default(),
+                right_rows: Default::default(),
             }))),
             left_bitmap: None,
             right_bitmap: None,
@@ -422,6 +428,8 @@ fn semi_join_uses_nested_scalar_subquery_result_as_inline_right() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 

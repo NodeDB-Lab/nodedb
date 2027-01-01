@@ -191,6 +191,8 @@ fn try_spawn(
         // trust mode ignores it. Same value on every spawn (including a
         // restart against the same data directory).
         .env("NODEDB_SUPERUSER_PASSWORD", "nodedb")
+        // A plan that reads a column its input never writes fails the test.
+        .env("NODEDB_ROW_KEY_PROBE", "refuse")
         // `NODEDB_TEST_RUST_LOG` overrides the spawned server's `RUST_LOG`,
         // defaulting to `info`. Set it (e.g. `debug`) to see finer server
         // logs when a test needs them dumped via `NODEDB_TEST_DUMP_SERVER_LOG`.

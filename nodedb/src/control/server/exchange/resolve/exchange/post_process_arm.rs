@@ -11,6 +11,7 @@ use nodedb_types::Surrogate;
 
 use super::super::array_read_rows::is_cluster_array_read;
 
+use crate::control::planner::row_keys::StatedKeys;
 use crate::control::server::exchange::gather::{gather_all_vshards, stream_to_response};
 use crate::control::server::exchange::gather_outcome::GatherOutcome;
 use crate::control::server::exchange::owning_core::gather_single_owning_core;
@@ -287,6 +288,20 @@ async fn finish_child_rows(
 /// rows with the surrogate resolved to the user PK. An in-transaction read
 /// records each base collection in `captures` on the vShards it read.
 pub(in crate::control::server::exchange::resolve) async fn materialize_child_rows(
+    state: &SharedState,
+    ctx: ReadScope<'_>,
+    captures: &mut Vec<DistributedReadCapture>,
+    input: PhysicalPlan,
+) -> crate::Result<ChildRows> {
+    let stated = StatedKeys::of(&input);
+    let child = gather_child_rows(state, ctx, captures, input).await?;
+    if let Some(stated) = stated {
+        stated.check(&child.rows)?;
+    }
+    Ok(child)
+}
+
+async fn gather_child_rows(
     state: &SharedState,
     ctx: ReadScope<'_>,
     captures: &mut Vec<DistributedReadCapture>,

@@ -123,6 +123,8 @@ fn inline_hash_join_honors_qualified_left_keys() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 
@@ -215,6 +217,8 @@ fn inline_hash_join_honors_qualified_left_keys() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 

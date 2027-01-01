@@ -13,6 +13,7 @@
 
 use crate::control::planner::context::QueryContext;
 use crate::control::planner::context::query::DEFAULT_SHUFFLE_AGG_THRESHOLD;
+use crate::control::planner::row_keys::ProbeMode;
 use crate::control::state::SharedState;
 use crate::types::TenantId;
 
@@ -45,6 +46,8 @@ pub struct PlanningOverrideFlags {
     /// `nodedb.shuffle_agg_threshold` was set to a value differing from
     /// [`DEFAULT_SHUFFLE_AGG_THRESHOLD`].
     pub agg_threshold_overridden: bool,
+    /// The row key probe is on. A cached plan was not compared.
+    pub row_key_probe: bool,
     /// Transaction is `READ ONLY` (bypasses cached plans built in RW mode).
     pub read_only_transaction: bool,
 }
@@ -57,6 +60,7 @@ impl PlanningOverrideFlags {
             || self.force_shuffle_agg
             || self.threshold_overridden
             || self.agg_threshold_overridden
+            || self.row_key_probe
             || self.read_only_transaction
     }
 }
@@ -144,7 +148,15 @@ pub fn apply_planning_session_overrides(
     let shuffle_agg_threshold = session_agg_threshold.unwrap_or(DEFAULT_SHUFFLE_AGG_THRESHOLD);
     query_ctx.set_shuffle_agg_threshold(shuffle_agg_threshold);
 
+    let row_key_probe = sessions
+        .get_parameter(session_id, "nodedb.row_key_probe")
+        .as_deref()
+        .and_then(ProbeMode::parse)
+        .unwrap_or_else(ProbeMode::of_process);
+    query_ctx.set_row_key_probe(row_key_probe);
+
     PlanningOverrideFlags {
+        row_key_probe: row_key_probe != ProbeMode::Off,
         force_shuffle_join,
         force_shuffle_agg,
         threshold_overridden: session_threshold.is_some_and(|t| t != tuning_threshold),

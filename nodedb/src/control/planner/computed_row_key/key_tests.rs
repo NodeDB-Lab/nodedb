@@ -25,3 +25,11 @@ fn a_message_shows_aliases() {
         "column 's.u' is redacted"
     );
 }
+
+#[test]
+fn the_key_of_a_relation_column_shows_as_its_name() {
+    let key = nodedb_query::expr::relation_row_key(3, "id");
+    assert_eq!(computed_display_name(&key), "id");
+    assert_eq!(computed_display_name(&format!("q.{key}")), "q.id");
+    assert_eq!(decode_text(&format!("reads '{key}'")), "reads 'id'");
+}

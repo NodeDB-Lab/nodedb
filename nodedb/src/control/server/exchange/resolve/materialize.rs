@@ -173,6 +173,8 @@ pub(super) async fn materialize_providers(
             right_rls_filters,
             left_scan_filters,
             right_scan_filters,
+            left_rows,
+            right_rows,
         }) => {
             let left_input = match left_input {
                 Some(p) => Some(Box::new(
@@ -218,6 +220,8 @@ pub(super) async fn materialize_providers(
                 right_rls_filters,
                 left_scan_filters,
                 right_scan_filters,
+                left_rows,
+                right_rows,
             }))
         }
 

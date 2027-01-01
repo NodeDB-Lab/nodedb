@@ -158,7 +158,7 @@ fn a_set_operation_adds_no_rename_of_its_branches() {
 }
 
 #[test]
-fn internal_key_rename_keeps_both_the_internal_key_and_the_shown_name() {
+fn two_internal_keys_of_one_shown_name_keep_their_keys_alone() {
     let plan = rows_of(
         people(),
         &[("\u{0}0:ssn", "t.ssn"), ("\u{0}3:ssn", "r.ssn")],
@@ -177,13 +177,31 @@ fn internal_key_rename_keeps_both_the_internal_key_and_the_shown_name() {
         "internal key \u{0}3:ssn missing: {found:?}"
     );
     assert!(
-        found.iter().any(|r| r.output == "ssn" && r.column == "ssn"),
-        "shown name ssn missing: {found:?}"
+        !found.iter().any(|r| r.output == "ssn"),
+        "the name ssn names neither column: {found:?}"
     );
 }
 
+/// One output shows the name, so the client reads the value under it.
 #[test]
-fn join_projection_internal_key_keeps_both_keys() {
+fn one_internal_key_keeps_its_key_and_its_shown_name() {
+    let plan = rows_of(
+        people(),
+        &[("\u{0}0:ssn", "t.ssn"), ("\u{0}1:name", "t.name")],
+    );
+    let found = renames_of(&plan);
+    for output in ["\u{0}0:ssn", "ssn"] {
+        assert!(
+            found
+                .iter()
+                .any(|r| r.output == output && r.column == "ssn"),
+            "{output:?} missing: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn two_internal_keys_of_a_join_projection_keep_their_keys_alone() {
     let plan = PhysicalPlan::Query(QueryOp::HashJoin {
         left_collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "people"),
         right_collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "people"),
@@ -213,6 +231,8 @@ fn join_projection_internal_key_keeps_both_keys() {
         right_rls_filters: Vec::new(),
         left_scan_filters: Vec::new(),
         right_scan_filters: Vec::new(),
+        left_rows: Default::default(),
+        right_rows: Default::default(),
     });
     let found = renames_of(&plan);
     assert!(
@@ -228,8 +248,8 @@ fn join_projection_internal_key_keeps_both_keys() {
         "join internal key \u{0}3:ssn missing: {found:?}"
     );
     assert!(
-        found.iter().any(|r| r.output == "ssn" && r.column == "ssn"),
-        "join shown name ssn missing: {found:?}"
+        !found.iter().any(|r| r.output == "ssn"),
+        "the name ssn names neither side: {found:?}"
     );
 }
 
@@ -258,6 +278,8 @@ fn a_rename_below_a_derived_join_is_known_under_both_qualifiers() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         })
     };
     let plan = join("o", join("d", rows_of(people(), &[("m", "ssn")])));

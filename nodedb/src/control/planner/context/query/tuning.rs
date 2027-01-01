@@ -88,6 +88,12 @@ impl QueryContext {
             .store(groups, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Set the row key probe mode for the next plan call.
+    pub fn set_row_key_probe(&self, mode: crate::control::planner::row_keys::ProbeMode) {
+        self.row_key_probe
+            .store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The node's default broadcast threshold, used when no `SharedState` tuning
     /// is available (legacy `new()` / `with_catalog()` fixtures). Mirrors
     /// `ClusterTransportTuning::default().broadcast_threshold_bytes`.

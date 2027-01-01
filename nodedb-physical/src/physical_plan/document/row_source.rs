@@ -80,6 +80,10 @@ pub struct QuerySource {
     /// target column it writes. Empty passes each output row through
     /// unchanged.
     pub column_map: Vec<u8>,
+    /// What the rows of `plan` are to the write. `Derived` for a source that
+    /// the statement reads by column name.
+    #[serde(default)]
+    pub rows: crate::physical_plan::SideRows,
 }
 
 impl RowSource {

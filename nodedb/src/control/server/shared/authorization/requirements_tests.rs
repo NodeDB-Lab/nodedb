@@ -46,6 +46,7 @@ fn insert_select_from_a_query_source_requires_its_reads() {
                     system_time: nodedb_types::SystemTimeScope::Current,
                 })),
                 column_map: Vec::new(),
+                rows: Default::default(),
             },
         ),
         returning: None,

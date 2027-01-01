@@ -40,6 +40,7 @@ fn kv_source() -> RowSource {
             system_time: nodedb_types::SystemTimeScope::Current,
         })),
         column_map: Vec::new(),
+        rows: Default::default(),
     })
 }
 

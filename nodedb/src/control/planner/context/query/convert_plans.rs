@@ -10,6 +10,7 @@ use nodedb_physical::physical_task::PhysicalTask;
 use nodedb_sql::types::SqlPlan;
 
 use super::QueryContext;
+use crate::control::planner::row_keys::{ProbeMode, probe_plan};
 use crate::control::planner::sql_plan_convert::{ConvertContext, PlanningPurpose, convert_bound};
 
 impl QueryContext {
@@ -54,6 +55,11 @@ impl QueryContext {
         tenant_id: crate::types::TenantId,
     ) -> crate::Result<Vec<PhysicalTask>> {
         let mut ctx = self.convert_context(purpose, database_id, tenant_id);
-        convert_bound(plans, tenant_id, &mut ctx).await
+        let tasks = convert_bound(plans, tenant_id, &mut ctx).await?;
+        let mode = ProbeMode::from_u8(self.row_key_probe.load(Ordering::Relaxed));
+        for task in &tasks {
+            probe_plan(&task.plan, mode)?;
+        }
+        Ok(tasks)
     }
 }

@@ -92,6 +92,9 @@ pub struct QueryContext {
     /// mirrors `broadcast_threshold_bytes` so `&self` plan calls read it without
     /// an exclusive borrow.
     pub(super) shuffle_agg_threshold: std::sync::atomic::AtomicUsize,
+    /// The row key probe mode (session var `nodedb.row_key_probe`), as
+    /// `ProbeMode as u8`. Connection handlers write it before each plan call.
+    pub(super) row_key_probe: std::sync::atomic::AtomicU8,
     /// The calling connection's `currval` map, forwarded into the catalog
     /// adapter each plan call. Written per request by
     /// `apply_planning_session_overrides`, exactly like the knobs above.
@@ -161,6 +164,9 @@ impl QueryContext {
             shuffle_agg_threshold: std::sync::atomic::AtomicUsize::new(
                 super::tuning::DEFAULT_SHUFFLE_AGG_THRESHOLD,
             ),
+            row_key_probe: std::sync::atomic::AtomicU8::new(
+                crate::control::planner::row_keys::ProbeMode::of_process() as u8,
+            ),
             session_sequences: std::sync::Mutex::new(None),
             txn_snapshot: std::sync::Mutex::new(None),
             txn_id: std::sync::Mutex::new(None),
@@ -203,6 +209,9 @@ impl QueryContext {
             ),
             shuffle_agg_threshold: std::sync::atomic::AtomicUsize::new(
                 super::tuning::DEFAULT_SHUFFLE_AGG_THRESHOLD,
+            ),
+            row_key_probe: std::sync::atomic::AtomicU8::new(
+                crate::control::planner::row_keys::ProbeMode::of_process() as u8,
             ),
             session_sequences: std::sync::Mutex::new(None),
             txn_snapshot: std::sync::Mutex::new(None),

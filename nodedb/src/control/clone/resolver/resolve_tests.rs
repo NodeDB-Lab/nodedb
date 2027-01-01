@@ -60,6 +60,8 @@ async fn right_side_join_of_live_clone_is_detected_and_refused() {
         right_rls_filters: Vec::new(),
         left_scan_filters: Vec::new(),
         right_scan_filters: Vec::new(),
+        left_rows: Default::default(),
+        right_rows: Default::default(),
     });
     let task = PhysicalTask {
         tenant_id,

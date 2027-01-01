@@ -65,16 +65,16 @@ fn single_owner_stays_bare_and_multi_owner_uses_internal_keys_with_masking() {
     let keys = decode_flat_keys(&out);
     assert_eq!(keys.len(), 2);
 
-    assert!(keys[0].contains(&"\u{0}0:id".to_string()), "{keys:?}");
-    assert!(keys[0].contains(&"\u{0}0:g".to_string()), "{keys:?}");
+    assert!(keys[0].contains(&"\u{0}r0:id".to_string()), "{keys:?}");
+    assert!(keys[0].contains(&"\u{0}r0:g".to_string()), "{keys:?}");
     assert!(keys[1].contains(&"name".to_string()), "{keys:?}");
     assert!(
-        keys[1].iter().position(|k| k == "\u{0}0:id")
-            < keys[1].iter().position(|k| k == "\u{0}1:id"),
+        keys[1].iter().position(|k| k == "\u{0}r0:id")
+            < keys[1].iter().position(|k| k == "\u{0}r1:id"),
         "first side precedes second: {keys:?}"
     );
     let has_internal_g = sources.iter().any(
-        |s| matches!(s, GatheredSource::Renamed(r) if r.output == "\u{0}0:g" && r.column == "g"),
+        |s| matches!(s, GatheredSource::Renamed(r) if r.output == "\u{0}r0:g" && r.column == "g"),
     );
     let has_shown_g = sources
         .iter()
@@ -101,8 +101,8 @@ fn nested_internal_mark_is_stripped_before_applying_new_mark() {
     let out =
         rekey_inline_if_merged(encode_flat(&[row1]), &mut sources, &HashMap::new()).expect("rekey");
     let keys = decode_flat_keys(&out);
-    assert!(keys[0].contains(&"\u{0}0:g".to_string()), "{keys:?}");
-    assert!(keys[0].contains(&"\u{0}1:g".to_string()), "{keys:?}");
+    assert!(keys[0].contains(&"\u{0}r0:g".to_string()), "{keys:?}");
+    assert!(keys[0].contains(&"\u{0}r1:g".to_string()), "{keys:?}");
 }
 
 /// Regression: `SELECT * FROM (SELECT * FROM r xx LEFT JOIN (SELECT *, g AS m FROM t) d ON 1=1) o LEFT JOIN r yy ON 1=1`
@@ -164,7 +164,7 @@ fn renamed_column_follows_duplicate_and_nested_rekey() {
         sources.iter().any(|s| matches!(
             s,
             GatheredSource::Renamed(r)
-                if r.output == "\u{0}1:m" && r.collection == "t" && r.column == "g"
+                if r.output == "\u{0}r1:m" && r.collection == "t" && r.column == "g"
         )),
         "d.\\u{{0}}0:m rename must follow re-key to \\u{{0}}1:m: {sources:?}"
     );
@@ -236,17 +236,17 @@ fn rekeyed_duplicate_column_takes_only_its_own_side_collection() {
     assert!(sources.iter().any(|s| matches!(
         s,
         GatheredSource::Renamed(r)
-            if r.output == "\u{0}0:ssn" && r.collection == "t_r7" && r.column == "ssn"
+            if r.output == "\u{0}r0:ssn" && r.collection == "t_r7" && r.column == "ssn"
     )));
     assert!(sources.iter().any(|s| matches!(
         s,
         GatheredSource::Renamed(r)
-            if r.output == "\u{0}1:ssn" && r.collection == "r_r7" && r.column == "ssn"
+            if r.output == "\u{0}r1:ssn" && r.collection == "r_r7" && r.column == "ssn"
     )));
     assert!(
         !sources.iter().any(|s| matches!(
             s,
-            GatheredSource::Renamed(r) if r.output == "\u{0}1:ssn" && r.collection == "t_r7"
+            GatheredSource::Renamed(r) if r.output == "\u{0}r1:ssn" && r.collection == "t_r7"
         )),
         "r.ssn must not inherit t_r7 rule: {sources:?}"
     );
