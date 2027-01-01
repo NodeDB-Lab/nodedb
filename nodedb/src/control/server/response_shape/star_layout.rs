@@ -55,6 +55,24 @@ pub struct StarSpanSide {
     pub identity_key: Option<String>,
 }
 
+impl StarSpan {
+    /// Whether the side at `index` also shows the fields that
+    /// [`Self::names_no_side`] finds. It is the last open side.
+    pub fn shows_fields_of_no_side(&self, index: usize) -> bool {
+        self.sides.len() > 1 && self.sides.iter().rposition(|side| !side.closed) == Some(index)
+    }
+
+    /// Whether `key` is a field with a dot in its name, which the merged row
+    /// of a join holds with no side before it.
+    pub fn names_no_side(&self, key: &str) -> bool {
+        key.split_once('.').is_some_and(|(prefix, _)| {
+            self.sides
+                .iter()
+                .all(|side| side.qualifier.as_deref().is_some_and(|q| q != prefix))
+        })
+    }
+}
+
 /// The row keys one `*` reaches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StarReach {

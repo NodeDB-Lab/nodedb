@@ -92,7 +92,7 @@ pub(super) fn expand_span_sides_from_ordered_keys(
     discovered_types: &HashMap<String, DdlColType>,
     out: &mut Vec<ResultColumn>,
 ) {
-    for side in &span.sides {
+    for (index, side) in span.sides.iter().enumerate() {
         let declared = schema.columns.get(side.columns.clone()).unwrap_or(&[]);
         if side.closed {
             for col in declared {
@@ -139,6 +139,24 @@ pub(super) fn expand_span_sides_from_ordered_keys(
                     name: computed_display_name(display_key(key, qualified)).into_owned(),
                     lookup_key: key.clone(),
                     ty,
+                });
+            }
+        }
+        if !span.shows_fields_of_no_side(index) {
+            continue;
+        }
+        for key in ordered_keys {
+            if !is_hidden_star_key(key)
+                && span.names_no_side(key)
+                && !schema.star.computed_keys.contains(key)
+            {
+                out.push(ResultColumn {
+                    name: computed_display_name(key).into_owned(),
+                    lookup_key: key.clone(),
+                    ty: discovered_types
+                        .get(key)
+                        .copied()
+                        .unwrap_or(DdlColType::Text),
                 });
             }
         }

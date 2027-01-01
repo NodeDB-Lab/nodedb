@@ -146,7 +146,7 @@ fn push_span_columns(
     column_types: &mut Vec<DdlColType>,
 ) {
     if !span.sides.is_empty() {
-        for side in &span.sides {
+        for (index, side) in span.sides.iter().enumerate() {
             push_side_columns(
                 schema,
                 side,
@@ -156,6 +156,16 @@ fn push_span_columns(
                 display_names,
                 column_types,
             );
+            if !span.shows_fields_of_no_side(index) {
+                continue;
+            }
+            for key in derived {
+                if span.names_no_side(key) && !schema.star.computed_keys.contains(key) {
+                    lookup_keys.push(key.clone());
+                    display_names.push(shown(key));
+                    column_types.push(DdlColType::Text);
+                }
+            }
         }
         return;
     }
