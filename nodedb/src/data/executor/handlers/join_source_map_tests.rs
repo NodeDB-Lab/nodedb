@@ -28,13 +28,13 @@ fn keys_match_by_where_equality() {
         name_of(&source, serde_json::json!("k1")).as_deref(),
         Some("text")
     );
-    // `2 = 2.0` holds in a WHERE, while `2 = '2'` does not (#785).
+    // `2 = 2.0` holds in a WHERE, while `2 = '2'` does not.
     assert_eq!(name_of(&source, serde_json::json!("2")), None);
     assert_eq!(
         name_of(&source, serde_json::json!(2.0)).as_deref(),
         Some("two")
     );
-    // `'3.0' = 3` does not match across text and number (#785).
+    // `'3.0' = 3` does not match across text and number.
     assert_eq!(name_of(&source, serde_json::json!(3)), None);
     // `'3.0' = '3'` compares text, which differs, as in a WHERE.
     assert_eq!(name_of(&source, serde_json::json!("3")), None);
@@ -72,7 +72,7 @@ fn equal_keys_of_different_types_are_duplicates() {
     }
 }
 
-/// `5` equals both `5.0` and `5.00` (Decimal); numeric text is distinct (#785).
+/// `5` equals both `5.0` and `5.00` (Decimal); numeric text is distinct.
 #[test]
 fn a_target_key_two_source_rows_equal_is_an_error() {
     let rows = vec![

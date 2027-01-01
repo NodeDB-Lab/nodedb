@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Regression tests for:
-//! - `#711`: `SELECT t.*` on a self-join where only one side has an alias.
-//! - `#715`: `SELECT *` over a join with a derived table or CTE.
-//! - `#712`: `INSERT INTO ... SELECT t.*` over a join (schemaless and strict targets).
+//! - `SELECT t.*` on a self-join where only one side has an alias.
+//! - `SELECT *` over a join with a derived table or CTE.
+//! - `INSERT INTO ... SELECT t.*` over a join (schemaless and strict targets).
 
 use crate::harness::TestServer;
 
