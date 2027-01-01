@@ -180,11 +180,17 @@ fn plan_merge_source(factor: &ast::TableFactor, catalog: &dyn SqlCatalog) -> Res
                 &functions,
                 TemporalScope::default(),
             )?;
-            // The alias is tracked separately via `source_alias`. ON and WHEN
-            // read the source by its output names, as a derived table's
-            // reader does.
-            let _ = alias_name;
-            Ok(crate::planner::select::rekey_join_output(plan))
+            // ON and WHEN read the source by its output names, as a derived
+            // table's reader does.
+            let (_, output) = crate::resolver::derived::infer_subquery_output(
+                catalog,
+                &alias_name,
+                subquery,
+                Some(&plan),
+                &functions,
+                TemporalScope::default(),
+            )?;
+            crate::planner::select::body_under_column_list(plan, &alias_name, &output, &[])
         }
         other => Err(SqlError::Unsupported {
             detail: format!(

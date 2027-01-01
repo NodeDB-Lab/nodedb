@@ -66,7 +66,7 @@ pub(in crate::planner::select) fn try_plan_derived_from(
     // Replan the outer SELECT against a catalog that resolves the alias to
     // the columns the subquery projects. The outer can reference `alias.col`
     // qualified or unqualified.
-    let (relation, star) = crate::resolver::derived::infer_subquery_relation_and_star(
+    let (relation, output) = crate::resolver::derived::infer_subquery_output(
         catalog,
         &alias_name,
         subquery,
@@ -75,22 +75,21 @@ pub(in crate::planner::select) fn try_plan_derived_from(
         temporal,
     )?;
     // The outer query reads the body by its output names.
-    let body = body_under_column_list(
-        inner_plan,
-        &alias_name,
-        &star,
-        relation.open_schema,
-        &declared,
-    )?;
+    let body = body_under_column_list(inner_plan, &alias_name, &output, &declared)?;
     let derived_catalog = CteCatalog {
         inner: catalog,
+        mixed: if output.mixed {
+            vec![alias_name.clone()]
+        } else {
+            Vec::new()
+        },
         relations: vec![(
             alias_name.clone(),
             crate::resolver::derived::rename_output_columns(relation, &declared),
         )],
         stars: vec![(
             alias_name.clone(),
-            crate::resolver::derived::rename_star_columns(star, &declared),
+            crate::resolver::derived::rename_star_columns(output.columns, &declared),
         )],
     };
     let mut outer_select = select.clone();

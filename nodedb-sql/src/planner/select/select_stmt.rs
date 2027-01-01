@@ -53,7 +53,13 @@ pub(super) fn plan_select(
     super::window_placement::refuse_misplaced_windows(select, tail.order_by)?;
     // A constant WHERE is boolean, whatever the FROM shape.
     let typed = super::where_type::typed_where(select, catalog, functions)?;
-    let select = typed.as_ref();
+    let plain = crate::planner::lateral::plain::with_plain_laterals(
+        typed.as_ref(),
+        catalog,
+        functions,
+        temporal,
+    );
+    let select = plain.as_ref();
 
     // 0. Intercept array table-valued functions before catalog resolution
     //    so a name like `ARRAY_SLICE` is not looked up as a collection.

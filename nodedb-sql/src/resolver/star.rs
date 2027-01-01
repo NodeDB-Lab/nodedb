@@ -12,7 +12,7 @@
 
 use nodedb_types::columnar::schema::{TS_AUDIT_COLUMNS, is_reserved_bitemporal_column};
 
-use crate::resolver::columns::ResolvedTable;
+use crate::resolver::columns::{ResolvedTable, TableScope};
 use crate::types::{CollectionInfo, ColumnInfo, SqlCatalog, SqlDataType};
 
 /// The columns a star over `table` lists.
@@ -20,6 +20,18 @@ pub fn relation_star(catalog: &dyn SqlCatalog, table: &ResolvedTable) -> Vec<Col
     match catalog.statement_relation_star(&table.name) {
         Some(columns) => columns,
         None => stored_star(&table.info),
+    }
+}
+
+/// The columns a star over `table`, a relation of `scope`, lists.
+pub fn scope_star(
+    catalog: &dyn SqlCatalog,
+    scope: &TableScope,
+    table: &ResolvedTable,
+) -> Vec<ColumnInfo> {
+    match scope.derived_star(table) {
+        Some(columns) => columns.to_vec(),
+        None => relation_star(catalog, table),
     }
 }
 

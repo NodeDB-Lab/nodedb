@@ -132,3 +132,18 @@ fn group_by_all_lists_a_strict_star_and_refuses_an_open_one() {
         Err(SqlError::FeatureNotSupported { .. })
     ));
 }
+
+/// An aggregate is no group key, so a key that shares its alias is a column
+/// of the input. `users` declares no such column.
+#[test]
+fn a_group_key_named_like_an_aggregate_alias_is_the_column() {
+    for key in ["region", "u.region"] {
+        let sql = format!("SELECT count(*) AS region FROM users u GROUP BY {key}");
+        let keys = group_keys(&sql);
+        assert_eq!(keys.len(), 1, "{sql}: {keys:?}");
+        assert!(
+            keys[0].starts_with("Column") && keys[0].contains("region"),
+            "{sql}: {keys:?}"
+        );
+    }
+}

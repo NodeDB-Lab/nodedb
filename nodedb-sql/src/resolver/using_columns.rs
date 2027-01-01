@@ -183,7 +183,7 @@ impl TableScope {
             name: col.to_string(),
         };
         let merged = self.row_qualifiers(sides);
-        let right = self.tables.get(right_key)?.row_qualifier()?.to_owned();
+        let right = self.tables.get(right_key)?.ref_name().to_owned();
         (merged.len() >= 2).then(|| SqlExpr::BinaryOp {
             left: Box::new(SqlExpr::Function {
                 name: "coalesce".into(),
@@ -198,7 +198,7 @@ impl TableScope {
     /// The qualifier the merged rows key each relation of `keys` by.
     fn row_qualifiers(&self, keys: &[String]) -> Vec<String> {
         keys.iter()
-            .filter_map(|key| self.tables.get(key)?.row_qualifier().map(str::to_owned))
+            .filter_map(|key| Some(self.tables.get(key)?.ref_name().to_owned()))
             .collect()
     }
 }

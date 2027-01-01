@@ -6,34 +6,40 @@
 use crate::error::{Result, SqlError};
 use crate::types::*;
 
+use super::body_names::{
+    emits_exactly, emitted_names, own_names, with_listed_stars, with_written_renames,
+};
 use super::derived_output::{is_star, output_name, rekey_join_output, tail};
-use super::derived_star;
+use crate::resolver::derived::BodyOutput;
 
 /// The rows of the body of relation `name`, keyed by its output names once
 /// the alias column list `declared` renames them by position.
 ///
-/// `output` holds the columns the body's rows carry, in order, and `open` says
-/// that the rows can hold more. With no list, a body that selects a star takes
-/// its own output names, as [`derived_star::own_names`] decides.
+/// `output` holds the columns the body returns. With no list, a body whose
+/// rows keep other keys takes its own output names, as [`own_names`] decides.
 pub(crate) fn body_under_column_list(
     body: SqlPlan,
     name: &str,
-    output: &[ColumnInfo],
-    open: bool,
+    output: &BodyOutput,
     declared: &[String],
 ) -> Result<SqlPlan> {
-    let own_names;
+    let own;
     let declared = if declared.is_empty() {
-        match derived_star::own_names(&body, output, open) {
+        match own_names(&body, output) {
             Some(names) => {
-                own_names = names;
-                own_names.as_slice()
+                own = names;
+                own.as_slice()
+            }
+            None if output.open => {
+                return Ok(rekey_join_output(with_written_renames(body)));
             }
             None => return Ok(rekey_join_output(body)),
         }
     } else {
         declared
     };
+    let body = with_listed_stars(body, output);
+    let output = output.columns.as_slice();
     if output.is_empty() {
         return Err(SqlError::Unsupported {
             detail: format!(
@@ -57,6 +63,9 @@ pub(crate) fn body_under_column_list(
         .enumerate()
         .map(|(index, column)| declared.get(index).unwrap_or(&column.name).clone())
         .collect();
+    if emits_exactly(&body, &names) {
+        return Ok(body);
+    }
     // Rename the body's own SELECT list directly when every item is a single
     // column or expression. This keeps distinct columns apart even when the
     // body gives two items the same name (e.g. `SELECT x.n, x.n` or
@@ -68,34 +77,28 @@ pub(crate) fn body_under_column_list(
     };
     // Any remaining body (e.g. an aggregate or set operation) keys values by
     // output name alone, so two columns of one name hold one value there.
-    if let Some(twice) = output
+    let keys = emitted_names(&body)
+        .filter(|emitted| emitted.len() == output.len())
+        .unwrap_or_else(|| output.iter().map(|column| column.name.clone()).collect());
+    if let Some(twice) = keys
         .iter()
         .enumerate()
-        .find_map(|(i, c)| output[..i].iter().any(|b| b.name == c.name).then_some(c))
+        .find_map(|(i, key)| keys[..i].contains(key).then_some(key))
     {
         return Err(SqlError::Unsupported {
             detail: format!(
                 "relation '{name}' has a column alias list, and its body gives two columns the \
-                 name '{}'. Alias one of them in the body SELECT",
-                twice.name
+                 name '{twice}'. Alias one of them in the body SELECT"
             ),
         });
     }
-    let body = super::side_star_body(&body).unwrap_or(body);
-    let sources: Vec<SqlExpr> = match emitted_names(&body) {
-        Some(emitted) if emitted.len() == output.len() => emitted
-            .into_iter()
-            .map(|name| SqlExpr::Column { table: None, name })
-            .collect(),
-        _ => output
-            .iter()
-            .map(|column| derived_star::source_of(&body, &column.name))
-            .collect(),
-    };
-    let projection = sources
+    let projection = keys
         .into_iter()
         .zip(names)
-        .map(|(expr, alias)| Projection::Computed { expr, alias })
+        .map(|(name, alias)| Projection::Computed {
+            expr: SqlExpr::Column { table: None, name },
+            alias,
+        })
         .collect();
     Ok(tail(body, projection))
 }
@@ -349,45 +352,6 @@ fn has_colliding_computed_alias(projection: &[Projection]) -> bool {
             .count()
             > 1
     })
-}
-
-/// The key each output column of `body` is emitted under, in order. `None`
-/// for a body with no SELECT list of its own, or with a star in it.
-///
-/// An unaliased expression is keyed by its text over the relation, `n + 1`,
-/// while the output column is named by its text as written, `x.n + 1`. An
-/// aggregate is keyed the same way: `max(n)` for `max(x.n)`.
-pub(super) fn emitted_names(body: &SqlPlan) -> Option<Vec<String>> {
-    match body {
-        SqlPlan::Cte(CtePlan { outer, .. }) => return emitted_names(outer),
-        SqlPlan::Subquery {
-            input, projection, ..
-        } if projection.is_empty() => return emitted_names(input),
-        SqlPlan::Aggregate {
-            group_by,
-            group_by_aliases,
-            output_order,
-            aggregates,
-            ..
-        } => {
-            return crate::planner::agg_naming::aggregate_row_columns(
-                group_by,
-                group_by_aliases,
-                aggregates,
-                output_order,
-            );
-        }
-        _ => {}
-    }
-    let mut body = body.clone();
-    let projection = super::post_process::body_projection_mut(&mut body)?;
-    if projection.is_empty() {
-        return None;
-    }
-    projection
-        .iter()
-        .map(|item| output_name(item).map(str::to_string))
-        .collect()
 }
 
 /// `item` emitted as `name`. `None` for an item that is no single column.

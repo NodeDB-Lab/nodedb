@@ -136,7 +136,10 @@ fn walk(
             return Err(refusal(ctx, name, "a renamed redacted column", clause));
         }
     }
-    for name in &reads.passthrough {
+    // A column this node writes is no passthrough. Its source is among the
+    // node's renames, and the masking pass finds its value there.
+    let written = |name: &String| reads.renames.iter().any(|(alias, _)| alias == name);
+    for name in reads.passthrough.iter().filter(|name| !written(name)) {
         if names_one_of(&renamed, name) {
             return Err(refusal(
                 ctx,

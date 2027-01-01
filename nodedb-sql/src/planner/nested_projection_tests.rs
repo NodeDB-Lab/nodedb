@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::types::{EngineType, SqlExpr};
+use crate::types::EngineType;
 use crate::valid_time::test_catalog::{one, plan};
 
 const WHOLE_ROW_ENGINES: [EngineType; 3] = [
@@ -18,40 +18,6 @@ fn body(sql: &str, engine: EngineType) -> SqlPlan {
         }) => definitions.remove(0).1,
         other => panic!("{engine:?} {sql}: expected a definition, got {other:?}"),
     }
-}
-
-/// The plan below the tail that gives a starred body its output `names`.
-///
-/// That tail reads each column by name and changes no row: it filters, sorts,
-/// bounds and deduplicates nothing. A relation with an open schema has no
-/// such tail, because its star has no fixed list of names.
-fn below_names(plan: SqlPlan, names: &[&str]) -> SqlPlan {
-    let SqlPlan::Subquery {
-        input,
-        filters,
-        projection,
-        window_functions,
-        sort_keys,
-        offset: 0,
-        distinct: false,
-        limit: None,
-    } = plan
-    else {
-        panic!("expected a tail that lists {names:?}, got {plan:?}");
-    };
-    assert!(filters.is_empty() && window_functions.is_empty() && sort_keys.is_empty());
-    let listed: Vec<&str> = projection
-        .iter()
-        .map(|item| match item {
-            Projection::Computed {
-                expr: SqlExpr::Column { .. },
-                alias,
-            } => alias.as_str(),
-            other => panic!("expected a column read, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(listed, names);
-    *input
 }
 
 /// The SELECT list of a read of a stored relation.
@@ -72,12 +38,7 @@ fn evaluates(projection: &[Projection], name: &str) -> bool {
 #[test]
 fn a_nested_star_evaluates_its_items_in_a_tail() {
     for engine in WHOLE_ROW_ENGINES {
-        let mut plan = body("SELECT b FROM (SELECT *, v + 1 AS b FROM t) d", engine);
-        match engine {
-            EngineType::DocumentSchemaless => {}
-            EngineType::Timeseries => plan = below_names(plan, &["ts", "v", "b"]),
-            _ => plan = below_names(plan, &["id", "v", "b"]),
-        }
+        let plan = body("SELECT b FROM (SELECT *, v + 1 AS b FROM t) d", engine);
         let SqlPlan::Subquery {
             input, projection, ..
         } = &plan
@@ -85,7 +46,22 @@ fn a_nested_star_evaluates_its_items_in_a_tail() {
             panic!("{engine:?}: expected a tail, got {plan:?}");
         };
         assert!(evaluates(projection, "b"), "{engine:?}: {plan:?}");
-        assert!(matches!(projection[0], Projection::Star), "{plan:?}");
+        // A star over a closed schema is listed column by column.
+        let listed: Vec<&str> = projection
+            .iter()
+            .filter_map(|item| match item {
+                Projection::Column(name) | Projection::Computed { alias: name, .. } => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let expected: &[&str] = match engine {
+            EngineType::DocumentSchemaless => &["b"],
+            EngineType::Timeseries => &["ts", "v", "b"],
+            _ => &["id", "v", "b"],
+        };
+        assert_eq!(listed, expected, "{engine:?}: {plan:?}");
         assert!(read_list(input).is_empty(), "{engine:?}: {plan:?}");
     }
 }
@@ -108,7 +84,12 @@ fn a_set_operation_branch_keeps_its_items() {
              SELECT *, v + 2 AS b FROM t) d",
             engine,
         );
-        let SqlPlan::Union { inputs, .. } = &plan else {
+        // Over closed schemas a tail names the rows of the operation.
+        let operation = match &plan {
+            SqlPlan::Subquery { input, .. } if engine != EngineType::DocumentSchemaless => input,
+            other => other,
+        };
+        let SqlPlan::Union { inputs, .. } = operation else {
             panic!("{engine:?}: expected a union, got {plan:?}");
         };
         assert!(
@@ -127,7 +108,6 @@ fn a_sort_and_a_bound_stay_on_the_scan() {
         "SELECT b FROM (SELECT *, v + 1 AS b FROM t ORDER BY v LIMIT 2 OFFSET 1) d",
         EngineType::DocumentStrict,
     );
-    let plan = below_names(plan, &["id", "v", "b"]);
     let SqlPlan::Subquery {
         input,
         sort_keys: tail_keys,
@@ -150,22 +130,20 @@ fn a_sort_and_a_bound_stay_on_the_scan() {
 /// runs in the tail, and the bound runs after it.
 #[test]
 fn distinct_and_windows_run_in_the_tail_before_the_bound() {
-    for (sql, names, distinct, windows) in [
+    for (sql, distinct, windows) in [
         (
             "SELECT b FROM (SELECT DISTINCT *, v + 1 AS b FROM t LIMIT 2) d",
-            ["id", "v", "b"].as_slice(),
             true,
             0,
         ),
         (
             "SELECT b FROM (SELECT *, v + 1 AS b, row_number() OVER (ORDER BY v) AS rn \
              FROM t LIMIT 2) d",
-            ["id", "v", "b", "rn"].as_slice(),
             false,
             1,
         ),
     ] {
-        let plan = below_names(body(sql, EngineType::DocumentStrict), names);
+        let plan = body(sql, EngineType::DocumentStrict);
         let SqlPlan::Subquery {
             input,
             distinct: tail_distinct,
@@ -194,18 +172,13 @@ fn a_star_over_a_nested_definition_evaluates_in_a_tail() {
         "SELECT c FROM (SELECT *, b + 1 AS c FROM (SELECT *, v + 1 AS b FROM t) i) o",
         EngineType::DocumentStrict,
     );
-    let SqlPlan::Cte(CtePlan {
-        mut definitions,
-        outer,
-    }) = below_names(plan, &["id", "v", "b", "c"])
-    else {
-        panic!("expected a nested definition");
+    let SqlPlan::Cte(CtePlan { definitions, outer }) = &plan else {
+        panic!("expected a nested definition, got {plan:?}");
     };
-    let inner = below_names(definitions.remove(0).1, &["id", "v", "b"]);
-    for (tail, alias) in [(&inner, "b"), (outer.as_ref(), "c")] {
+    for (tail, alias) in [(&definitions[0].1, "b"), (outer.as_ref(), "c")] {
         assert!(
             matches!(tail, SqlPlan::Subquery { projection, .. } if evaluates(projection, alias)),
-            "{alias}: {tail:?}"
+            "{alias}: {plan:?}"
         );
     }
 }

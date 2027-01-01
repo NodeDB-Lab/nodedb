@@ -13,3 +13,4 @@ mod whole_row;
 mod window;
 
 pub use schema::build_output_schema;
+pub(super) use whole_row::whole_row_schema;

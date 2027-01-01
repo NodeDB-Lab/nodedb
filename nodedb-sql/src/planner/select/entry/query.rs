@@ -13,9 +13,7 @@ use crate::planner::select::cte_catalog::CteCatalog;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
 use crate::planner::select::{body_under_column_list, rekey_join_output};
 use crate::reserved::check_ast_identifier;
-use crate::resolver::derived::{
-    infer_subquery_relation_and_star, rename_output_columns, rename_star_columns,
-};
+use crate::resolver::derived::{infer_subquery_output, rename_output_columns, rename_star_columns};
 use crate::temporal::TemporalScope;
 use crate::types::{CtePlan, SqlCatalog, SqlPlan};
 
@@ -148,6 +146,7 @@ fn plan_query_at(
         let mut definitions = Vec::new();
         let mut relations = Vec::new();
         let mut stars = Vec::new();
+        let mut mixed = Vec::new();
         for cte in &with.cte_tables {
             let name = check_ast_identifier(&cte.alias.name)?;
             crate::resolver::derived::check_materialized_column_aliases(
@@ -165,9 +164,10 @@ fn plan_query_at(
                 inner: catalog,
                 relations: relations.clone(),
                 stars: stars.clone(),
+                mixed: mixed.clone(),
             };
             let cte_plan = plan_query(&cte.query, &earlier, functions, temporal)?;
-            let (info, star) = infer_subquery_relation_and_star(
+            let (info, output) = infer_subquery_output(
                 &earlier,
                 &name,
                 &cte.query,
@@ -176,9 +176,12 @@ fn plan_query_at(
                 temporal,
             )?;
             // The outer query reads the body by its output names.
-            let body = body_under_column_list(cte_plan, &name, &star, info.open_schema, &declared)?;
+            let body = body_under_column_list(cte_plan, &name, &output, &declared)?;
             definitions.push((name.clone(), body));
-            stars.push((name.clone(), rename_star_columns(star, &declared)));
+            if output.mixed {
+                mixed.push(name.clone());
+            }
+            stars.push((name.clone(), rename_star_columns(output.columns, &declared)));
             relations.push((name, rename_output_columns(info, &declared)));
         }
 
@@ -187,6 +190,7 @@ fn plan_query_at(
             inner: catalog,
             relations,
             stars,
+            mixed,
         };
         let outer = plan_query_at(
             &inner_query,

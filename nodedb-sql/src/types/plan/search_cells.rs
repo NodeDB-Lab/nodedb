@@ -25,13 +25,15 @@ impl SqlPlan {
             | SqlPlan::MultiVectorSearch { .. } => true,
             // A pass-through tail (e.g. `ORDER BY sparse_score(...) ASC` or
             // `ORDER BY vector_distance(...) DESC`) keeps the inner search's
-            // `distance` and `_surrogate` cells on every emitted row.
+            // `distance` and `_surrogate` cells on every emitted row. A list
+            // that names an entry beside its star is a SELECT list of its
+            // own, and returns the columns it spells.
             SqlPlan::Subquery {
                 input, projection, ..
             } if projection.is_empty()
                 || projection
                     .iter()
-                    .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_))) =>
+                    .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_))) =>
             {
                 input.carries_search_cells()
             }

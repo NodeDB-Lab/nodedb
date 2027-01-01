@@ -2,6 +2,8 @@
 
 //! Output-column inference for derived, LATERAL, and CTE relations.
 
+use std::collections::HashSet;
+
 use sqlparser::ast::{self, Expr, SelectItem, SelectItemQualifiedWildcardKind, SetExpr};
 
 use crate::error::{Result, SqlError};
@@ -10,8 +12,8 @@ use crate::parser::normalize::{normalize_ident, normalize_object_name_checked};
 use crate::planner::compare_type::{OperandType, PgType, function_arg_type};
 use crate::planner::cte::join_constraint;
 use crate::resolver::ColumnScope;
-use crate::resolver::columns::TableScope;
-use crate::resolver::star::relation_star;
+use crate::resolver::columns::{ResolvedTable, TableScope};
+use crate::resolver::star::scope_star;
 use crate::temporal::TemporalScope;
 use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlCatalog, SqlDataType, SqlPlan};
 use nodedb_types::columnar::{FloatWidth, IntWidth};
@@ -53,11 +55,32 @@ pub fn infer_subquery_relation_and_star(
     functions: &FunctionRegistry,
     temporal: TemporalScope,
 ) -> Result<(CollectionInfo, Vec<ColumnInfo>)> {
-    let (mut projected, open_schema) = infer_projection(catalog, query, functions, temporal)?;
+    infer_subquery_output(catalog, alias, query, plan, functions, temporal)
+        .map(|(info, output)| (info, output.columns))
+}
+
+/// The relation a subquery alias exposes, as [`infer_subquery_relation`]
+/// gives it, and the columns its body returns with the origin of each.
+pub(crate) fn infer_subquery_output(
+    catalog: &dyn SqlCatalog,
+    alias: &str,
+    query: &ast::Query,
+    plan: Option<&SqlPlan>,
+    functions: &FunctionRegistry,
+    temporal: TemporalScope,
+) -> Result<(CollectionInfo, BodyOutput)> {
+    let (mut projected, reach) = infer_projection(catalog, query, functions, temporal)?;
+    let open_schema = reach.is_open();
     for column in &mut projected {
         column.info.is_primary_key = false;
     }
-    let star: Vec<ColumnInfo> = projected.iter().map(|c| c.info.clone()).collect();
+    let listed = || projected.iter().filter(|c| !c.name_only);
+    let output = BodyOutput {
+        columns: listed().map(|c| c.info.clone()).collect(),
+        origins: listed().map(|c| c.origin.clone()).collect(),
+        open: open_schema,
+        mixed: reach == StarFields::Mixed,
+    };
     // `USING (k)` makes one `k` of the two, so the name is not ambiguous. The
     // star keeps both cells, as the body's rows do.
     let mut columns: Vec<ColumnInfo> = projected
@@ -99,7 +122,7 @@ pub fn infer_subquery_relation_and_star(
         text_indexes: None,
         vector_indexes: None,
     };
-    Ok((info, star))
+    Ok((info, output))
 }
 
 /// `star` renamed by the column alias list `names`, as
@@ -192,6 +215,48 @@ struct ProjectedColumn {
     info: ColumnInfo,
     /// Whether a star lists it as the right side's copy of a `USING` column.
     using_copy: bool,
+    /// Whether it only makes a `USING` name resolve. A star over an open
+    /// schema reads it from the rows and does not list it.
+    name_only: bool,
+    origin: ColumnOrigin,
+}
+
+/// The fields a query's rows can hold that its columns do not list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StarFields {
+    None,
+    /// The undeclared fields of one relation.
+    OneRelation,
+    /// The undeclared fields of two or more relations. No catalog tells which
+    /// of them holds a field.
+    Mixed,
+}
+
+impl StarFields {
+    fn is_open(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// What puts a column in a SELECT list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ColumnOrigin {
+    /// An entry of its own.
+    Entry,
+    /// A star over the relation a join's merged rows key by this qualifier.
+    Star(String),
+}
+
+/// The columns the body of a CTE or a derived table returns, in order.
+#[derive(Debug, Clone)]
+pub(crate) struct BodyOutput {
+    pub columns: Vec<ColumnInfo>,
+    /// The origin of each column, parallel to `columns`.
+    pub origins: Vec<ColumnOrigin>,
+    /// Whether the body's rows can hold more columns than `columns` lists.
+    pub open: bool,
+    /// Whether those further columns come from two or more relations.
+    pub mixed: bool,
 }
 
 impl ProjectedColumn {
@@ -199,6 +264,16 @@ impl ProjectedColumn {
         Self {
             info,
             using_copy: false,
+            name_only: false,
+            origin: ColumnOrigin::Entry,
+        }
+    }
+
+    /// A column a star over `table` lists.
+    fn starred(info: ColumnInfo, table: &ResolvedTable) -> Self {
+        Self {
+            origin: ColumnOrigin::Star(table.ref_name().to_owned()),
+            ..Self::named(info)
         }
     }
 }
@@ -228,7 +303,7 @@ fn infer_projection(
     query: &ast::Query,
     functions: &FunctionRegistry,
     temporal: TemporalScope,
-) -> Result<(Vec<ProjectedColumn>, bool)> {
+) -> Result<(Vec<ProjectedColumn>, StarFields)> {
     let Some(with) = &query.with else {
         return infer_body(catalog, &query.body, functions, temporal);
     };
@@ -245,6 +320,7 @@ fn infer_projection(
     }
     let mut relations = Vec::with_capacity(with.cte_tables.len());
     let mut stars = Vec::with_capacity(with.cte_tables.len());
+    let mut mixed = Vec::new();
     for cte in &with.cte_tables {
         let name = crate::reserved::check_ast_identifier(&cte.alias.name)?;
         let declared: Vec<String> = cte
@@ -257,17 +333,21 @@ fn infer_projection(
             inner: catalog,
             relations: relations.clone(),
             stars: stars.clone(),
+            mixed: mixed.clone(),
         };
-        let (info, star) = infer_subquery_relation_and_star(
-            &earlier, &name, &cte.query, None, functions, temporal,
-        )?;
-        stars.push((name.clone(), rename_star_columns(star, &declared)));
+        let (info, output) =
+            infer_subquery_output(&earlier, &name, &cte.query, None, functions, temporal)?;
+        if output.mixed {
+            mixed.push(name.clone());
+        }
+        stars.push((name.clone(), rename_star_columns(output.columns, &declared)));
         relations.push((name, rename_output_columns(info, &declared)));
     }
     let cte_catalog = crate::planner::select::CteCatalog {
         inner: catalog,
         relations,
         stars,
+        mixed,
     };
     infer_body(&cte_catalog, &query.body, functions, temporal)
 }
@@ -281,8 +361,8 @@ pub(crate) fn listed_columns(
     temporal: TemporalScope,
 ) -> Option<Vec<ColumnInfo>> {
     match infer_body(catalog, body, functions, temporal) {
-        Ok((columns, false)) => Some(columns.into_iter().map(|c| c.info).collect()),
-        Ok((_, true)) | Err(_) => None,
+        Ok((columns, StarFields::None)) => Some(columns.into_iter().map(|c| c.info).collect()),
+        Ok((_, StarFields::OneRelation | StarFields::Mixed)) | Err(_) => None,
     }
 }
 
@@ -291,7 +371,7 @@ fn infer_body(
     body: &SetExpr,
     functions: &FunctionRegistry,
     temporal: TemporalScope,
-) -> Result<(Vec<ProjectedColumn>, bool)> {
+) -> Result<(Vec<ProjectedColumn>, StarFields)> {
     match body {
         SetExpr::Select(select) => infer_select_projection(catalog, select, functions, temporal),
         SetExpr::Query(query) => infer_projection(catalog, query, functions, temporal),
@@ -304,7 +384,7 @@ fn infer_body(
         | SetExpr::Insert(_)
         | SetExpr::Update(_)
         | SetExpr::Delete(_)
-        | SetExpr::Merge(_) => Ok((Vec::new(), true)),
+        | SetExpr::Merge(_) => Ok((Vec::new(), StarFields::OneRelation)),
     }
 }
 
@@ -313,24 +393,49 @@ fn infer_select_projection(
     select: &ast::Select,
     functions: &FunctionRegistry,
     temporal: TemporalScope,
-) -> Result<(Vec<ProjectedColumn>, bool)> {
+) -> Result<(Vec<ProjectedColumn>, StarFields)> {
+    let plain =
+        crate::planner::lateral::plain::with_plain_laterals(select, catalog, functions, temporal);
+    let select = plain.as_ref();
     let scope = TableScope::resolve_from(catalog, functions, temporal, &select.from)?;
     let mut columns = Vec::new();
-    let mut open = false;
+    // The relations a star reads undeclared fields of, by reference name.
+    let mut open: HashSet<String> = HashSet::new();
+    let mut mixed = false;
+    let mut reads_fields_of = |table: &ResolvedTable| {
+        if table.info.open_schema {
+            open.insert(table.ref_name().to_string());
+            mixed |= scope.is_mixed(table);
+        }
+    };
+    let mut reads_an_unknown_relation = false;
 
     for item in &select.projection {
         match item {
             SelectItem::Wildcard(_) => {
                 let shared = using_columns(&select.from)?;
                 for table in scope.tables_in_order() {
-                    columns.extend(relation_star(catalog, table).into_iter().map(|info| {
+                    columns.extend(scope_star(catalog, &scope, table).into_iter().map(|info| {
                         let using_copy = shared
                             .iter()
                             .any(|(right, name)| right == table.ref_name() && *name == info.name);
-                        ProjectedColumn { info, using_copy }
+                        ProjectedColumn {
+                            using_copy,
+                            ..ProjectedColumn::starred(info, table)
+                        }
                     }));
-                    open |= table.info.open_schema;
+                    reads_fields_of(table);
                 }
+                columns.extend(
+                    shared
+                        .iter()
+                        .filter(|(_, name)| !columns.iter().any(|c| c.info.name == *name))
+                        .map(|(_, name)| ProjectedColumn {
+                            name_only: true,
+                            ..ProjectedColumn::named(synthetic_column(name))
+                        })
+                        .collect::<Vec<_>>(),
+                );
             }
             SelectItem::QualifiedWildcard(kind, _) => {
                 let table_ref = match kind {
@@ -340,21 +445,21 @@ fn infer_select_projection(
                     // `STRUCT<...>('x').*` expands a value, not a relation, so
                     // the names it yields are not readable from the FROM clause.
                     SelectItemQualifiedWildcardKind::Expr(_) => {
-                        open = true;
+                        reads_an_unknown_relation = true;
                         continue;
                     }
                 };
                 match scope.table_by_ref(&table_ref) {
                     Some(table) => {
                         columns.extend(
-                            relation_star(catalog, table)
+                            scope_star(catalog, &scope, table)
                                 .into_iter()
-                                .map(ProjectedColumn::named),
+                                .map(|info| ProjectedColumn::starred(info, table)),
                         );
-                        open |= table.info.open_schema;
+                        reads_fields_of(table);
                     }
                     // The qualifier names a relation of an enclosing query.
-                    None => open = true,
+                    None => reads_an_unknown_relation = true,
                 }
             }
             SelectItem::ExprWithAlias { expr, alias } => {
@@ -379,7 +484,14 @@ fn infer_select_projection(
         }
     }
 
-    Ok((columns, open))
+    let fields = if mixed || open.len() > 1 {
+        StarFields::Mixed
+    } else if reads_an_unknown_relation || !open.is_empty() {
+        StarFields::OneRelation
+    } else {
+        StarFields::None
+    };
+    Ok((columns, fields))
 }
 
 /// The column an unaliased projection item exposes.

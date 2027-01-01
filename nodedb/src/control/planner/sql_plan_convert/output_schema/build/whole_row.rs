@@ -26,7 +26,9 @@ use super::super::lateral_star::{LateralInner, lateral_star_sides};
 
 /// The schema a star over `plan` announces, when `plan` keeps every field
 /// under an empty SELECT list. `None` for any other plan.
-pub(super) fn whole_row_schema<C: SqlCatalog + ?Sized>(
+pub(in crate::control::planner::sql_plan_convert::output_schema) fn whole_row_schema<
+    C: SqlCatalog + ?Sized,
+>(
     plan: &SqlPlan,
     catalog: &C,
     database_id: nodedb_types::DatabaseId,

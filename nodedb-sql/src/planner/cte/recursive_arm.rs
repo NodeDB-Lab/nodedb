@@ -83,6 +83,7 @@ pub(super) fn plan_arm(
         inner: ctx.catalog,
         relations: vec![(ctx.cte_name.to_owned(), info)],
         stars: vec![(ctx.cte_name.to_owned(), star)],
+        mixed: Vec::new(),
     };
     let arm_ctx = ArmContext {
         catalog: &catalog,

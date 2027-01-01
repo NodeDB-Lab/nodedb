@@ -274,3 +274,60 @@ fn a_with_definition_reads_an_earlier_one() {
         "{outer:?}"
     );
 }
+
+/// `users` and `orders` accept any field and declare none. The star of their
+/// join holds the fields of both, so a field it reads has no known owner.
+#[test]
+fn an_undeclared_field_of_two_open_relations_is_ambiguous_through_a_star() {
+    let star = "SELECT * FROM users u JOIN orders o ON u.k = o.k";
+    for sql in [
+        format!("SELECT q.name FROM ({star}) q"),
+        format!("SELECT name FROM ({star}) q"),
+        format!("SELECT q.id2 FROM ({star}) q WHERE q.name = 'x'"),
+        format!("SELECT count(*) FROM ({star}) q GROUP BY q.name"),
+        format!("SELECT p.name FROM (SELECT * FROM ({star}) q) p"),
+        format!("WITH q AS ({star}) SELECT q.name FROM q"),
+        format!("SELECT a.id2 FROM articles a JOIN ({star}) q ON q.name = a.title"),
+        "SELECT q.name FROM (SELECT u.*, o.* FROM users u JOIN orders o ON u.k = o.k) q".into(),
+    ] {
+        assert!(
+            matches!(
+                try_plan_select_sql(&sql),
+                Err(SqlError::AmbiguousColumn { .. })
+            ),
+            "{sql}"
+        );
+    }
+}
+
+/// A field has an owner when one relation alone can hold it, when the inner
+/// list names it, or when `USING` joins both sides on it.
+#[test]
+fn a_field_with_one_owner_reads_through_a_star() {
+    for sql in [
+        "SELECT q.name FROM (SELECT * FROM users u JOIN articles a ON u.k = a.id) q",
+        "SELECT q.title FROM (SELECT * FROM users u JOIN articles a ON u.k = a.id) q",
+        "SELECT q.name FROM (SELECT u.*, o.name FROM users u JOIN orders o ON u.k = o.k) q",
+        "SELECT q.any FROM (SELECT u.*, o.name FROM users u JOIN orders o ON u.k = o.k) q",
+        "SELECT q.any FROM (SELECT *, u.* FROM users u) q",
+        "SELECT q.any FROM (SELECT * FROM users u WHERE u.k IN (SELECT k FROM orders)) q",
+        "SELECT q.k FROM (SELECT * FROM users u JOIN orders o USING (k)) q",
+        "SELECT q.* FROM (SELECT * FROM users u JOIN orders o ON u.k = o.k) q",
+    ] {
+        assert!(
+            try_plan_select_sql(sql).is_ok(),
+            "{sql}: {:?}",
+            try_plan_select_sql(sql)
+        );
+    }
+}
+
+#[test]
+fn a_star_takes_no_alias() {
+    for sql in ["SELECT * AS x FROM users", "SELECT u.* AS x FROM users u"] {
+        assert!(
+            matches!(try_plan_select_sql(sql), Err(SqlError::Parse { .. })),
+            "{sql}"
+        );
+    }
+}

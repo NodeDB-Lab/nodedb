@@ -135,6 +135,42 @@ fn join_child_input_inherits_its_sides_qualifier() {
     assert!(sources.contains(&("b".to_string(), "boards".to_string())));
 }
 
+/// A side that embeds a join of its own keys that join's columns by the
+/// side's alias. Each inner collection is a source under it, and the side
+/// itself, which reads no collection, is none.
+#[test]
+fn a_join_nested_on_a_side_is_attributed_to_the_sides_alias() {
+    let mut plan = hash_join(
+        Some("d"),
+        Some("b"),
+        Some(hash_join(Some("t"), Some("r"), None)),
+    );
+    let PhysicalPlan::Query(QueryOp::HashJoin {
+        left_collection, ..
+    }) = &mut plan
+    else {
+        panic!("expected a hash join");
+    };
+    *left_collection = QualifiedCollection::new(DatabaseId::DEFAULT, "");
+    let sources = plan_source_collections(&plan, DatabaseId::DEFAULT);
+    for (qualifier, collection) in [
+        ("t", "workspaces"),
+        ("r", "boards"),
+        ("d", "workspaces"),
+        ("d", "boards"),
+        ("b", "boards"),
+    ] {
+        assert!(
+            sources.contains(&(qualifier.to_string(), collection.to_string())),
+            "{qualifier}.{collection}: {sources:?}"
+        );
+    }
+    assert!(
+        sources.iter().all(|(_, collection)| !collection.is_empty()),
+        "{sources:?}"
+    );
+}
+
 /// Exchange is transparent: a gathered scan is still a single-collection
 /// plan with an empty qualifier.
 #[test]

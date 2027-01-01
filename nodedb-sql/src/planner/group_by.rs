@@ -49,7 +49,9 @@ pub fn convert_group_by_with_projection(
     let key_scope = scope.with_output_names(
         crate::planner::select::select_output_aliases(projection)
             .into_iter()
-            .filter(|alias| !is_self_alias(projection, alias)),
+            .filter(|alias| {
+                !is_self_alias(projection, alias) && !names_aggregate(projection, alias)
+            }),
     );
     let key_scope = ColumnScope::Relations(&key_scope);
     match group_by {
@@ -71,6 +73,21 @@ pub fn convert_group_by_with_projection(
             })
             .collect(),
     }
+}
+
+fn is_aggregate(expr: &ast::Expr) -> bool {
+    crate::aggregate_walk::contains_aggregate(
+        expr,
+        &crate::functions::registry::FunctionRegistry::new(),
+    )
+}
+
+/// Whether `alias` names a SELECT item that evaluates an aggregate.
+fn names_aggregate(projection: &[ast::SelectItem], alias: &str) -> bool {
+    projection.iter().any(|item| {
+        matches!(item, ast::SelectItem::ExprWithAlias { expr, alias: name }
+            if normalize_ident(name) == alias && is_aggregate(expr))
+    })
 }
 
 /// Whether `alias` is the output name of a SELECT item `col AS col` that
@@ -148,6 +165,9 @@ fn resolve_output_alias<'a>(
     projection.iter().find_map(|item| match item {
         ast::SelectItem::ExprWithAlias { expr, alias }
             if normalize_ident(alias) == needle
+                // An aggregate is no group key, so the name is a column of
+                // the input, declared or not.
+                && !is_aggregate(expr)
                 // `SELECT col AS col` resolves to itself; leaving it alone
                 // keeps the key a plain column reference.
                 && !matches!(expr, ast::Expr::Identifier(i) if normalize_ident(i) == needle) =>

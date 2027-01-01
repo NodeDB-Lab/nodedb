@@ -165,19 +165,30 @@ pub(super) fn output_name(item: &Projection) -> Option<&str> {
 ///
 /// `SELECT y.* FROM x JOIN y ...` keeps each field under `y.column`, while
 /// the outer query reads `column`. The body projects [`bare_side_star`] in
-/// place of the star, in the join itself or in the tail over it. A body with
-/// a second star, a `*`, or an entry the Control Plane computes keeps its
-/// projection.
+/// place of the star, in the join itself or in the tail over it. A `*` over
+/// one relation joined with its WHERE subqueries is that relation's star. A
+/// body with a second star, any other `*`, or an entry the Control Plane
+/// computes keeps its projection.
 pub fn side_star_body(body: &SqlPlan) -> Option<SqlPlan> {
     let mut body = body.clone();
+    let joined_around = match &body {
+        SqlPlan::Subquery { input, .. } => joined_relation(input).map(str::to_string),
+        other => joined_relation(other).map(str::to_string),
+    };
     let projection = match &mut body {
         SqlPlan::Join { projection, .. } => projection,
         SqlPlan::Subquery {
             input, projection, ..
         } => {
-            let SqlPlan::Join {
+            let (SqlPlan::Join {
                 projection: joined, ..
-            } = input.as_ref()
+            }
+            | SqlPlan::LateralTopK(LateralTopKPlan {
+                projection: joined, ..
+            })
+            | SqlPlan::LateralLoop(LateralLoopPlan {
+                projection: joined, ..
+            })) = input.as_ref()
             else {
                 return None;
             };
@@ -190,6 +201,17 @@ pub fn side_star_body(body: &SqlPlan) -> Option<SqlPlan> {
         }
         _ => return None,
     };
+    if let Some(relation) = joined_around {
+        if projection.is_empty() {
+            projection.push(Projection::Star);
+        }
+        for item in projection.iter_mut() {
+            if matches!(item, Projection::Star) {
+                *item = Projection::QualifiedStar(relation.clone());
+            }
+        }
+    }
+    *projection = bare_named(std::mem::take(projection));
     let mut side = None;
     for item in projection {
         match item {
@@ -214,6 +236,44 @@ pub fn side_star_body(body: &SqlPlan) -> Option<SqlPlan> {
         }
     }
     side.map(|_| body)
+}
+
+/// The qualifier of the one relation `plan` joins its subqueries around: a
+/// read under semi, anti and scalar joins alone. `None` for a join of two
+/// relations of the FROM clause, and for any other plan.
+fn joined_relation(plan: &SqlPlan) -> Option<&str> {
+    let SqlPlan::Join {
+        left, join_type, ..
+    } = plan
+    else {
+        return None;
+    };
+    match join_type {
+        JoinType::Semi
+        | JoinType::Anti
+        | JoinType::AntiNullAware
+        | JoinType::AntiNullAwareCorrelated
+        | JoinType::ScalarCross
+        | JoinType::ScalarLeft => {}
+        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Cross => {
+            return None;
+        }
+    }
+    match left.as_ref() {
+        SqlPlan::Scan {
+            collection, alias, ..
+        }
+        | SqlPlan::PointGet {
+            collection, alias, ..
+        }
+        | SqlPlan::RangeScan(RangeScanPlan {
+            collection, alias, ..
+        })
+        | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
+            collection, alias, ..
+        }) => Some(alias.as_deref().unwrap_or(collection)),
+        other => joined_relation(other),
+    }
 }
 
 /// The entries of `body`'s SELECT list, for a body [`side_star_body`] renamed.

@@ -205,6 +205,14 @@ pub trait SqlCatalog {
         None
     }
 
+    /// Whether the rows of the statement relation `name` hold the fields of
+    /// two or more relations with an open schema, as `SELECT *` over their
+    /// join does. No catalog tells which of them holds a field that none
+    /// declares, so a reference to such a field is ambiguous.
+    fn statement_relation_mixes_open(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Look up an array by name. Returns `None` if no array with that
     /// name is registered. The default implementation returns `None` so
     /// that catalog adapters predating array support compile without

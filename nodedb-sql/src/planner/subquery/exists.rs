@@ -62,6 +62,7 @@ pub(super) fn plan_exists_subquery(
         let mut definitions = Vec::with_capacity(with.cte_tables.len());
         let mut relations = Vec::with_capacity(with.cte_tables.len());
         let mut stars = Vec::with_capacity(with.cte_tables.len());
+        let mut mixed = Vec::new();
         for cte in &with.cte_tables {
             let name = crate::reserved::check_ast_identifier(&cte.alias.name)?;
             crate::resolver::derived::check_materialized_column_aliases(
@@ -79,9 +80,10 @@ pub(super) fn plan_exists_subquery(
                 inner: catalog,
                 relations: relations.clone(),
                 stars: stars.clone(),
+                mixed: mixed.clone(),
             };
             let cte_plan = plan_query(&cte.query, &earlier, functions, temporal)?;
-            let (info, star) = crate::resolver::derived::infer_subquery_relation_and_star(
+            let (info, output) = crate::resolver::derived::infer_subquery_output(
                 &earlier,
                 &name,
                 &cte.query,
@@ -91,11 +93,16 @@ pub(super) fn plan_exists_subquery(
             )?;
             definitions.push((
                 name.clone(),
-                crate::planner::select::rekey_join_output(cte_plan),
+                crate::planner::select::body_under_column_list(
+                    cte_plan, &name, &output, &declared,
+                )?,
             ));
+            if output.mixed {
+                mixed.push(name.clone());
+            }
             stars.push((
                 name.clone(),
-                crate::resolver::derived::rename_star_columns(star, &declared),
+                crate::resolver::derived::rename_star_columns(output.columns, &declared),
             ));
             relations.push((
                 name,
@@ -106,6 +113,7 @@ pub(super) fn plan_exists_subquery(
             inner: catalog,
             relations,
             stars,
+            mixed,
         };
         let mut stripped = subquery.clone();
         stripped.with = None;

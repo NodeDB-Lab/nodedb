@@ -180,7 +180,7 @@ impl TableScope {
                     subquery, catalog, functions, temporal,
                 )?)
             };
-            let info = crate::resolver::derived::infer_subquery_relation(
+            let (info, output) = crate::resolver::derived::infer_subquery_output(
                 catalog,
                 &alias_str,
                 subquery,
@@ -188,11 +188,15 @@ impl TableScope {
                 functions,
                 temporal,
             )?;
-            self.add(ResolvedTable {
-                name: alias_str.clone(),
-                alias: Some(alias_str),
-                info: crate::resolver::derived::rename_output_columns(info, &declared),
-            })?;
+            self.add_derived(
+                ResolvedTable {
+                    name: alias_str.clone(),
+                    alias: Some(alias_str),
+                    info: crate::resolver::derived::rename_output_columns(info, &declared),
+                },
+                crate::resolver::derived::rename_star_columns(output.columns, &declared),
+                output.mixed,
+            )?;
             return Ok(());
         }
         if let sqlparser::ast::TableFactor::Table {
@@ -224,7 +228,13 @@ impl TableScope {
             let info = catalog
                 .resolve_relation(DatabaseId::DEFAULT, &name)?
                 .ok_or_else(|| SqlError::UnknownTable { name: name.clone() })?;
-            self.add(ResolvedTable { name, alias, info })?;
+            let mixed = catalog.statement_relation_mixes_open(&name);
+            let table = ResolvedTable { name, alias, info };
+            let key = table.ref_name().to_string();
+            self.add(table)?;
+            if mixed {
+                self.mark_mixed(&key);
+            }
             return Ok(());
         }
         match factor {

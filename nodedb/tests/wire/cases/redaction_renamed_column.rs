@@ -12,7 +12,7 @@ const PASSWORD: &str = "redact-rename-secret-1";
 const SSN: &str = "123-45-6789";
 
 /// Statements that return `ssn` under another name, over `{c}`.
-const RENAMED: [&str; 10] = [
+const RENAMED: [&str; 17] = [
     "SELECT ssn AS s FROM {c}",
     "SELECT ssn AS s FROM {c} ORDER BY name",
     "SELECT ssn AS a, ssn AS b FROM {c}",
@@ -23,10 +23,21 @@ const RENAMED: [&str; 10] = [
     "SELECT u.s, b.name FROM (SELECT name, ssn AS s FROM {c}) u JOIN {c} b ON u.name = b.name",
     "SELECT name, (SELECT ssn AS s FROM {c} LIMIT 1) AS q FROM {c}",
     "SELECT name FROM {c} UNION ALL SELECT ssn AS s FROM {c}",
+    "SELECT * FROM (SELECT *, ssn AS m FROM {c}) d",
+    "SELECT d.m, d.name FROM (SELECT *, ssn AS m FROM {c}) d",
+    "SELECT x.m FROM (SELECT * FROM (SELECT *, ssn AS m FROM {c}) d) x",
+    "SELECT d.* FROM (SELECT b.name AS w, t.* FROM {c} t JOIN {c} b ON t.name = b.name) d",
+    "SELECT d.* FROM {c} x LEFT JOIN \
+     (SELECT t.*, b.name AS w FROM {c} t JOIN {c} b ON t.name = b.name) d ON 1 = 1",
+    "WITH d AS (SELECT t.*, b.name AS w FROM {c} t JOIN {c} b ON t.name = b.name) \
+     SELECT d.* FROM {c} x CROSS JOIN d",
+    "SELECT o.* FROM {c} y CROSS JOIN (SELECT d.*, x.name AS v FROM {c} x CROSS JOIN \
+     (SELECT t.*, b.name AS w FROM {c} t JOIN {c} b ON t.name = b.name) d) o",
 ];
 
 /// Statements that aggregate `ssn` under another name, over `{c}`.
-const AGGREGATED: [&str; 5] = [
+const AGGREGATED: [&str; 6] = [
+    "SELECT max(d.m) FROM (SELECT *, ssn AS m FROM {c}) d",
     "SELECT max(s) FROM (SELECT ssn AS s FROM {c}) z",
     "SELECT count(DISTINCT s) FROM (SELECT ssn AS s FROM {c}) z",
     "SELECT name, max(s) AS m FROM (SELECT name, ssn AS s FROM {c}) z GROUP BY name",
@@ -150,6 +161,12 @@ engine_test!(
     "CREATE COLLECTION rn_doc (id TEXT PRIMARY KEY, name TEXT, ssn TEXT) \
      WITH (engine='document_schemaless')",
     "INSERT INTO rn_doc (id, name, ssn) VALUES ('1', 'ali', '123-45-6789')"
+);
+engine_test!(
+    a_collection_with_no_declared_column_masks_a_renamed_column,
+    "rn_open",
+    "CREATE COLLECTION rn_open",
+    "INSERT INTO rn_open (id, name, ssn) VALUES ('1', 'ali', '123-45-6789')"
 );
 engine_test!(
     columnar_masks_a_renamed_column,

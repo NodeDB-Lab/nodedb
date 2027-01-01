@@ -9,13 +9,14 @@
 mod aggregate_placement;
 mod array_cell_geom;
 mod array_from;
+mod body_names;
 mod column_list_rename;
 mod comma_from;
 mod constant_select;
 mod cte_catalog;
 mod derived_from;
 mod derived_output;
-mod derived_star;
+
 mod distinct_on_scan;
 mod entry;
 mod entry_ann;
@@ -30,6 +31,7 @@ mod order_by;
 mod post_process;
 mod query_tail;
 mod relation_leaf;
+
 mod select_into;
 mod select_stmt;
 mod set_tail;
@@ -42,6 +44,7 @@ mod where_search_plans;
 mod where_type;
 mod window_placement;
 
+pub(crate) use body_names::emits_merged_star;
 pub(crate) use cte_catalog::CteCatalog;
 pub(crate) use derived_output::{body_under_column_list, rekey_join_output};
 pub use derived_output::{side_star_body, side_star_entries, with_side_stars};

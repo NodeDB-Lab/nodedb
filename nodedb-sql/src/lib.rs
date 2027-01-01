@@ -161,6 +161,10 @@ impl SqlCatalog for SessionTrackingCatalog<'_> {
         self.inner.statement_relation_star(name)
     }
 
+    fn statement_relation_mixes_open(&self, name: &str) -> bool {
+        self.inner.statement_relation_mixes_open(name)
+    }
+
     fn lookup_array(&self, name: &str) -> Option<crate::catalog::ArrayCatalogView> {
         self.inner.lookup_array(name)
     }

@@ -303,9 +303,7 @@ fn collect_sources(
             }
             // A join side's rows may come from a resolved child plan
             // (`*_input`) or from a local scan of `*_collection`. The side's
-            // qualifier prefixes its columns either way, so the collection is
-            // recorded unconditionally and the child, when present, is walked
-            // under that same qualifier.
+            // qualifier prefixes its columns either way.
             QueryOp::HashJoin {
                 left_collection,
                 right_collection,
@@ -316,15 +314,23 @@ fn collect_sources(
                 ..
             } => {
                 let left = left_alias.as_deref().unwrap_or(left_collection.as_str());
-                push_source(out, left, left_collection.as_str());
-                if let Some(child) = left_input {
-                    collect_sources(child, db, left, set_ops, out);
-                }
+                collect_side(
+                    left_collection,
+                    left_input.as_deref(),
+                    db,
+                    left,
+                    set_ops,
+                    out,
+                );
                 let right = right_alias.as_deref().unwrap_or(right_collection.as_str());
-                push_source(out, right, right_collection.as_str());
-                if let Some(child) = right_input {
-                    collect_sources(child, db, right, set_ops, out);
-                }
+                collect_side(
+                    right_collection,
+                    right_input.as_deref(),
+                    db,
+                    right,
+                    set_ops,
+                    out,
+                );
                 return;
             }
             // A resolved input reads the same collection as its side, and
@@ -358,7 +364,7 @@ fn collect_sources(
                 lateral_alias,
                 ..
             } => {
-                collect_sources(outer_plan, db, outer_alias, set_ops, out);
+                collect_child(outer_plan, db, outer_alias, set_ops, out);
                 push_source(out, lateral_alias, inner_collection.as_str());
                 return;
             }
@@ -410,6 +416,51 @@ fn collect_sources(
 
     if let Some(collection) = extract_collection(plan) {
         push_source(out, qualifier, collection);
+    }
+}
+
+/// Record the sources of the join side that `qualifier` names.
+///
+/// A side that only embeds a child plan has an empty `collection`. That is no
+/// source: recorded, it owns the side's columns and has no rule, and every
+/// rule of the collections behind the child is lost.
+fn collect_side(
+    collection: &QualifiedCollection,
+    child: Option<&PhysicalPlan>,
+    db: DatabaseId,
+    qualifier: &str,
+    set_ops: SetOpSources,
+    out: &mut Vec<(String, String)>,
+) {
+    if !collection.as_str().is_empty() {
+        push_source(out, qualifier, collection.as_str());
+    }
+    if let Some(child) = child {
+        collect_child(child, db, qualifier, set_ops, out);
+    }
+}
+
+/// Record the sources of `child`, whose rows a join qualifies by `qualifier`.
+///
+/// A child that joins relations of its own names each by its own qualifier,
+/// while the outer join keys the same columns by `qualifier`. So each of its
+/// collections is recorded under both. Two collections under one qualifier
+/// leave a column unattributed, and the masking pass then applies any rule
+/// that names it.
+fn collect_child(
+    child: &PhysicalPlan,
+    db: DatabaseId,
+    qualifier: &str,
+    set_ops: SetOpSources,
+    out: &mut Vec<(String, String)>,
+) {
+    let mut inner = Vec::new();
+    collect_sources(child, db, qualifier, set_ops, &mut inner);
+    for (own, collection) in &inner {
+        push_source(out, own, collection);
+        if !qualifier.is_empty() {
+            push_source(out, qualifier, collection);
+        }
     }
 }
 

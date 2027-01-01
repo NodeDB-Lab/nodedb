@@ -13,6 +13,7 @@ use nodedb_query::scan_filter::ScanFilter;
 use nodedb_query::window::WindowFuncSpec;
 
 use super::super::aggregate::{collect_columns, read_fields};
+use crate::control::planner::computed_row_key::computed_display_name;
 
 /// The clause a column read comes from, named in the refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +159,8 @@ impl NodeReads {
     ///
     /// A column that only names a stored column passes it through under its
     /// alias. It is a rename when the alias differs, and no read otherwise.
+    /// `COALESCE` of one column is that column: the planner writes a renamed
+    /// column so beside a star over an open schema.
     pub(super) fn computed_bytes(&mut self, bytes: &[u8]) -> crate::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -167,7 +170,18 @@ impl NodeReads {
             match &column.expr {
                 SqlExpr::Column(name) if *name == column.alias => {}
                 SqlExpr::Column(name) => self.renames.push((column.alias.clone(), name.clone())),
-                expr => self.expr(expr, Clause::Computed),
+                expr => match coalesced_column(expr) {
+                    // The row holds the value under the entry's internal key,
+                    // and the client reads it under the name in that key. The
+                    // value is masked under both.
+                    Some(name) => {
+                        let shown = computed_display_name(&column.alias);
+                        for output in [column.alias.as_str(), &shown] {
+                            self.renames.push((output.to_string(), name.to_string()));
+                        }
+                    }
+                    None => self.expr(expr, Clause::Computed),
+                },
             }
         }
         Ok(())
@@ -272,4 +286,17 @@ pub(super) fn decode<'a, T: zerompk::FromMessagePack<'a>>(
     zerompk::from_msgpack(bytes).map_err(|e| crate::Error::Internal {
         detail: format!("redaction check: {what} do not decode: {e}"),
     })
+}
+
+/// The column `expr` coalesces alone. Its value is the column's own.
+fn coalesced_column(expr: &SqlExpr) -> Option<&str> {
+    let values = match expr {
+        SqlExpr::Coalesce(values) => values,
+        SqlExpr::Function { name, args } if name == "coalesce" => args,
+        _ => return None,
+    };
+    match values.as_slice() {
+        [SqlExpr::Column(name)] => Some(name),
+        _ => None,
+    }
 }

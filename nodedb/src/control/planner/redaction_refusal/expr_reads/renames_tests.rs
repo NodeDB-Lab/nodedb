@@ -77,6 +77,58 @@ fn a_rename_names_its_stored_column() {
     );
 }
 
+/// The planner writes a renamed column beside an open star as `COALESCE` of
+/// that one column, under an internal key that holds the output name.
+#[test]
+fn a_coalesce_of_one_column_is_a_rename() {
+    let column = || SqlExpr::Column("ssn".to_string());
+    for expr in [
+        SqlExpr::Coalesce(vec![column()]),
+        SqlExpr::Function {
+            name: "coalesce".to_string(),
+            args: vec![column()],
+        },
+    ] {
+        let mut plan = rows_of(people(), &[]);
+        let PhysicalPlan::Query(QueryOp::ProviderScan {
+            computed_columns, ..
+        }) = &mut plan
+        else {
+            panic!("expected gathered rows");
+        };
+        *computed_columns = zerompk::to_msgpack_vec(&vec![ComputedColumn {
+            alias: "\u{0}1:s".to_string(),
+            expr,
+        }])
+        .expect("the expression encodes");
+        assert_eq!(
+            renames_of(&plan),
+            vec![ssn_under("\u{0}1:s"), ssn_under("s")]
+        );
+    }
+}
+
+/// A second value can stand in for a NULL, so the result is no column.
+#[test]
+fn a_coalesce_of_two_values_is_an_expression() {
+    let mut plan = rows_of(people(), &[]);
+    let PhysicalPlan::Query(QueryOp::ProviderScan {
+        computed_columns, ..
+    }) = &mut plan
+    else {
+        panic!("expected gathered rows");
+    };
+    *computed_columns = zerompk::to_msgpack_vec(&vec![ComputedColumn {
+        alias: "s".to_string(),
+        expr: SqlExpr::Coalesce(vec![
+            SqlExpr::Column("ssn".to_string()),
+            SqlExpr::Column("name".to_string()),
+        ]),
+    }])
+    .expect("the expression encodes");
+    assert!(renames_of(&plan).is_empty());
+}
+
 #[test]
 fn a_rename_of_a_rename_names_the_stored_column() {
     let plan = tail(rows_of(people(), &[("s", "ssn")]), &[("k", "s")]);

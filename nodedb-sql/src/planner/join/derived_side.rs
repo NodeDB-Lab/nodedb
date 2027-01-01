@@ -166,7 +166,7 @@ fn derived_body_side(
         .iter()
         .map(|column| crate::reserved::check_ast_identifier(&column.name))
         .collect::<Result<_>>()?;
-    let (info, output) = crate::resolver::derived::infer_subquery_relation_and_star(
+    let (_, output) = crate::resolver::derived::infer_subquery_output(
         catalog,
         &name,
         subquery,
@@ -174,7 +174,7 @@ fn derived_body_side(
         functions,
         temporal,
     )?;
-    let body = body_under_column_list(body, &name, &output, info.open_schema, &declared)?;
+    let body = body_under_column_list(body, &name, &output, &declared)?;
     Ok(SqlPlan::Cte(CtePlan {
         definitions: vec![(name.clone(), body)],
         outer: Box::new(SqlPlan::Scan {

@@ -246,7 +246,7 @@ fn group_key_index_for_column(
 
 fn key_expr_for_column(table: &ResolvedTable, col_name: &str, scope: &TableScope) -> SqlExpr {
     let qualifier = match scope.column_naming() {
-        ColumnNaming::JoinRow => table.row_qualifier().map(str::to_owned),
+        ColumnNaming::JoinRow => Some(table.ref_name().to_owned()),
         ColumnNaming::AsWritten => {
             if scope.single_table().is_some() {
                 None

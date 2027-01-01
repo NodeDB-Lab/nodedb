@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use nodedb_types::columnar::schema::TS_AUDIT_COLUMNS;
 
 use crate::error::{Result, SqlError};
-use crate::types::{CollectionInfo, ColumnInfo, EngineType};
+use crate::types::{CollectionInfo, ColumnInfo};
 
 pub use super::column_naming::{BareColumn, ColumnNaming};
 
@@ -23,25 +23,6 @@ impl ResolvedTable {
     /// The name to use for qualified column references.
     pub fn ref_name(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.name)
-    }
-
-    /// The qualifier a join's merged row gives this relation's columns.
-    ///
-    /// A collection or catalog relation's columns are keyed
-    /// `ref_name.column`. An `ARRAY_*` table function's rows keep bare
-    /// column names, so it has none.
-    pub fn row_qualifier(&self) -> Option<&str> {
-        match self.info.engine {
-            EngineType::Array => None,
-            EngineType::DocumentSchemaless
-            | EngineType::DocumentStrict
-            | EngineType::KeyValue
-            | EngineType::Columnar
-            | EngineType::Timeseries
-            | EngineType::Spatial
-            | EngineType::ContinuousAggregate
-            | EngineType::StreamingMaterializedView => Some(self.ref_name()),
-        }
     }
 }
 
@@ -87,6 +68,20 @@ pub struct TableScope {
     column_naming: ColumnNaming,
     /// Columns coalesced by `JOIN ... USING (...)` in this FROM clause.
     pub(super) using_columns: HashMap<String, crate::resolver::using_columns::UsingBinding>,
+    /// What the query text of a derived table says beyond its columns, by
+    /// reference name.
+    derived: HashMap<String, DerivedFacts>,
+}
+
+/// What a scope records of a derived table or CTE beside its relation.
+#[derive(Debug, Default, Clone)]
+struct DerivedFacts {
+    /// The columns a star over it lists, when they differ from the
+    /// relation's columns.
+    star: Option<Vec<ColumnInfo>>,
+    /// Whether its rows mix two open schemas, so no relation is known to hold
+    /// a field that none declares.
+    mixed: bool,
 }
 
 impl TableScope {
@@ -105,6 +100,44 @@ impl TableScope {
         self.order.push(key.clone());
         self.tables.insert(key, table);
         Ok(())
+    }
+
+    /// Add a derived table, whose star lists `star`. `mixed` holds when its
+    /// rows hold the fields of two or more relations with an open schema.
+    pub(super) fn add_derived(
+        &mut self,
+        table: ResolvedTable,
+        star: Vec<ColumnInfo>,
+        mixed: bool,
+    ) -> Result<()> {
+        let key = table.ref_name().to_string();
+        self.add(table)?;
+        let star = Some(star);
+        self.derived.insert(key, DerivedFacts { star, mixed });
+        Ok(())
+    }
+
+    /// Record that the rows of the relation referenced as `key` mix two open
+    /// schemas.
+    pub(super) fn mark_mixed(&mut self, key: &str) {
+        self.derived.entry(key.to_string()).or_default().mixed = true;
+    }
+
+    /// The columns a star over `table` lists, when this scope recorded them.
+    pub(super) fn derived_star(&self, table: &ResolvedTable) -> Option<&[ColumnInfo]> {
+        self.derived.get(table.ref_name())?.star.as_deref()
+    }
+
+    /// Whether the rows of `table` mix two open schemas.
+    pub(super) fn is_mixed(&self, table: &ResolvedTable) -> bool {
+        self.derived
+            .get(table.ref_name())
+            .is_some_and(|facts| facts.mixed)
+    }
+
+    /// Whether `column` is a field of `table` whose owner is not known.
+    fn has_no_owner(&self, table: &ResolvedTable, column: &str) -> bool {
+        self.is_mixed(table) && !table.info.columns.iter().any(|c| c.name == column)
     }
 
     /// Add a relation that only a qualified reference reaches.
@@ -161,7 +194,7 @@ impl TableScope {
     }
 
     fn validate_column(&self, table: &ResolvedTable, column: &str) -> Result<()> {
-        if Self::is_ambiguous_in_table(table, column) {
+        if Self::is_ambiguous_in_table(table, column) || self.has_no_owner(table, column) {
             return Err(SqlError::AmbiguousColumn {
                 column: column.into(),
             });
@@ -331,6 +364,8 @@ impl TableScope {
     ///   an implicit column): it resolves there.
     /// - None declares it and two or more accept any name: refused as
     ///   ambiguous. Picking one would read NULL for a field the other holds.
+    ///   A derived table that selects `*` from two such relations counts as
+    ///   two.
     /// - None accepts it: the enclosing query's scope is tried, else the
     ///   column is unknown.
     pub fn resolve_bare(&self, column: &str) -> Result<BareColumn<'_>> {
@@ -372,6 +407,9 @@ impl TableScope {
             .filter(|table| self.column_exists(table, col))
             .collect();
         match accepting.as_slice() {
+            &[table] if self.has_no_owner(table, col) => Err(SqlError::AmbiguousColumn {
+                column: col.to_string(),
+            }),
             &[table] => Ok(BareColumn::Relation(table)),
             [] => match &self.outer {
                 Some(outer) => outer.resolve_bare(col).map(|_| BareColumn::Outer),
@@ -715,13 +753,16 @@ mod tests {
     }
 
     #[test]
-    fn array_relation_columns_carry_no_qualifier() {
+    fn array_relation_columns_carry_the_qualifier_of_their_call() {
         let scope = join_scope(vec![
             ("a", strict_collection("articles", vec!["id", "title"])),
             ("g", array_relation("genome", vec!["chrom", "qual"])),
         ]);
-        assert_eq!(scope.bare_column_qualifier("qual").expect("resolves"), None);
-        assert_eq!(scope.qualified_column_qualifier("g"), None);
+        assert_eq!(
+            scope.bare_column_qualifier("qual").expect("resolves"),
+            Some("g".to_string())
+        );
+        assert_eq!(scope.qualified_column_qualifier("g"), Some("g".to_string()));
         assert_eq!(scope.qualified_column_qualifier("a"), Some("a".to_string()));
     }
 

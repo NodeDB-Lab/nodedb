@@ -31,7 +31,7 @@ use nodedb_sql::types::{
     RangeScanPlan, RecursiveScanPlan, SqlPlan, TextSearchPlan, TimeseriesScanPlan,
 };
 
-use super::build::build_output_schema;
+use super::build::{build_output_schema, whole_row_schema};
 use super::cte_types::{CteTypesCatalog, runnable_branch};
 use crate::control::server::response_shape::schema::{CpComputedColumn, OutputSchema};
 
@@ -174,13 +174,17 @@ fn star_order_known(
     }
 }
 
-/// Whether every column of `body`'s output has a known position.
+/// Whether every column of `body`'s output has a known position. A read with
+/// no SELECT list keeps every stored field, as a star over its source does.
 fn body_order_known(
     body: &SqlPlan,
     catalog: &dyn SqlCatalog,
     database_id: nodedb_types::DatabaseId,
     ctes: &[(String, bool)],
 ) -> Result<bool, SqlError> {
+    if let Some(rows) = whole_row_schema(body, catalog, database_id)? {
+        return Ok(rows.star.expanded || star_order_known(body, catalog, database_id, ctes)?);
+    }
     let schema = build_output_schema(std::slice::from_ref(body), catalog, database_id, None)?;
     Ok(!schema.is_star || star_order_known(body, catalog, database_id, ctes)?)
 }

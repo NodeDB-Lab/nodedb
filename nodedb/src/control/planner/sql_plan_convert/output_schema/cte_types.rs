@@ -162,11 +162,12 @@ impl<'a> CteTypesCatalog<'a> {
                 }
             }
         }
-        let Some((_, body)) = self
-            .bodies
-            .iter()
-            .find(|(name, _)| nodedb_sql::planner::cte::reads_cte_body_unchanged(plan, name))
-        else {
+        let Some((name, _)) = self.plans.iter().find(|(name, body)| {
+            nodedb_sql::planner::cte::reads_cte_body_unchanged(plan, name, body)
+        }) else {
+            return schema;
+        };
+        let Some((_, body)) = self.bodies.iter().find(|(of, _)| of == name) else {
             return schema;
         };
         for column in &mut schema.columns {
@@ -253,11 +254,15 @@ fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, Out
         }
         beside.push(column.display_name.clone());
         // A computed entry under an internal key is written under that key,
-        // which no star column shares.
+        // which no star column shares. The value of a scalar subquery is read
+        // from such a key, and its entry writes it under the output name.
         if column
             .lookup_key
             .starts_with(nodedb_query::expr::COMPUTED_KEY_MARK)
         {
+            if renames_a_column(&mut plan, &column.display_name) {
+                column.lookup_key.clone_from(&column.display_name);
+            }
             continue;
         }
         column.lookup_key = if starred.contains(&column.display_name) {
@@ -282,6 +287,16 @@ fn bare_side_star(body: &SqlPlan, schema: &OutputSchema) -> Option<(SqlPlan, Out
         span.sides.clear();
     }
     Some((plan, schema))
+}
+
+/// Whether `body`'s SELECT list reads a column and names it `name`.
+fn renames_a_column(body: &mut SqlPlan, name: &str) -> bool {
+    nodedb_sql::planner::select::side_star_entries(body)
+        .iter()
+        .any(|entry| {
+            matches!(entry, Projection::Computed { expr: SqlExpr::Column { .. }, alias }
+                if alias == name)
+        })
 }
 
 /// Emit the entry of `body`'s SELECT list named `name` under its qualified
