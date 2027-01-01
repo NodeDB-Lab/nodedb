@@ -174,6 +174,7 @@ mod define_field_type_update;
 mod delete_limit;
 mod derived_aliased_column_type;
 mod derived_join_output_names;
+mod derived_star_names;
 mod derived_star_projection_order;
 mod describe_columns_539;
 mod distinct_on_single_table;

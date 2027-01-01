@@ -257,8 +257,8 @@ pub(super) fn convert_cte(
     convert_one(&resolved, tenant_id, ctx)
 }
 
-/// `definitions` with each star of one join side emitted under bare column
-/// names. `None` when no definition selects such a star.
+/// `definitions` with each body that selects a star emitted under its output
+/// names. `None` when no definition selects a star.
 fn definitions_by_output_name(
     definitions: &[(String, SqlPlan)],
     tenant_id: TenantId,
@@ -266,7 +266,7 @@ fn definitions_by_output_name(
 ) -> crate::Result<Option<Vec<(String, SqlPlan)>>> {
     if !definitions
         .iter()
-        .any(|(_, body)| nodedb_sql::planner::select::side_star_body(body).is_some())
+        .any(|(_, body)| super::output_schema::named_rows::selects_star(body))
     {
         return Ok(None);
     }

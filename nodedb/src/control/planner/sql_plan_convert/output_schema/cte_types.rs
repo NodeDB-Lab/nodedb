@@ -109,6 +109,7 @@ impl<'a> CteTypesCatalog<'a> {
                 Some((plan, schema)) => (plan, schema),
                 None => (body.clone(), schema),
             };
+            let (plan, schema) = super::named_rows::named_rows(plan, schema);
             overlay.plans.push((name.clone(), plan));
             overlay
                 .relations
