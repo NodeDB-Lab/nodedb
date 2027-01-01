@@ -229,7 +229,7 @@ NodeDB embeds a Cypher-subset pattern engine. MATCH queries arrive through any p
 | `OPTIONAL MATCH`                 | LEFT JOIN semantics — preserves rows with no match.                      |
 | `WHERE`                          | Filter on bound variables. Supports `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, `IN`, `NOT IN`, `AND`, `OR`, and `NOT` under SQL 3VL. |
 | `WHERE NOT EXISTS { MATCH ... }` | Anti-join — exclude rows matching a sub-pattern.                         |
-| `RETURN`                         | Project bindings and `id(r)`. Supports aliases (`AS`). Default: all bound variables. |
+| `RETURN`                         | Project bindings, `id(r)` and [aggregates](#aggregates-in-return). Supports aliases (`AS`). Default: all bound variables. |
 | `ORDER BY`                       | Sort the merged results. `ASC` or `DESC`. NULLs last for `ASC`, first for `DESC`. |
 | `LIMIT`                          | Cap the merged result count, after `ORDER BY` and `OFFSET`.              |
 | `OFFSET`                         | Skip rows of the ordered, merged result. Follows `LIMIT`.                |
@@ -240,7 +240,7 @@ Multiple comma-separated patterns in one `MATCH` clause act as self-joins. Trail
 
 `WHERE` predicates follow SQL Kleene three-valued logic (`= NULL`, `!= NULL`, and `NOT (x = NULL)` evaluate to unknown and do not match; use `IS NULL` / `IS NOT NULL`).
 
-`ORDER BY` and `LIMIT` apply to the whole result, merged from every core and shard. An `ORDER BY` key need not be a `RETURN` column. It can also name a `RETURN` alias. `ORDER BY` compares typed values: numbers by value across integer, float and Decimal, text by its bytes.
+`ORDER BY` and `LIMIT` apply to the whole result, merged from every core and shard. An `ORDER BY` key need not be a `RETURN` column, unless `RETURN` holds an aggregate. It can also name a `RETURN` alias. `ORDER BY` compares typed values: numbers by value across integer, float and Decimal, text by its bytes.
 
 ```sql
 MATCH (a)-[r:transfers_to]->(b) IN 'accounts'
@@ -249,6 +249,32 @@ RETURN a, b, id(r) AS edge_id, r.at
 ORDER BY r.amount DESC
 LIMIT 10 OFFSET 20
 ```
+
+### Aggregates in RETURN
+
+`RETURN` accepts `count`, `sum`, `avg`, `min` and `max`. Every `RETURN` column that is not an aggregate is a grouping key. There is no `GROUP BY` clause.
+
+```sql
+MATCH (a)-[r:knows]->(b) IN 'people'
+RETURN a.name, count(*) AS friends, sum(r.w) AS total
+ORDER BY friends DESC
+LIMIT 10;
+```
+
+| Form | Result |
+| --- | --- |
+| `count(*)` | The number of matches |
+| `count(x)` | The number of matches where `x` is not NULL. `x` is a variable, a property or `id(r)` |
+| `count(DISTINCT x)` | The number of different non-NULL values. `7` and `7.0` are one value |
+| `sum(x)`, `avg(x)` | The exact sum or mean of the non-NULL values. A value that is not a number is refused |
+| `min(x)`, `max(x)` | The smallest or largest non-NULL value, in the order `ORDER BY` uses |
+
+- **Scope:** An aggregate runs once over the whole result, merged from every core and shard.
+- **No match, no grouping key:** One row. `count` is `0` and every other aggregate is NULL.
+- **No match, with a grouping key:** No row.
+- **NULL keys:** Matches whose grouping key is NULL form one group.
+- **`ORDER BY`:** A key must be a `RETURN` column, its alias, or an aggregate.
+- **Refused:** Any other function, such as `collect` or `string_agg`, fails with SQLSTATE `0A000`. Arithmetic over an aggregate, such as `count(*) + 1`, does not parse.
 
 ### Examples
 
