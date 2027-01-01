@@ -208,6 +208,7 @@ fn event_source_preserved_through_write_event() {
             .ok()
             .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok()),
         image_fault: None,
+        crdt_bytes: Vec::new(),
     };
     // After leader failover, new leader's Event Plane replays from WAL.
     // The replayed events have source: User → triggers fire.
