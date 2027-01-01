@@ -29,7 +29,7 @@ use rust_decimal::Decimal;
 pub const INDEX_FORMAT_VERSION_KEY: &str = "__meta:index_format_version";
 
 /// Current versioned secondary-index value format.
-pub const INDEX_FORMAT_VERSION_VALUE: &[u8] = b"2";
+pub const INDEX_FORMAT_VERSION_VALUE: &[u8] = b"3";
 
 /// Ends an encoded text. Below every character an escaped text holds.
 const TEXT_END: char = '\u{1}';
@@ -75,6 +75,15 @@ fn ieee_ordered_u64(value: f64) -> u64 {
     } else {
         bits ^ (1u64 << 63)
     }
+}
+
+/// The `f64` whose [`ieee_ordered_u64`] is `ordered`.
+pub(super) fn f64_of_ordered(ordered: u64) -> f64 {
+    f64::from_bits(if (ordered >> 63) != 0 {
+        ordered ^ (1u64 << 63)
+    } else {
+        !ordered
+    })
 }
 
 /// Encode a finite or infinite `f64`. Returns `None` for `NaN`.
@@ -205,13 +214,7 @@ fn decode_text(text: &str) -> Option<String> {
 
 fn decode_number(number: &str) -> Option<String> {
     let (hex, tie) = number.split_at_checked(16)?;
-    let ordered = u64::from_str_radix(hex, 16).ok()?;
-    let bits = if (ordered >> 63) != 0 {
-        ordered ^ (1u64 << 63)
-    } else {
-        !ordered
-    };
-    let nearest = f64::from_bits(bits);
+    let nearest = f64_of_ordered(u64::from_str_radix(hex, 16).ok()?);
     let (sign, digits) = tie.split_at_checked(1)?;
     if sign == "8" {
         // The text of an `f64` ends its digits early and fills with zeros. A

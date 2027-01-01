@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! Startup upgrade of pre-v2 secondary-index entries.
+//! Startup upgrade of secondary-index entries of an older format.
 
 use nodedb_physical::physical_plan::StorageMode;
 use nodedb_types::columnar::{ColumnType, StrictSchema};
-use nodedb_types::{TenantId, Value};
+use nodedb_types::{NdbDateTime, NdbDuration, TenantId, Value};
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::engine::document::store::extract::normalize_path;
 
 impl CoreLoop {
-    /// Upgrade pre-v2 `INDEXES_VERSIONED` entries on startup in place into the
-    /// v2 order-preserving value encoding, preserving every entry's
+    /// Upgrade the `INDEXES_VERSIONED` entries of an older format on startup,
+    /// in place, preserving every entry's
     /// exact `(doc_id, sys_from)` and `TAG_LIVE`/`TAG_TOMBSTONE` byte.
     ///
-    /// A pre-v2 entry holds only the text of its value. The type comes from the
+    /// An older entry gives only the text of its value. The type comes from the
     /// stored row, then from the strict column declaration. An entry with
     /// neither stays text.
     pub(in crate::data) fn migrate_secondary_index_format(&mut self) -> crate::Result<()> {
         let configs = &self.doc_configs;
         let sparse = &self.sparse;
-        self.sparse.migrate_indexes_in_place_to_v2(|entry| {
+        self.sparse.migrate_indexes_in_place(|entry| {
             let key = (
                 crate::types::DatabaseId::new(entry.database_id),
                 TenantId::new(entry.tenant),
@@ -47,7 +47,7 @@ impl CoreLoop {
     }
 }
 
-/// The typed value the pre-v2 index text `text` of `field` stands for.
+/// The typed value the older index text `text` of `field` stands for.
 fn legacy_value(
     field: &str,
     text: &str,
@@ -86,6 +86,9 @@ fn legacy_value(
             ColumnType::Int64 => parse_as(text, &Value::Integer(0)),
             ColumnType::Float64 => parse_as(text, &Value::Float(0.0)),
             ColumnType::Decimal(_) => parse_as(text, &Value::Decimal(Default::default())),
+            ColumnType::Timestamp => NdbDateTime::parse(text).map(Value::NaiveDateTime),
+            ColumnType::Timestamptz => NdbDateTime::parse(text).map(Value::DateTime),
+            ColumnType::Duration => NdbDuration::parse(text).map(Value::Duration),
             _ => None,
         });
     declared
@@ -100,6 +103,9 @@ fn parse_as(text: &str, sample: &Value) -> Option<Value> {
         Value::Integer(_) => text.parse().ok().map(Value::Integer),
         Value::Float(_) => text.parse().ok().map(Value::Float),
         Value::Decimal(_) => text.parse().ok().map(Value::Decimal),
+        Value::NaiveDateTime(_) => NdbDateTime::parse(text).map(Value::NaiveDateTime),
+        Value::DateTime(_) => NdbDateTime::parse(text).map(Value::DateTime),
+        Value::Duration(_) => NdbDuration::parse(text).map(Value::Duration),
         _ => Some(Value::String(text.to_string())),
     }
 }

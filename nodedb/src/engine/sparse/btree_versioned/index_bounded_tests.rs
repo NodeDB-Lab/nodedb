@@ -235,7 +235,7 @@ fn legacy_migration_preserves_text_looks_like_number_or_prefix() {
     for raw in ["123", "007", "true", "s:foo"] {
         let key = format!("0:1:c:f:{raw}:00000001\x0000000000000000000001");
         let rewritten =
-            rewrite_legacy_index_key(&key, &|entry| Value::String(entry.value.to_string()))
+            rewrite_legacy_index_key(&key, false, &|entry| Value::String(entry.value.to_string()))
                 .expect("rewritten");
         assert_eq!(
             rewritten,
@@ -323,5 +323,68 @@ fn text_ranges_hold_a_value_that_starts_the_bound() {
                 "from {bound:?}, inclusive {inclusive}"
             );
         }
+    }
+}
+
+/// A store of format 2 filed a number under its nearest `f64` with a distance,
+/// a decimal as text, and a text with no end mark. Each entry moves to the key
+/// a lookup of the current format asks for, once.
+#[test]
+fn a_store_of_format_2_moves_to_the_current_keys() {
+    let (_dir, engine) = test_engine();
+    let decimal: Value = Value::Decimal("1.10".parse().expect("decimal"));
+    let rows = [
+        ("s:a", Value::String("a".into())),
+        ("s:a b", Value::String("a b".into())),
+        ("s:n:7", Value::String("n:7".into())),
+        ("s:1.10", decimal),
+        ("b:1", Value::Bool(true)),
+        ("n:c0140000000000008000", Value::Integer(5)),
+        ("n:c0040000000000008000", Value::Float(2.5)),
+        ("n:3fffffffffffffff8000", Value::Integer(-2)),
+        ("n:c3400000000000008001", Value::Integer((1 << 53) + 1)),
+        ("n:c3e00000000000007fff", Value::Integer(i64::MAX)),
+    ];
+    let key_of = |at: usize| StorageKey::for_surrogate(nodedb_types::Surrogate::new(at as u32));
+    for (at, (old, _)) in rows.iter().enumerate() {
+        engine
+            .versioned_index_put(VersionedIndexEntry {
+                database_id: 0,
+                tenant: 0,
+                coll: "c",
+                field: "f",
+                value: old,
+                doc_id: &key_of(at),
+                sys_from: 1,
+            })
+            .expect("put");
+    }
+    let txn = engine.db.begin_write().expect("txn");
+    txn.open_table(INDEXES_VERSIONED)
+        .expect("table")
+        .insert(INDEX_FORMAT_VERSION_KEY, b"2".as_slice())
+        .expect("version");
+    txn.commit().expect("commit");
+
+    let typed = |entry: LegacyIndexEntry<'_>| {
+        let stored = &rows[entry.doc_id.surrogate().as_u32() as usize].1;
+        match stored {
+            Value::Bool(_) => Value::Bool(entry.value == "true"),
+            Value::Integer(_) => Value::Integer(entry.value.parse().expect("integer")),
+            Value::Float(_) => Value::Float(entry.value.parse().expect("float")),
+            Value::Decimal(_) => Value::Decimal(entry.value.parse().expect("decimal")),
+            _ => Value::String(entry.value.to_string()),
+        }
+    };
+    engine.migrate_indexes_in_place(typed).expect("migrate");
+    assert!(!engine.index_format_needs_rebuild().expect("version"));
+    // A second start leaves the keys alone.
+    engine.migrate_indexes_in_place(typed).expect("again");
+    for (at, (old, value)) in rows.iter().enumerate() {
+        let key = encode_index_value(value).expect("key");
+        let found = engine
+            .versioned_index_lookup_as_of(0, 0, "c", "f", &key, None)
+            .expect("lookup");
+        assert_eq!(found, [key_of(at)], "{old}");
     }
 }

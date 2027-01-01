@@ -12,6 +12,7 @@ use super::index::INDEXES_VERSIONED;
 use super::index_visible::{BoundedEntryQuery, for_each_visible_entry_bounded, upper_value_bound};
 use super::value_codec::{
     INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION_VALUE, encode_index_value, encode_text,
+    f64_of_ordered,
 };
 use crate::engine::sparse::btree::{SparseEngine, redb_err};
 
@@ -32,7 +33,8 @@ pub struct VersionedIndexBounded<'a> {
     pub sys_cutoff: Option<i64>,
 }
 
-/// One pre-v2 index entry, for the caller that finds the type of its value.
+/// One entry of an older index format, for the caller that finds the type of
+/// its value.
 #[derive(Debug, Clone, Copy)]
 pub struct LegacyIndexEntry<'a> {
     pub database_id: u64,
@@ -131,9 +133,8 @@ impl SparseEngine {
         )
     }
 
-    /// Check whether `INDEXES_VERSIONED` holds pre-v2 entries that must be
-    /// rebuilt into the order-preserving v2 encoding. Empty stores are stamped
-    /// `v2` immediately and return `Ok(false)`.
+    /// Check whether `INDEXES_VERSIONED` holds entries of an older format. An
+    /// empty store is stamped with the current version and returns `Ok(false)`.
     pub fn index_format_needs_rebuild(&self) -> crate::Result<bool> {
         let txn = self.db.begin_read().map_err(|e| redb_err("read txn", e))?;
         let t = txn
@@ -142,7 +143,7 @@ impl SparseEngine {
         let target_ver = std::str::from_utf8(INDEX_FORMAT_VERSION_VALUE)
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(2);
+            .unwrap_or(3);
         if let Some(v) = t
             .get(INDEX_FORMAT_VERSION_KEY)
             .map_err(|e| redb_err("get index format version", e))?
@@ -170,11 +171,11 @@ impl SparseEngine {
         Ok(true)
     }
 
-    /// Migrate any pre-v2 `INDEXES_VERSIONED` entries in place inside a single
-    /// write transaction, preserving every entry's exact `(doc_id, sys_from)`
+    /// Migrate the entries of an older format in place inside a single write
+    /// transaction, preserving every entry's exact `(doc_id, sys_from)`
     /// and `TAG_LIVE` / `TAG_TOMBSTONE` byte so bitemporal `AS OF` history is
     /// never lost. `resolve` gives each entry its typed value.
-    pub fn migrate_indexes_in_place_to_v2<F>(&self, resolve: F) -> crate::Result<()>
+    pub fn migrate_indexes_in_place<F>(&self, resolve: F) -> crate::Result<()>
     where
         F: Fn(LegacyIndexEntry<'_>) -> Value,
     {
@@ -189,6 +190,12 @@ impl SparseEngine {
             let mut t = txn
                 .open_table(INDEXES_VERSIONED)
                 .map_err(|e| redb_err("open table", e))?;
+            // Format 1 stored no version and no type. Format 2 tagged each
+            // value, with a decimal as text.
+            let tagged = t
+                .get(INDEX_FORMAT_VERSION_KEY)
+                .map_err(|e| redb_err("get index format version", e))?
+                .is_some_and(|version| version.value() == b"2");
             let mut rewrites: Vec<(String, String, Vec<u8>)> = Vec::new();
             for entry in t.iter().map_err(|e| redb_err("iter indexes", e))? {
                 let (k, v) = entry.map_err(|e| redb_err("iter entry", e))?;
@@ -196,7 +203,7 @@ impl SparseEngine {
                 if key == INDEX_FORMAT_VERSION_KEY {
                     continue;
                 }
-                if let Some(new_key) = rewrite_legacy_index_key(key, &resolve) {
+                if let Some(new_key) = rewrite_legacy_index_key(key, tagged, &resolve) {
                     rewrites.push((key.to_string(), new_key, v.value().to_vec()));
                 }
             }
@@ -204,7 +211,7 @@ impl SparseEngine {
                 t.remove(old_key.as_str())
                     .map_err(|e| redb_err("remove legacy index key", e))?;
                 t.insert(new_key.as_str(), val.as_slice())
-                    .map_err(|e| redb_err("insert v2 index key", e))?;
+                    .map_err(|e| redb_err("insert index key", e))?;
             }
             t.insert(INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION_VALUE)
                 .map_err(|e| redb_err("insert index format version", e))?;
@@ -231,13 +238,13 @@ impl SparseEngine {
     }
 }
 
-/// Re-encode a pre-v2 index key `"{db}:{tenant}:{coll}:{field}:{value}:{doc_id}\x00{sys_from:020}"`
-/// into v2 format using `resolve` while keeping the prefix, `doc_id`, and
+/// Re-encode an older index key `"{db}:{tenant}:{coll}:{field}:{value}:{doc_id}\x00{sys_from:020}"`
+/// into the current format using `resolve` while keeping the prefix, `doc_id`, and
 /// `sys_from` verbatim.
 ///
-/// Never skips values starting with `s:`/`n:`/`b:` because a pre-v2 store may
-/// legitimately contain text values with those prefixes.
-fn rewrite_legacy_index_key<F>(key: &str, resolve: &F) -> Option<String>
+/// `tagged` says that the value carries the type tag of format 2. An untagged
+/// value that starts with `s:`, `n:` or `b:` is text a client wrote.
+fn rewrite_legacy_index_key<F>(key: &str, tagged: bool, resolve: &F) -> Option<String>
 where
     F: Fn(LegacyIndexEntry<'_>) -> Value,
 {
@@ -257,19 +264,47 @@ where
     let value = &value_doc[..value_end];
     let doc_part = &value_doc[value_end + 1..];
     let doc_id = StorageKey::parse(doc_part)?;
+    let text = if tagged {
+        tagged_value_text(value)?
+    } else {
+        value.into()
+    };
     let typed = resolve(LegacyIndexEntry {
         database_id: db,
         tenant,
         coll,
         field,
-        value,
+        value: &text,
         doc_id,
     });
-    let encoded = encode_index_value(&typed).unwrap_or_else(|| encode_text(value));
+    let encoded = encode_index_value(&typed).unwrap_or_else(|| encode_text(&text));
     Some(format!(
         "{}{encoded}:{doc_part}\x00{sys_suffix}",
         &key[..prefix_len]
     ))
+}
+
+/// The text of a value format 2 tagged: `b:0`, `s:{text}`, or
+/// `n:{ieee_ordered_u64:016x}{distance:04x}`, where the distance of an integer
+/// from its nearest `f64` is offset by `0x8000`. `None` for a value that is
+/// none of these.
+fn tagged_value_text(value: &str) -> Option<std::borrow::Cow<'_, str>> {
+    match value.split_once(':')? {
+        ("s", text) => Some(text.into()),
+        ("b", "1") => Some("true".into()),
+        ("b", "0") => Some("false".into()),
+        ("n", number) => {
+            let (ordered, distance) = number.split_at_checked(16)?;
+            let nearest = f64_of_ordered(u64::from_str_radix(ordered, 16).ok()?);
+            let distance = i128::from(u16::from_str_radix(distance, 16).ok()?) - 0x8000;
+            Some(if distance == 0 {
+                nearest.to_string().into()
+            } else {
+                (nearest as i128 + distance).to_string().into()
+            })
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
