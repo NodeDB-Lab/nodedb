@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Streaming bounded SQL `RangeScan` execution over the v2 order-preserving
-//! versioned secondary index (`#759`).
+//! versioned secondary index.
 
 use std::ops::ControlFlow;
 

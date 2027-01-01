@@ -186,7 +186,7 @@ impl CoreLoop {
     /// Judge `incoming` against the transaction's post-state so far using the
     /// collection's incremental [`StagedUniqueCache`]: only surrogates touched
     /// since the previous statement are decoded, so N sequential inserts take
-    /// O(N) total time instead of O(N^2) (#775). COMMIT judges the whole record
+    /// O(N) total time instead of O(N^2). COMMIT judges the whole record
     /// again, since a concurrent transaction can claim the value in between.
     fn stage_statement_unique_check(
         &self,
