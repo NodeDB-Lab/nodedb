@@ -57,6 +57,7 @@ pub use helpers::{
     extract_string_literal, qualified_name,
 };
 pub(crate) use order_by::{select_output_aliases, sort_by_computed_expressions};
+pub(crate) use post_process::body_projection_mut;
 pub(crate) use query_tail::row_bounds;
 pub(crate) use select_stmt::{has_aggregation, with_projection};
 pub use set_tail::bind_set_tail_keys;

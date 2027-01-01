@@ -7,10 +7,13 @@ use crate::error::{Result, SqlError};
 use crate::types::*;
 
 use super::body_names::{
-    emits_exactly, emitted_names, own_names, with_listed_stars, with_written_renames,
+    emits_exactly, first_branch, own_names, tail_reads_of, with_listed_stars, with_written_renames,
 };
 use super::derived_output::{is_star, output_name, rekey_join_output, tail};
+use super::post_process::body_projection_mut;
+use crate::planner::nested_projection::holds_cp_entry;
 use crate::resolver::derived::BodyOutput;
+use crate::resolver::row_keys::row_keys;
 
 /// The rows of the body of relation `name`, keyed by its output names once
 /// the alias column list `declared` renames them by position.
@@ -24,7 +27,15 @@ pub(crate) fn body_under_column_list(
     declared: &[String],
 ) -> Result<SqlPlan> {
     let own;
-    let declared = if declared.is_empty() {
+    let declared = if !declared.is_empty() {
+        declared
+    } else if !output.open && is_set_operation(&body) {
+        // Each branch took its row keys when it was planned.
+        if output.columns.is_empty() || !evaluates_later(&body) {
+            return Ok(body);
+        }
+        declared
+    } else {
         match own_names(&body, output) {
             Some(names) => {
                 own = names;
@@ -35,12 +46,9 @@ pub(crate) fn body_under_column_list(
             }
             None => return Ok(rekey_join_output(body)),
         }
-    } else {
-        declared
     };
-    let body = with_listed_stars(body, output);
-    let output = output.columns.as_slice();
-    if output.is_empty() {
+    let columns = output.columns.as_slice();
+    if columns.is_empty() {
         return Err(SqlError::Unsupported {
             detail: format!(
                 "relation '{name}' has a column alias list, and its body selects no named \
@@ -48,21 +56,45 @@ pub(crate) fn body_under_column_list(
             ),
         });
     }
-    if declared.len() > output.len() {
+    if declared.len() > columns.len() {
         return Err(SqlError::InvalidColumnReference {
             detail: format!(
                 "table \"{name}\" has {} columns available but {} columns specified",
-                output.len(),
+                columns.len(),
                 declared.len()
             ),
             secondary: None,
         });
     }
-    let names: Vec<String> = output
+    let names: Vec<String> = columns
         .iter()
         .enumerate()
         .map(|(index, column)| declared.get(index).unwrap_or(&column.name).clone())
         .collect();
+    // A list that renames some columns can repeat the name of another one.
+    // Names that are keys already stay as they are.
+    let names = row_keys(names.iter().map(String::as_str));
+    if is_set_operation(&body) {
+        // The rows hold each column by its name, or by its key when two
+        // columns share the name.
+        let keys = row_keys(columns.iter().map(|column| column.name.as_str()));
+        if keys == names && !evaluates_later(&body) {
+            return Ok(body);
+        }
+        let projection = keys
+            .into_iter()
+            .zip(names)
+            .map(|(key, alias)| Projection::Computed {
+                expr: SqlExpr::Column {
+                    table: None,
+                    name: key,
+                },
+                alias,
+            })
+            .collect();
+        return Ok(tail(body, projection));
+    }
+    let body = with_listed_stars(body, output);
     if emits_exactly(&body, &names) {
         return Ok(body);
     }
@@ -75,32 +107,44 @@ pub(crate) fn body_under_column_list(
         Ok(renamed) => return Ok(renamed),
         Err(body) => rekey_join_output(*body),
     };
-    // Any remaining body (e.g. an aggregate or set operation) keys values by
-    // output name alone, so two columns of one name hold one value there.
-    let keys = emitted_names(&body)
-        .filter(|emitted| emitted.len() == output.len())
-        .unwrap_or_else(|| output.iter().map(|column| column.name.clone()).collect());
-    if let Some(twice) = keys
-        .iter()
-        .enumerate()
-        .find_map(|(i, key)| keys[..i].contains(key).then_some(key))
-    {
+    // Any other body, such as an aggregate or a set operation, keeps its rows.
+    // A tail over it reads them by their keys and writes the names.
+    let Some(reads) = tail_reads_of(&body, output) else {
         return Err(SqlError::Unsupported {
             detail: format!(
-                "relation '{name}' has a column alias list, and its body gives two columns the \
-                 name '{twice}'. Alias one of them in the body SELECT"
+                "relation '{name}' gives two columns one name, and its rows keep one value for \
+                 both. Alias one of them in the body SELECT"
             ),
         });
-    }
-    let projection = keys
+    };
+    let projection = reads
         .into_iter()
         .zip(names)
-        .map(|(name, alias)| Projection::Computed {
-            expr: SqlExpr::Column { table: None, name },
-            alias,
-        })
+        .map(|(expr, alias)| Projection::Computed { expr, alias })
         .collect();
     Ok(tail(body, projection))
+}
+
+/// Whether `body` returns the rows of a set operation as they are.
+fn is_set_operation(body: &SqlPlan) -> bool {
+    match body {
+        SqlPlan::Union { .. } | SqlPlan::Intersect { .. } | SqlPlan::Except { .. } => true,
+        SqlPlan::Cte(CtePlan { outer, .. }) => is_set_operation(outer),
+        SqlPlan::Subquery {
+            input,
+            projection,
+            window_functions,
+            ..
+        } => projection.is_empty() && window_functions.is_empty() && is_set_operation(input),
+        _ => false,
+    }
+}
+
+/// Whether the first branch of the set operation `body` leaves entries of its
+/// SELECT list to the operation. Their values have row keys of their own, so a
+/// tail writes them under the column names.
+fn evaluates_later(body: &SqlPlan) -> bool {
+    body_projection_mut(&mut first_branch(body).clone()).is_some_and(|list| holds_cp_entry(list))
 }
 
 /// Rename the body's own projection to `names` by position when the plan
@@ -160,8 +204,9 @@ fn rename_body_projection(
             distinct,
             limit,
         } => {
-            if window_functions.is_empty() && !projection.is_empty() {
-                if let Some(renamed) = rename_projection_items(&projection, names) {
+            if !projection.is_empty() {
+                if let Some(renamed) = rename_beside_windows(&projection, names, &window_functions)
+                {
                     return Ok(SqlPlan::Subquery {
                         input,
                         filters,
@@ -329,6 +374,29 @@ fn rename_projection_items(projection: &[Projection], names: &[String]) -> Optio
         .iter()
         .zip(names)
         .map(|(item, name)| renamed_item(item, name))
+        .collect()
+}
+
+/// [`rename_projection_items`] for a tail that can evaluate window functions.
+/// The entry that reads a window keeps its item, and is not renamed.
+fn rename_beside_windows(
+    projection: &[Projection],
+    names: &[String],
+    windows: &[WindowSpec],
+) -> Option<Vec<Projection>> {
+    let renamed = rename_projection_items(projection, names)?;
+    projection
+        .iter()
+        .zip(names)
+        .zip(renamed)
+        .map(|((item, name), renamed)| {
+            let window = output_name(item)
+                .filter(|output| windows.iter().any(|window| window.alias == *output));
+            match window {
+                Some(output) => (output == name).then(|| item.clone()),
+                None => Some(renamed),
+            }
+        })
         .collect()
 }
 

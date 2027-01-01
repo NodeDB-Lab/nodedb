@@ -273,6 +273,10 @@ pub(super) fn storage_columns_for_scope<C: SqlCatalog + ?Sized>(
         .zip(info.primary_key.as_deref())
         .filter(|(field, key)| field != key);
     for c in &info.columns {
+        // The type of a column that shares its name, and no column of its own.
+        if nodedb_query::expr::is_relation_row_key(&c.name) {
+            continue;
+        }
         if is_reserved_bitemporal_column(&c.name)
             || columns.iter().any(|oc| oc.display_name == c.name)
         {

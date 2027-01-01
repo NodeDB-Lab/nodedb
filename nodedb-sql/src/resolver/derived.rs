@@ -13,6 +13,7 @@ use crate::planner::compare_type::{OperandType, PgType, function_arg_type};
 use crate::planner::cte::join_constraint;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::{ResolvedTable, TableScope};
+use crate::resolver::row_keys::row_keys;
 use crate::resolver::star::scope_star;
 use crate::temporal::TemporalScope;
 use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlCatalog, SqlDataType, SqlPlan};
@@ -243,8 +244,9 @@ impl StarFields {
 pub(crate) enum ColumnOrigin {
     /// An entry of its own.
     Entry,
-    /// A star over the relation a join's merged rows key by this qualifier.
-    Star(String),
+    /// A star over the relation that a join's merged rows key by `qualifier`.
+    /// The rows of the relation hold the column under `key`.
+    Star { qualifier: String, key: String },
 }
 
 /// The columns the body of a CTE or a derived table returns, in order.
@@ -269,12 +271,19 @@ impl ProjectedColumn {
         }
     }
 
-    /// A column a star over `table` lists.
-    fn starred(info: ColumnInfo, table: &ResolvedTable) -> Self {
-        Self {
-            origin: ColumnOrigin::Star(table.ref_name().to_owned()),
-            ..Self::named(info)
-        }
+    /// The columns a star over `table` lists.
+    fn starred(star: Vec<ColumnInfo>, table: &ResolvedTable) -> Vec<Self> {
+        let keys = row_keys(star.iter().map(|column| column.name.as_str()));
+        star.into_iter()
+            .zip(keys)
+            .map(|(info, key)| Self {
+                origin: ColumnOrigin::Star {
+                    qualifier: table.ref_name().to_owned(),
+                    key,
+                },
+                ..Self::named(info)
+            })
+            .collect()
     }
 }
 
@@ -415,15 +424,18 @@ fn infer_select_projection(
             SelectItem::Wildcard(_) => {
                 let shared = using_columns(&select.from)?;
                 for table in scope.tables_in_order() {
-                    columns.extend(scope_star(catalog, &scope, table).into_iter().map(|info| {
-                        let using_copy = shared
-                            .iter()
-                            .any(|(right, name)| right == table.ref_name() && *name == info.name);
-                        ProjectedColumn {
-                            using_copy,
-                            ..ProjectedColumn::starred(info, table)
-                        }
-                    }));
+                    let star = scope_star(catalog, &scope, table);
+                    columns.extend(ProjectedColumn::starred(star, table).into_iter().map(
+                        |column| {
+                            let using_copy = shared.iter().any(|(right, name)| {
+                                right == table.ref_name() && *name == column.info.name
+                            });
+                            ProjectedColumn {
+                                using_copy,
+                                ..column
+                            }
+                        },
+                    ));
                     reads_fields_of(table);
                 }
                 columns.extend(
@@ -451,11 +463,8 @@ fn infer_select_projection(
                 };
                 match scope.table_by_ref(&table_ref) {
                     Some(table) => {
-                        columns.extend(
-                            scope_star(catalog, &scope, table)
-                                .into_iter()
-                                .map(|info| ProjectedColumn::starred(info, table)),
-                        );
+                        let star = scope_star(catalog, &scope, table);
+                        columns.extend(ProjectedColumn::starred(star, table));
                         reads_fields_of(table);
                     }
                     // The qualifier names a relation of an enclosing query.

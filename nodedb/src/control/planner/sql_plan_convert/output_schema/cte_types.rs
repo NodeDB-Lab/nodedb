@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use nodedb_query::expr::is_relation_row_key;
 use nodedb_sql::SqlError;
 use nodedb_sql::catalog::{ArrayCatalogView, SqlCatalog, SqlCatalogError};
 use nodedb_sql::types::query::EngineType;
@@ -407,6 +408,14 @@ fn relation_from_schema(name: &str, schema: &OutputSchema) -> CollectionInfo {
         columns.push(column_info(&column.display_name, column.ty));
     }
     let closed = body_is_closed(schema) && columns.len() == schema.columns.len();
+    // A name that two columns share tells the type of the first alone. A read
+    // of either names its row key, so each key gets the type of its column.
+    let keyed = schema
+        .columns
+        .iter()
+        .filter(|column| is_relation_row_key(&column.lookup_key))
+        .map(|column| column_info(&column.lookup_key, column.ty));
+    columns.extend(keyed);
     CollectionInfo {
         name: name.to_string(),
         engine: EngineType::DocumentSchemaless,

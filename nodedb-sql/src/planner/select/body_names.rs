@@ -13,20 +13,24 @@
 
 use super::derived_output::{is_star, output_name, tail};
 use crate::resolver::derived::{BodyOutput, ColumnOrigin};
+use crate::resolver::row_keys::row_keys;
 use crate::types::*;
 
-/// The output names `body` takes when its alias lists none.
+/// The row keys `body` takes when its alias lists no names.
 ///
 /// `None` for a body whose rows already hold each column by its name. A body
-/// with a star the list hides, or with an entry keyed by its own text, takes
-/// them. When two columns of a starred body share a name, each duplicate takes
-/// a distinct internal key (`\0{position}:{name}`) that display formatting
-/// strips back to the column's name, so both survive in order with no inner
-/// qualifier.
+/// with a star the list hides, with an entry keyed by its own text, or with
+/// two columns of one name takes the keys that [`row_keys`] gives.
 pub(super) fn own_names(body: &SqlPlan, output: &BodyOutput) -> Option<Vec<String>> {
     if output.open || output.columns.is_empty() || body.carries_search_cells() {
         return None;
     }
+    let keys = row_keys(output.columns.iter().map(|column| column.name.as_str()));
+    let shares_a_name = || {
+        keys.iter()
+            .zip(&output.columns)
+            .any(|(key, column)| *key != column.name)
+    };
     let keyed_otherwise = || {
         emitted_names(body).is_some_and(|emitted| {
             emitted.len() == output.columns.len()
@@ -36,36 +40,35 @@ pub(super) fn own_names(body: &SqlPlan, output: &BodyOutput) -> Option<Vec<Strin
                     .any(|(key, column)| *key != column.name)
         })
     };
-    let hides = hides_names(body);
-    if !hides && !keyed_otherwise() {
-        return None;
+    (hides_names(body) || shares_a_name() || keyed_otherwise()).then_some(keys)
+}
+
+/// What a tail over `body` reads for each output column, by the keys the rows
+/// of `body` hold. `None` when two entries share one key, so the rows hold one
+/// value for both.
+pub(super) fn tail_reads_of(body: &SqlPlan, output: &BodyOutput) -> Option<Vec<SqlExpr>> {
+    let bare = |name: String| SqlExpr::Column { table: None, name };
+    if let Some(emitted) = emitted_names(body).filter(|keys| keys.len() == output.columns.len()) {
+        let shared = emitted
+            .iter()
+            .enumerate()
+            .any(|(index, key)| emitted[..index].contains(key));
+        return (!shared).then(|| emitted.into_iter().map(bare).collect());
     }
-    let mut counts: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::with_capacity(output.columns.len());
-    for column in &output.columns {
-        *counts.entry(column.name.as_str()).or_default() += 1;
-    }
-    let has_duplicates = counts.values().any(|&count| count > 1);
-    if !has_duplicates {
-        return Some(output.columns.iter().map(|c| c.name.clone()).collect());
-    }
-    // Only a starred body with a direct projection rename gets internal keys
-    // for duplicates; bodies that fall through to a renaming tail (windows,
-    // DISTINCT, set ops) keep their existing behavior instead of refusing.
-    if !hides || needs_tail_fallback(body) {
-        return None;
-    }
+    let merged = returns_merged_rows(first_branch(body));
     Some(
         output
             .columns
             .iter()
-            .enumerate()
-            .map(|(position, column)| {
-                if counts.get(column.name.as_str()).copied().unwrap_or(0) > 1 {
-                    format!("\0{position}:{}", column.name)
-                } else {
-                    column.name.clone()
+            .zip(&output.origins)
+            .map(|(column, origin)| match origin {
+                // The whole key, so no reader has to know that the rows come
+                // from a join.
+                ColumnOrigin::Star { qualifier, key } if merged => {
+                    bare(format!("{qualifier}.{key}"))
                 }
+                ColumnOrigin::Star { key, .. } => bare(key.clone()),
+                ColumnOrigin::Entry => bare(column.name.clone()),
             })
             .collect(),
     )
@@ -285,11 +288,11 @@ fn listed(list: &[Projection], output: &BodyOutput, merged: bool) -> Option<Vec<
             }
         };
         while let Some((column, origin)) = columns.next_if(|(_, origin)| match (side, origin) {
-            (None, ColumnOrigin::Star(_)) => true,
-            (Some(side), ColumnOrigin::Star(of)) => of == side,
+            (None, ColumnOrigin::Star { .. }) => true,
+            (Some(side), ColumnOrigin::Star { qualifier, .. }) => qualifier == side,
             (_, ColumnOrigin::Entry) => false,
         }) {
-            let ColumnOrigin::Star(qualifier) = origin else {
+            let ColumnOrigin::Star { qualifier, key } = origin else {
                 return None;
             };
             // The name of an entry with no alias can hold a dot, which is no
@@ -297,30 +300,13 @@ fn listed(list: &[Projection], output: &BodyOutput, merged: bool) -> Option<Vec<
             listed.push(Projection::Computed {
                 expr: SqlExpr::Column {
                     table: merged.then(|| qualifier.clone()),
-                    name: column.name.clone(),
+                    name: key.clone(),
                 },
                 alias: column.name.clone(),
             });
         }
     }
     columns.next().is_none().then_some(listed)
-}
-
-/// Whether `body` contains a window function, `DISTINCT`, or a set operation,
-/// which would route duplicate column names through the refusing tail path.
-fn needs_tail_fallback(body: &SqlPlan) -> bool {
-    match body {
-        SqlPlan::Cte(CtePlan { outer, .. }) => needs_tail_fallback(outer),
-        SqlPlan::Union { .. } | SqlPlan::Intersect { .. } | SqlPlan::Except { .. } => true,
-        SqlPlan::Subquery {
-            input,
-            window_functions,
-            distinct,
-            ..
-        } => !window_functions.is_empty() || *distinct || needs_tail_fallback(input),
-        SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_) => false,
-        _ => false,
-    }
 }
 
 /// Whether the SELECT list of `body` holds a star that hides output names:
@@ -336,7 +322,7 @@ fn hides_names(body: &SqlPlan) -> bool {
 
 /// The plan whose SELECT list names the rows of `body`. The rows of a set
 /// operation are keyed by its first branch.
-fn first_branch(body: &SqlPlan) -> &SqlPlan {
+pub(super) fn first_branch(body: &SqlPlan) -> &SqlPlan {
     match body {
         SqlPlan::Cte(CtePlan { outer, .. }) => first_branch(outer),
         SqlPlan::Subquery {

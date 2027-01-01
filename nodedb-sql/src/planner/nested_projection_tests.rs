@@ -75,13 +75,14 @@ fn a_statement_star_keeps_its_items_for_the_control_plane() {
     }
 }
 
-/// A set operation evaluates each branch's items over that branch's rows.
+/// A set operation evaluates each branch's items over that branch's rows. A
+/// renamed column beside the star is one of them, so it has a value.
 #[test]
 fn a_set_operation_branch_keeps_its_items() {
     for engine in WHOLE_ROW_ENGINES {
         let plan = body(
-            "SELECT b FROM (SELECT *, v + 1 AS b FROM t UNION ALL \
-             SELECT *, v + 2 AS b FROM t) d",
+            "SELECT b FROM (SELECT *, v AS w, v + 1 AS b FROM t UNION ALL \
+             SELECT *, v AS w, v + 2 AS b FROM t) d",
             engine,
         );
         // Over closed schemas a tail names the rows of the operation.
@@ -92,12 +93,15 @@ fn a_set_operation_branch_keeps_its_items() {
         let SqlPlan::Union { inputs, .. } = operation else {
             panic!("{engine:?}: expected a union, got {plan:?}");
         };
-        assert!(
-            inputs
-                .iter()
-                .all(|branch| holds_cp_entry(read_list(branch))),
-            "{engine:?}: {plan:?}"
-        );
+        for branch in inputs {
+            let later = |name: &str| {
+                read_list(branch).iter().any(
+                    |item| matches!(item, Projection::CpComputed { alias, .. } if alias == name),
+                )
+            };
+            assert!(later("b"), "{engine:?}: {plan:?}");
+            assert!(later("w"), "{engine:?}: {plan:?}");
+        }
     }
 }
 

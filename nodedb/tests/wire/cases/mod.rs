@@ -723,6 +723,7 @@ mod sql_sequence_set_op;
 mod sql_sequences;
 mod sql_serial_column_list;
 mod sql_set_op_order_limit;
+mod sql_shared_column_names;
 mod sql_show_sessions_filter;
 mod sql_sorted_join_body;
 mod sql_sparse_search_filter_window;

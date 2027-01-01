@@ -137,7 +137,7 @@ fn split_read(plan: SqlPlan) -> Read {
     Read::Split { leaf, tail }
 }
 
-fn holds_cp_entry(projection: &[Projection]) -> bool {
+pub(crate) fn holds_cp_entry(projection: &[Projection]) -> bool {
     projection
         .iter()
         .any(|p| matches!(p, Projection::CpComputed { .. }))
