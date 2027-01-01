@@ -11,17 +11,18 @@
 //! A star over an open schema stays, because its rows can hold columns no
 //! list names.
 
-use std::collections::HashSet;
-
 use super::derived_output::{is_star, output_name, tail};
 use crate::resolver::derived::{BodyOutput, ColumnOrigin};
 use crate::types::*;
 
 /// The output names `body` takes when its alias lists none.
 ///
-/// `None` for a body whose rows already hold each column by its name, and for
-/// one that gives two columns one name. A body with a star the list hides, or
-/// with an entry keyed by its own text, takes them.
+/// `None` for a body whose rows already hold each column by its name. A body
+/// with a star the list hides, or with an entry keyed by its own text, takes
+/// them. When two columns of a starred body share a name, each duplicate takes
+/// a distinct internal key (`\0{position}:{name}`) that display formatting
+/// strips back to the column's name, so both survive in order with no inner
+/// qualifier.
 pub(super) fn own_names(body: &SqlPlan, output: &BodyOutput) -> Option<Vec<String>> {
     if output.open || output.columns.is_empty() || body.carries_search_cells() {
         return None;
@@ -35,18 +36,39 @@ pub(super) fn own_names(body: &SqlPlan, output: &BodyOutput) -> Option<Vec<Strin
                     .any(|(key, column)| *key != column.name)
         })
     };
-    if !hides_names(body) && !keyed_otherwise() {
+    let hides = hides_names(body);
+    if !hides && !keyed_otherwise() {
         return None;
     }
-    let mut seen = HashSet::with_capacity(output.columns.len());
-    output
-        .columns
-        .iter()
-        .map(|column| {
-            seen.insert(column.name.as_str())
-                .then(|| column.name.clone())
-        })
-        .collect()
+    let mut counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(output.columns.len());
+    for column in &output.columns {
+        *counts.entry(column.name.as_str()).or_default() += 1;
+    }
+    let has_duplicates = counts.values().any(|&count| count > 1);
+    if !has_duplicates {
+        return Some(output.columns.iter().map(|c| c.name.clone()).collect());
+    }
+    // Only a starred body with a direct projection rename gets internal keys
+    // for duplicates; bodies that fall through to a renaming tail (windows,
+    // DISTINCT, set ops) keep their existing behavior instead of refusing.
+    if !hides || needs_tail_fallback(body) {
+        return None;
+    }
+    Some(
+        output
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(position, column)| {
+                if counts.get(column.name.as_str()).copied().unwrap_or(0) > 1 {
+                    format!("\0{position}:{}", column.name)
+                } else {
+                    column.name.clone()
+                }
+            })
+            .collect(),
+    )
 }
 
 /// `body` with each star of its SELECT list written out column by column.
@@ -282,6 +304,23 @@ fn listed(list: &[Projection], output: &BodyOutput, merged: bool) -> Option<Vec<
         }
     }
     columns.next().is_none().then_some(listed)
+}
+
+/// Whether `body` contains a window function, `DISTINCT`, or a set operation,
+/// which would route duplicate column names through the refusing tail path.
+fn needs_tail_fallback(body: &SqlPlan) -> bool {
+    match body {
+        SqlPlan::Cte(CtePlan { outer, .. }) => needs_tail_fallback(outer),
+        SqlPlan::Union { .. } | SqlPlan::Intersect { .. } | SqlPlan::Except { .. } => true,
+        SqlPlan::Subquery {
+            input,
+            window_functions,
+            distinct,
+            ..
+        } => !window_functions.is_empty() || *distinct || needs_tail_fallback(input),
+        SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_) => false,
+        _ => false,
+    }
 }
 
 /// Whether the SELECT list of `body` holds a star that hides output names:

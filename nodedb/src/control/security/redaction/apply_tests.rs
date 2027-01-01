@@ -234,3 +234,73 @@ fn no_policy_leaves_the_row_untouched() {
     );
     assert_eq!(r, original);
 }
+
+/// Two collections behind one derived relation share its qualifier. A rule on
+/// either masks the column, and a rule on a third collection does not.
+#[test]
+fn a_shared_qualifier_takes_the_rules_of_its_own_collections() {
+    let role = ["support".to_string()];
+    let sources = |third: &str| {
+        vec![
+            ("q".to_string(), "r".to_string()),
+            ("q".to_string(), "z".to_string()),
+            ("t".to_string(), third.to_string()),
+        ]
+    };
+    let store = store_with("t", "support", vec![mask("ssn", "***")]);
+    let mut r = row(json!({"q.ssn": "open", "q.\u{0}1:ssn": "open", "t.ssn": "closed"}));
+    store.apply_flat_row(1, &role, &sources("t"), &mut r);
+    assert_eq!(r["q.ssn"], "open");
+    assert_eq!(r["q.\u{0}1:ssn"], "open");
+    assert_eq!(r["t.ssn"], "***");
+
+    let store = store_with("z", "support", vec![mask("ssn", "***")]);
+    let mut r = row(json!({"q.ssn": "closed", "q.\u{0}1:ssn": "closed", "t.ssn": "open"}));
+    store.apply_flat_row(1, &role, &sources("t"), &mut r);
+    assert_eq!(r["q.ssn"], "***");
+    assert_eq!(r["q.\u{0}1:ssn"], "***");
+    assert_eq!(r["t.ssn"], "open");
+}
+
+/// A renamed column is masked under an internal key that shows its name.
+#[test]
+fn a_rename_reaches_an_internal_key_of_its_name() {
+    let store = store_with("t", "support", vec![mask("g", "***")]);
+    let renames = [RenamedColumn {
+        output: "o.m".into(),
+        collection: "t".into(),
+        column: "g".into(),
+    }];
+    let mut r = row(json!({"o.\u{0}0:m": "closed", "o.h": "open"}));
+    store.apply_query_row(1, &["support".into()], &[], &renames, &mut r);
+    assert_eq!(r["o.\u{0}0:m"], "***");
+    assert_eq!(r["o.h"], "open");
+}
+
+/// A star over two relations that share a column name keys each by an
+/// internal key. Each takes the rules of its own relation.
+#[test]
+fn an_internal_key_takes_the_rules_of_its_known_source() {
+    let role = ["support".to_string()];
+    let store = store_with("t", "support", vec![mask("ssn", "***")]);
+    let sources = [
+        ("t".to_string(), "t".to_string()),
+        ("r".to_string(), "r".to_string()),
+    ];
+    let under = |output: &str, collection: &str| RenamedColumn {
+        output: output.into(),
+        collection: collection.into(),
+        column: "ssn".into(),
+    };
+    let renames = [under("\u{0}2:ssn", "t"), under("\u{0}5:ssn", "r")];
+    let mut r = row(json!({"\u{0}2:ssn": "closed", "\u{0}5:ssn": "open"}));
+    store.apply_query_row(1, &role, &sources, &renames, &mut r);
+    assert_eq!(r["\u{0}2:ssn"], "***");
+    assert_eq!(r["\u{0}5:ssn"], "open");
+
+    // No entry names the key, or it has a qualifier: the rule applies.
+    let mut r = row(json!({"\u{0}5:ssn": "closed", "q.\u{0}5:ssn": "closed"}));
+    store.apply_query_row(1, &role, &sources, &[under("q.\u{0}5:ssn", "r")], &mut r);
+    assert_eq!(r["\u{0}5:ssn"], "***");
+    assert_eq!(r["q.\u{0}5:ssn"], "***");
+}

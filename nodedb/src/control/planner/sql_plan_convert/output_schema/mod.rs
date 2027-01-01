@@ -9,6 +9,7 @@ mod lateral_star;
 pub mod returning;
 pub mod set_op_columns;
 mod star_sides;
+mod star_sides_cte;
 
 pub use build::build_output_schema;
 pub use returning::build_returning_schema;

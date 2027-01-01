@@ -46,6 +46,41 @@ fn a_whole_row_leaves_out_a_working_key() {
     assert_eq!(map.keys().collect::<Vec<_>>(), ["a"]);
 }
 
+/// Mutation: pass an internal key through untouched, and the target stores `\u{0}0:m`.
+#[test]
+fn a_whole_row_strips_single_internal_key_and_refuses_duplicates() {
+    let shaper = RowShaper::decode(&[]).expect("decode map");
+    let single = [
+        ("a".to_string(), Value::Integer(1)),
+        ("\u{0}0:m".to_string(), Value::Integer(4)),
+    ];
+    let shaped = shaper
+        .shape_value(
+            &Value::Object(single.into_iter().collect()),
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("shape single");
+    let Value::Object(map) = decode(&shaped) else {
+        panic!("shaped row is not an object");
+    };
+    assert_eq!(map.get("a"), Some(&Value::Integer(1)));
+    assert_eq!(map.get("m"), Some(&Value::Integer(4)));
+    assert!(!map.keys().any(|k| k.starts_with(COMPUTED_KEY_MARK)));
+
+    let dup = [
+        ("\u{0}0:id".to_string(), Value::Integer(1)),
+        ("\u{0}3:id".to_string(), Value::Integer(10)),
+    ];
+    assert!(
+        shaper
+            .shape_value(
+                &Value::Object(dup.into_iter().collect()),
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .is_err()
+    );
+}
+
 #[test]
 fn a_map_renames_and_drops_columns() {
     let columns = vec![ComputedColumn {

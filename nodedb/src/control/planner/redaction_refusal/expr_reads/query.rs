@@ -182,9 +182,10 @@ pub(super) fn reads(op: &QueryOp, out: &mut NodeReads) -> crate::Result<()> {
 
 /// A join projection that emits a side's column under another name.
 fn join_renames(projection: &[JoinProjection], out: &mut NodeReads) {
+    let outputs: Vec<&str> = projection.iter().map(|spec| spec.output.as_str()).collect();
     for spec in projection {
         if spec.source != spec.output {
-            out.renames.push((spec.output.clone(), spec.source.clone()));
+            out.rename(&spec.output, &spec.source, &outputs);
         }
     }
 }

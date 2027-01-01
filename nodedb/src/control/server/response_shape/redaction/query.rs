@@ -46,18 +46,24 @@ impl RedactionCtx<'_> {
     /// The renamed cells go first: a rule on the stored name can also match
     /// an alias, and a mask of an already masked cell reveals nothing.
     pub fn mask_row(&self, row: &mut ShapedRow) {
-        self.store
-            .apply_renamed_typed(self.tenant_id, self.roles, self.renames, row);
-        self.store
-            .apply_flat_row_typed(self.tenant_id, self.roles, self.collections, row);
+        self.store.apply_query_row_typed(
+            self.tenant_id,
+            self.roles,
+            self.collections,
+            self.renames,
+            row,
+        );
     }
 
     /// [`Self::mask_row`] for a row of JSON cells.
     pub fn mask_json_row(&self, row: &mut serde_json::Map<String, serde_json::Value>) {
-        self.store
-            .apply_renamed(self.tenant_id, self.roles, self.renames, row);
-        self.store
-            .apply_flat_row(self.tenant_id, self.roles, self.collections, row);
+        self.store.apply_query_row(
+            self.tenant_id,
+            self.roles,
+            self.collections,
+            self.renames,
+            row,
+        );
     }
 }
 
@@ -333,21 +339,40 @@ fn collect_sources(
                 );
                 return;
             }
-            // A resolved input reads the same collection as its side, and
-            // neither variant carries an alias, so the collection name is
-            // the qualifier.
+            // Neither variant carries an alias, so the collection name is the
+            // qualifier. A side that only embeds a child plan has none, and
+            // the child's collections are its sources.
             QueryOp::NestedLoopJoin {
                 left_collection,
                 right_collection,
+                left_input,
+                right_input,
                 ..
             }
             | QueryOp::SortMergeJoin {
                 left_collection,
                 right_collection,
+                left_input,
+                right_input,
                 ..
             } => {
-                push_source(out, left_collection.as_str(), left_collection.as_str());
-                push_source(out, right_collection.as_str(), right_collection.as_str());
+                let (left, right) = (left_collection.as_str(), right_collection.as_str());
+                collect_side(
+                    left_collection,
+                    left_input.as_deref(),
+                    db,
+                    left,
+                    set_ops,
+                    out,
+                );
+                collect_side(
+                    right_collection,
+                    right_input.as_deref(),
+                    db,
+                    right,
+                    set_ops,
+                    out,
+                );
                 return;
             }
             QueryOp::LateralTopK {

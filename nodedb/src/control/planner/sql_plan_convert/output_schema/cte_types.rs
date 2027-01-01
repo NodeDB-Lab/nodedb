@@ -151,14 +151,25 @@ impl<'a> CteTypesCatalog<'a> {
         // A star over a closed definition emits only the columns the body
         // announced, never unlisted fields of the underlying table.
         if schema.is_star
-            && schema.star.expanded
             && let Some(collection) = single_scan_collection(plan)
             && let Some((_, body)) = self.bodies.iter().find(|(name, _)| name == collection)
             && body_is_closed(body)
         {
-            for span in &mut schema.star.spans {
-                if span.reach == StarReach::WholeRow {
-                    span.reach = StarReach::Sides(Vec::new());
+            if !schema.star.expanded && schema.star.spans.len() == 1 {
+                let span = schema.star.spans[0].columns.clone();
+                let count = body.columns.len();
+                schema
+                    .columns
+                    .splice(span.clone(), body.columns.iter().cloned());
+                schema.star.spans[0].columns = span.start..(span.start + count);
+                schema.star.spans[0].reach = StarReach::Sides(Vec::new());
+                schema.star.spans[0].sides.clear();
+                schema.star.expanded = true;
+            } else if schema.star.expanded {
+                for span in &mut schema.star.spans {
+                    if span.reach == StarReach::WholeRow {
+                        span.reach = StarReach::Sides(Vec::new());
+                    }
                 }
             }
         }

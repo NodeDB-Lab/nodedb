@@ -331,3 +331,49 @@ fn a_star_takes_no_alias() {
         );
     }
 }
+
+/// Two closed relations behind a derived join star share column names (`id2`).
+/// Each unique column keeps its bare name; each duplicate gets a distinct
+/// internal key (`\0{pos}:{name}`) so no inner qualifier leaks into the outer
+/// join.
+#[test]
+fn a_closed_join_star_with_shared_names_lists_distinct_keys() {
+    let sql = "SELECT q.title, b.title AS bt FROM \
+               (SELECT * FROM articles a JOIN articles b ON a.id = b.id) q \
+               JOIN articles b ON b.id = q.id";
+    let err = try_plan_select_sql(sql).expect_err("ambiguous q.id must fail");
+    assert!(matches!(err, SqlError::AmbiguousColumn { .. }), "{err:?}");
+
+    let sql_ok = "SELECT q.*, b.title AS bt FROM \
+                  (SELECT * FROM articles a JOIN articles b ON a.id = b.id) q \
+                  JOIN articles b ON b.id = '1'";
+    let plan = try_plan_select_sql(sql_ok).expect("plan closed join star with shared names");
+    let SqlPlan::Join { left, .. } = plan else {
+        panic!("expected outer Join, got {plan:?}");
+    };
+    let SqlPlan::Cte(cte) = *left else {
+        panic!("expected Cte for derived q, got {left:?}");
+    };
+    let (_, body) = &cte.definitions[0];
+    let SqlPlan::Join { projection, .. } = body else {
+        panic!("expected inner Join body, got {body:?}");
+    };
+    let aliases: Vec<&str> = projection
+        .iter()
+        .map(|p| match p {
+            Projection::Computed { alias, .. } => alias.as_str(),
+            other => panic!("expected listed Projection::Computed, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(aliases.len(), 6, "{aliases:?}");
+    assert!(
+        aliases.iter().all(|a| a.starts_with('\0')),
+        "all shared columns must take internal keys: {aliases:?}"
+    );
+    let unique: std::collections::HashSet<&str> = aliases.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        6,
+        "internal keys must be distinct: {aliases:?}"
+    );
+}

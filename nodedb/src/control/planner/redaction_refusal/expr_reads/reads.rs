@@ -166,25 +166,38 @@ impl NodeReads {
             return Ok(());
         }
         let columns: Vec<ComputedColumn> = decode(bytes, "computed columns")?;
+        let outputs: Vec<&str> = columns.iter().map(|column| column.alias.as_str()).collect();
         for column in &columns {
-            match &column.expr {
-                SqlExpr::Column(name) if *name == column.alias => {}
-                SqlExpr::Column(name) => self.renames.push((column.alias.clone(), name.clone())),
-                expr => match coalesced_column(expr) {
-                    // The row holds the value under the entry's internal key,
-                    // and the client reads it under the name in that key. The
-                    // value is masked under both.
-                    Some(name) => {
-                        let shown = computed_display_name(&column.alias);
-                        for output in [column.alias.as_str(), &shown] {
-                            self.renames.push((output.to_string(), name.to_string()));
-                        }
-                    }
-                    None => self.expr(expr, Clause::Computed),
-                },
+            let source = match &column.expr {
+                SqlExpr::Column(name) => Some(name.as_str()),
+                expr => coalesced_column(expr),
+            };
+            match source {
+                Some(name) if name == column.alias => {}
+                Some(name) => self.rename(&column.alias, name, &outputs),
+                None => self.expr(&column.expr, Clause::Computed),
             }
         }
         Ok(())
+    }
+
+    /// `output` holds the stored column `source`. `outputs` are the names the
+    /// node writes.
+    ///
+    /// The row can hold the value under an internal key, and the client reads
+    /// it under the name in that key. The value is masked under both, unless
+    /// two outputs show one name: then the name alone names neither.
+    pub(super) fn rename(&mut self, output: &str, source: &str, outputs: &[&str]) {
+        self.renames.push((output.to_string(), source.to_string()));
+        let shown = computed_display_name(output);
+        let is_shared = outputs
+            .iter()
+            .filter(|other| computed_display_name(other) == shown)
+            .count()
+            > 1;
+        if shown != output && !is_shared {
+            self.renames.push((shown.into_owned(), source.to_string()));
+        }
     }
 
     /// Every column a serialized `Vec<WindowFuncSpec>` reads.

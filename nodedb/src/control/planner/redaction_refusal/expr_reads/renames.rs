@@ -23,9 +23,23 @@ pub fn renamed_columns(
     let mut out: Vec<RenamedColumn> = Vec::new();
     for (qualifier, child) in inputs(plan) {
         for mut renamed in renamed_columns(child, database_id)? {
-            if !qualifier.is_empty() && !renamed.output.contains('.') {
-                renamed.output = format!("{qualifier}.{}", renamed.output);
+            if qualifier.is_empty() {
+                push(&mut out, renamed);
+                continue;
             }
+            // A derived side can hold a join of its own. Its rows carry the
+            // inner qualifier before the coordinator gathers them, and the
+            // side's qualifier after. The value is masked under both.
+            if let Some((_, column)) = renamed.output.rsplit_once('.') {
+                let outer = RenamedColumn {
+                    output: format!("{qualifier}.{column}"),
+                    ..renamed.clone()
+                };
+                push(&mut out, renamed);
+                push(&mut out, outer);
+                continue;
+            }
+            renamed.output = format!("{qualifier}.{}", renamed.output);
             push(&mut out, renamed);
         }
     }

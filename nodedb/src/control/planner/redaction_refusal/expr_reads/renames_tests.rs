@@ -156,3 +156,112 @@ fn a_set_operation_adds_no_rename_of_its_branches() {
     });
     assert_eq!(renames_of(&plan), Vec::new());
 }
+
+#[test]
+fn internal_key_rename_keeps_both_the_internal_key_and_the_shown_name() {
+    let plan = rows_of(
+        people(),
+        &[("\u{0}0:ssn", "t.ssn"), ("\u{0}3:ssn", "r.ssn")],
+    );
+    let found = renames_of(&plan);
+    assert!(
+        found
+            .iter()
+            .any(|r| r.output == "\u{0}0:ssn" && r.column == "ssn"),
+        "internal key \u{0}0:ssn missing: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|r| r.output == "\u{0}3:ssn" && r.column == "ssn"),
+        "internal key \u{0}3:ssn missing: {found:?}"
+    );
+    assert!(
+        found.iter().any(|r| r.output == "ssn" && r.column == "ssn"),
+        "shown name ssn missing: {found:?}"
+    );
+}
+
+#[test]
+fn join_projection_internal_key_keeps_both_keys() {
+    let plan = PhysicalPlan::Query(QueryOp::HashJoin {
+        left_collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "people"),
+        right_collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "people"),
+        left_alias: Some("t".into()),
+        right_alias: Some("r".into()),
+        on: vec![("t.ssn".into(), "r.ssn".into())],
+        join_type: "inner".into(),
+        limit: usize::MAX,
+        projection: vec![
+            nodedb_physical::physical_plan::JoinProjection {
+                source: "t.ssn".into(),
+                output: "\u{0}0:ssn".into(),
+            },
+            nodedb_physical::physical_plan::JoinProjection {
+                source: "r.ssn".into(),
+                output: "\u{0}3:ssn".into(),
+            },
+        ],
+        computed_projection: Vec::new(),
+        join_filters: Vec::new(),
+        post_filters: Vec::new(),
+        left_input: None,
+        right_input: None,
+        left_bitmap: None,
+        right_bitmap: None,
+        left_rls_filters: Vec::new(),
+        right_rls_filters: Vec::new(),
+        left_scan_filters: Vec::new(),
+        right_scan_filters: Vec::new(),
+    });
+    let found = renames_of(&plan);
+    assert!(
+        found
+            .iter()
+            .any(|r| r.output == "\u{0}0:ssn" && r.column == "ssn"),
+        "join internal key \u{0}0:ssn missing: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|r| r.output == "\u{0}3:ssn" && r.column == "ssn"),
+        "join internal key \u{0}3:ssn missing: {found:?}"
+    );
+    assert!(
+        found.iter().any(|r| r.output == "ssn" && r.column == "ssn"),
+        "join shown name ssn missing: {found:?}"
+    );
+}
+
+/// A join inside a derived side qualifies its columns by its own alias, and
+/// the outer join by the side's. A rename is known under both.
+#[test]
+fn a_rename_below_a_derived_join_is_known_under_both_qualifiers() {
+    let join = |alias: &str, input: PhysicalPlan| {
+        PhysicalPlan::Query(QueryOp::HashJoin {
+            left_collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, ""),
+            right_collection: nodedb_types::QualifiedCollection::new(DatabaseId::DEFAULT, "u"),
+            left_alias: Some(alias.to_string()),
+            right_alias: Some("u".to_string()),
+            on: Vec::new(),
+            join_type: "inner".into(),
+            limit: 0,
+            projection: Vec::new(),
+            computed_projection: Vec::new(),
+            join_filters: Vec::new(),
+            post_filters: Vec::new(),
+            left_input: Some(Box::new(input)),
+            right_input: None,
+            left_bitmap: None,
+            right_bitmap: None,
+            left_rls_filters: Vec::new(),
+            right_rls_filters: Vec::new(),
+            left_scan_filters: Vec::new(),
+            right_scan_filters: Vec::new(),
+        })
+    };
+    let plan = join("o", join("d", rows_of(people(), &[("m", "ssn")])));
+    let renames = renames_of(&plan);
+    assert!(renames.contains(&ssn_under("d.m")), "{renames:?}");
+    assert!(renames.contains(&ssn_under("o.m")), "{renames:?}");
+}

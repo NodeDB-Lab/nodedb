@@ -26,6 +26,7 @@ mod hash_join_arm;
 mod join_sides;
 mod lateral_arm;
 mod post_process_arm;
+mod rekey_merged;
 mod set_op_arm;
 mod set_op_stamp;
 mod shuffle_arm;
@@ -33,6 +34,12 @@ mod txn_source_arm;
 
 pub(in crate::control::server::exchange::resolve) use dispatch::resolve_exchange;
 pub use entry::{Resolved, resolve_and_materialize, resolve_exchange_in_plan};
+pub(in crate::control::server::exchange::resolve) use join_sides::{
+    merged_join_side_collections, merged_join_sides, record_join_sides,
+};
 pub(super) use post_process_arm::{ChildRows, emits_search_hits, materialize_child_rows};
 pub(crate) use post_process_arm::{provider_scan_of_rows, provider_scan_of_spill};
+pub(in crate::control::server::exchange::resolve) use rekey_merged::{
+    rekey_inline_if_merged, rekey_spill_if_merged,
+};
 pub(in crate::control::server::exchange::resolve) use txn_source_arm::{TxnRewrite, txn_aggregate};

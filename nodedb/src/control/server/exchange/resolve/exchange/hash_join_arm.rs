@@ -19,6 +19,7 @@ use crate::control::server::exchange::resolve::join_input::{
 use crate::control::state::SharedState;
 
 use super::entry::Resolved;
+use super::join_sides::names_derived_side;
 use crate::control::server::exchange::read_scope::ReadScope;
 
 fn hash_join_executes_locally(
@@ -114,16 +115,25 @@ pub(super) async fn resolve_hash_join(
     let spill = JoinInputSpill {
         grace_eligible,
         allow_spill,
+        rekey_merged: false,
     };
 
     let mut spill_guard = PlanSpillGuard::new(Arc::clone(&state.spill_quota));
 
-    let mut left_input = resolve_join_input(state, ctx, left_input, captures, spill).await?;
+    let left_spill = JoinInputSpill {
+        rekey_merged: names_derived_side(&left_collection, left_alias.as_deref()),
+        ..spill
+    };
+    let mut left_input = resolve_join_input(state, ctx, left_input, captures, left_spill).await?;
     if let Some(plan) = left_input.as_deref() {
         spill_guard.collect_from_plan(plan);
     }
 
-    right_input = resolve_join_input(state, ctx, right_input, captures, spill).await?;
+    let right_spill = JoinInputSpill {
+        rekey_merged: names_derived_side(&right_collection, right_alias.as_deref()),
+        ..spill
+    };
+    right_input = resolve_join_input(state, ctx, right_input, captures, right_spill).await?;
     if let Some(plan) = right_input.as_deref() {
         spill_guard.collect_from_plan(plan);
     }

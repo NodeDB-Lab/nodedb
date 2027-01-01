@@ -224,3 +224,56 @@ async fn a_renamed_column_masks_only_its_own_side_of_a_join() {
     assert_eq!(text_of(&client, sql).await, [["***", "open"]], "{sql}");
     handle.abort();
 }
+
+/// A star over a derived join of two relations that share the ruled name masks
+/// the ruled relation's column, and a second outer join does not reveal a
+/// renamed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_derived_join_star_masks_the_ruled_side() {
+    for (ddl, open) in [
+        (" (id TEXT PRIMARY KEY, g TEXT, ssn TEXT)", false),
+        ("", true),
+    ] {
+        let srv = TestServer::start().await;
+        let with = if open {
+            ""
+        } else {
+            " WITH (engine='document_strict')"
+        };
+        for sql in [
+            format!("CREATE COLLECTION dj_t{ddl}{with}"),
+            format!("CREATE COLLECTION dj_r{ddl}{with}"),
+            format!("INSERT INTO dj_t (id, g, ssn) VALUES ('1', 'x', '{SSN}')"),
+            "INSERT INTO dj_r (id, g, ssn) VALUES ('7', 'x', 'open')".to_string(),
+            format!("CREATE USER dj_reader PASSWORD '{PASSWORD}'"),
+            "GRANT ROLE readwrite TO dj_reader".to_string(),
+            "CREATE REDACTION POLICY dj_mask ON dj_t FOR ROLE readwrite (ssn MASK '***')"
+                .to_string(),
+        ] {
+            srv.exec(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let (client, handle) = srv
+            .connect_as("dj_reader", PASSWORD)
+            .await
+            .unwrap_or_else(|e| panic!("connect as dj_reader: {e}"));
+
+        let sql = "SELECT * FROM (SELECT * FROM dj_t t JOIN dj_r r ON r.g = t.g) q";
+        let cells = text_of(&client, sql).await.concat();
+        assert!(!cells.iter().any(|cell| cell == SSN), "{sql}: {cells:?}");
+        assert!(cells.iter().any(|cell| cell == "***"), "{sql}: {cells:?}");
+        assert!(cells.iter().any(|cell| cell == "open"), "{sql}: {cells:?}");
+
+        for join in ["JOIN", "LEFT JOIN"] {
+            let sql = format!(
+                "SELECT o.* FROM (SELECT * FROM (SELECT id AS k, ssn AS m FROM dj_t) d \
+                 {join} dj_r u ON 1 = 1) o {join} dj_r z ON 1 = 1"
+            );
+            let cells = text_of(&client, &sql).await.concat();
+            assert!(!cells.iter().any(|cell| cell == SSN), "{sql}: {cells:?}");
+            assert!(cells.iter().any(|cell| cell == "***"), "{sql}: {cells:?}");
+        }
+        handle.abort();
+    }
+}

@@ -18,9 +18,11 @@
 use std::collections::BTreeMap;
 
 use nodedb_physical::physical_plan::RenamedColumn;
+use nodedb_query::expr::COMPUTED_KEY_MARK;
 use nodedb_types::Value;
 use serde_json::{Map, Value as JsonValue};
 
+use crate::control::planner::computed_row_key::computed_display_name;
 use crate::util::wire_json::value_to_wire_json;
 
 use super::store::RedactionStore;
@@ -116,21 +118,32 @@ impl FlatRow for BTreeMap<String, Value> {
     }
 }
 
+/// Whether `key` is an internal key whose sources `renames` lists.
+///
+/// The node that writes such a key at the top of the row also lists it. A
+/// qualified key is not accepted: the coordinator makes those per row, and
+/// an entry of a nested node can have the same text.
+fn has_known_source(key: &str, renames: &[RenamedColumn]) -> bool {
+    key.starts_with(COMPUTED_KEY_MARK) && renames.iter().any(|renamed| renamed.output == key)
+}
+
+/// Whether `key` carries the qualifier of a source: that qualifier, then a dot.
+fn carries_qualifier(key: &str, qualifier: &str) -> bool {
+    !qualifier.is_empty()
+        && key
+            .strip_prefix(qualifier)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
 /// How many of the plan's sources a row-map key can be attributed to.
 ///
-/// A key belongs to a source when it is that source's qualifier followed by a
-/// dot. Anything else — a bare name, or a prefix matching two sources — is
+/// A key belongs to a source when it carries that source's qualifier.
+/// Anything else, a bare name or a prefix matching two sources, is
 /// unattributable and handled by the fail-closed pass.
 fn attribution_count(key: &str, sources: &[(&str, Vec<&RedactionRule>)]) -> usize {
     sources
         .iter()
-        .filter(|(qualifier, _)| {
-            !qualifier.is_empty()
-                && key.len() > qualifier.len()
-                && key.is_char_boundary(qualifier.len())
-                && key.as_bytes()[qualifier.len()] == b'.'
-                && key.starts_with(*qualifier)
-        })
+        .filter(|(qualifier, _)| carries_qualifier(key, qualifier))
         .count()
 }
 
@@ -163,7 +176,7 @@ impl RedactionStore {
         collections: &[(String, String)],
         row: &mut Map<String, JsonValue>,
     ) {
-        self.apply_flat_row_impl(tenant_id, roles, collections, row);
+        self.apply_flat_row_impl(tenant_id, roles, collections, &[], row);
     }
 
     /// Redact one already-flattened SELECT result row of typed cells in
@@ -177,31 +190,37 @@ impl RedactionStore {
         collections: &[(String, String)],
         row: &mut BTreeMap<String, Value>,
     ) {
-        self.apply_flat_row_impl(tenant_id, roles, collections, row);
+        self.apply_flat_row_impl(tenant_id, roles, collections, &[], row);
     }
 
-    /// Redact the cells of a typed row that hold a stored column under
-    /// another name. [`RedactionStore::apply_flat_row_typed`] matches a rule
-    /// by the stored name only.
-    pub fn apply_renamed_typed(
+    /// Redact one typed row of a query: the cells that hold a stored column
+    /// under another name, then the cells under their stored names.
+    ///
+    /// An internal key that `renames` names has known sources. No rule of
+    /// another collection masks it.
+    pub fn apply_query_row_typed(
         &self,
         tenant_id: u64,
         roles: &[String],
+        collections: &[(String, String)],
         renames: &[RenamedColumn],
         row: &mut BTreeMap<String, Value>,
     ) {
         self.apply_renamed_impl(tenant_id, roles, renames, row);
+        self.apply_flat_row_impl(tenant_id, roles, collections, renames, row);
     }
 
-    /// [`RedactionStore::apply_renamed_typed`] for a row of JSON cells.
-    pub fn apply_renamed(
+    /// [`RedactionStore::apply_query_row_typed`] for a row of JSON cells.
+    pub fn apply_query_row(
         &self,
         tenant_id: u64,
         roles: &[String],
+        collections: &[(String, String)],
         renames: &[RenamedColumn],
         row: &mut Map<String, JsonValue>,
     ) {
         self.apply_renamed_impl(tenant_id, roles, renames, row);
+        self.apply_flat_row_impl(tenant_id, roles, collections, renames, row);
     }
 
     fn apply_renamed_impl<R: FlatRow>(
@@ -228,7 +247,9 @@ impl RedactionStore {
             let Some(mode) = mode else {
                 continue;
             };
-            for key in row.keys().filter(|key| renamed.is_under(key)) {
+            let holds =
+                |key: &&str| renamed.is_under(key) || renamed.is_under(&computed_display_name(key));
+            for key in row.keys().filter(holds) {
                 masked.entry(key.to_owned()).or_insert_with(|| mode.clone());
             }
         }
@@ -242,6 +263,7 @@ impl RedactionStore {
         tenant_id: u64,
         roles: &[String],
         collections: &[(String, String)],
+        renames: &[RenamedColumn],
         row: &mut R,
     ) {
         if roles.is_empty() || collections.is_empty() || row.is_empty() {
@@ -271,9 +293,10 @@ impl RedactionStore {
                 .keys()
                 .filter_map(|key| {
                     let (_, column) = key.rsplit_once('.')?;
+                    let shown = computed_display_name(column);
                     rules
                         .iter()
-                        .find(|rule| rule.field == column)
+                        .find(|rule| rule.field == shown.as_ref())
                         .map(|rule| (key.to_owned(), rule.mode.clone()))
                 })
                 .collect();
@@ -296,14 +319,22 @@ impl RedactionStore {
         let unattributed: Vec<String> = row
             .keys()
             .filter(|key| attribution_count(key, &sources) != 1)
+            .filter(|key| !has_known_source(key, renames))
             .map(str::to_owned)
             .collect();
         for key in unattributed {
             let bare = key.rfind('.').map_or(key.as_str(), |dot| &key[dot + 1..]);
+            let shown = computed_display_name(bare);
+            // Two collections under one qualifier share its keys. No other
+            // source holds them, so no other rule applies.
+            let is_shared = sources
+                .iter()
+                .any(|(qualifier, _)| carries_qualifier(&key, qualifier));
             let mode = sources
                 .iter()
+                .filter(|(qualifier, _)| !is_shared || carries_qualifier(&key, qualifier))
                 .flat_map(|(_, rules)| rules.iter())
-                .find(|rule| rule.field == bare || rule.field == key)
+                .find(|rule| rule.field == shown.as_ref() || rule.field == key)
                 .map(|rule| rule.mode.clone());
             if let Some(mode) = mode {
                 row.redact_key(&key, &mode);
