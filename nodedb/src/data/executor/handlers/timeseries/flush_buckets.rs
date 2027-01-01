@@ -4,9 +4,8 @@
 //! intervals.
 //!
 //! Uses `ColumnarSegmentWriter::write_partition_staged` (`sync_parent_dir: false`)
-//! to collapse per-file `fsync_directory` barriers and stages buckets in
-//! parallel across a bounded `std::thread::scope` pool when a flush spans
-//! multiple intervals (#790).
+//! to collapse per-file `fsync_directory` barriers; multi-bucket flushes run
+//! off the Data Plane core on `ts_flush_worker` (#790).
 
 use std::path::Path;
 
@@ -22,11 +21,6 @@ use crate::engine::timeseries::interval_split::{IntervalBucket, gather_bucket};
 
 use super::flush_commit::{FlushManifest, FlushMove, commit_flush, pending_name, remove_staged};
 use super::flush_rollforward::{CommittedFlush, CommittedPartition};
-
-/// Parallel staging threads capped per multi-bucket flush.
-const MAX_STAGE_WORKERS: usize = 4;
-/// Minimum bucket count before spawning scoped staging threads.
-const PARALLEL_STAGE_THRESHOLD: usize = 4;
 
 /// The flush and the collection directory it writes into.
 pub(in crate::data::executor) struct BucketFlush<'a> {
@@ -158,46 +152,9 @@ fn stage_buckets_bounded(
     ctx: &StageCtx<'_>,
     buckets: &[(u64, ColumnarDrainResult)],
 ) -> crate::Result<Vec<PartitionMeta>> {
-    if buckets.len() < PARALLEL_STAGE_THRESHOLD {
-        let mut metas = Vec::with_capacity(buckets.len());
-        for (index, (interval_ms, rows)) in buckets.iter().enumerate() {
-            metas.push(stage_one_bucket(ctx, index, *interval_ms, rows)?);
-        }
-        return Ok(metas);
-    }
-
-    let workers = MAX_STAGE_WORKERS.min(buckets.len());
-    let chunk_size = buckets.len().div_ceil(workers);
-    let indexed: Vec<(usize, &(u64, ColumnarDrainResult))> = buckets.iter().enumerate().collect();
-
-    let chunk_results: Vec<crate::Result<Vec<PartitionMeta>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = indexed
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for &(index, (interval_ms, rows)) in chunk {
-                        local.push(stage_one_bucket(ctx, index, *interval_ms, rows)?);
-                    }
-                    Ok(local)
-                })
-            })
-            .collect();
-
-        handles
-            .into_iter()
-            .map(|h| match h.join() {
-                Ok(res) => res,
-                Err(_) => Err(crate::Error::Internal {
-                    detail: "timeseries bucket staging worker panicked".to_owned(),
-                }),
-            })
-            .collect()
-    });
-
     let mut metas = Vec::with_capacity(buckets.len());
-    for chunk in chunk_results {
-        metas.extend(chunk?);
+    for (index, (interval_ms, rows)) in buckets.iter().enumerate() {
+        metas.push(stage_one_bucket(ctx, index, *interval_ms, rows)?);
     }
     Ok(metas)
 }
