@@ -305,3 +305,106 @@ fn drop_drains_in_flight_ts_flush_and_discards_orphan_state() {
     }
     assert!(saw_fenced, "fenced task 21 must be re-queued after DROP");
 }
+
+#[test]
+fn ensure_ts_registry_skips_recovery_while_flush_pending() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req_tx, _resp_rx) =
+        crate::data::executor::core_loop::tests::make_core_with_dir(dir.path());
+    let key = (DatabaseId::DEFAULT, TenantId::new(1), "metrics".to_owned());
+    let segment_dir = crate::data::executor::handlers::timeseries::paths::ts_collection_dir(
+        dir.path(),
+        DatabaseId::DEFAULT.as_u64(),
+        1,
+        "metrics",
+    );
+    let pending_dir = segment_dir.join("pending-0000000000000001-0");
+    std::fs::create_dir_all(&pending_dir).expect("create pending dir");
+
+    let buckets: Vec<_> = (0..4)
+        .map(|i| sample_bucket((i + 1) * 60_000, i as f64))
+        .collect();
+    let job = TsFlushJob {
+        key: key.clone(),
+        segment_dir: segment_dir.clone(),
+        now_ms: 1_000_000,
+        fold: TsPartitionFold::Now,
+        flush_wal_lsn: 1,
+        stamp: TsReplayStamp::default(),
+        kek: None,
+        buckets,
+    };
+    assert!(
+        core.ts_replay.flush_worker.try_submit(job).is_ok(),
+        "submit"
+    );
+    assert!(core.ts_replay.flush_worker.has_pending(&key));
+
+    // Collection is not yet in `ts_registries`; `ensure_ts_registry` must
+    // return early without running `recover_interrupted_flushes` (#795).
+    core.ensure_ts_registry(TenantId::new(1), DatabaseId::DEFAULT, "metrics")
+        .expect("ensure_ts_registry");
+    assert!(!core.ts_registries.contains_key(&key));
+
+    // `roll_forward_ts_flush` must also skip while worker owns the directory.
+    assert!(
+        !core
+            .roll_forward_ts_flush(&key, 1_000_000)
+            .expect("roll_forward_ts_flush")
+    );
+
+    // Drain cleanly.
+    let _ = core.ts_replay.flush_worker.wait_for(&key);
+}
+
+#[test]
+fn failed_offloaded_flush_rearms_idle_retry_timer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut core, _req_tx, _resp_rx) =
+        crate::data::executor::core_loop::tests::make_core_with_dir(dir.path());
+    let key = (DatabaseId::DEFAULT, TenantId::new(1), "metrics".to_owned());
+
+    // Place a regular file where `segment_dir` belongs so the worker fails.
+    let segment_dir = crate::data::executor::handlers::timeseries::paths::ts_collection_dir(
+        dir.path(),
+        DatabaseId::DEFAULT.as_u64(),
+        1,
+        "metrics",
+    );
+    std::fs::create_dir_all(segment_dir.parent().expect("parent")).expect("mkdir parent");
+    std::fs::write(&segment_dir, b"not a directory").expect("write blocker file");
+
+    let buckets: Vec<_> = (0..4)
+        .map(|i| sample_bucket((i + 1) * 60_000, i as f64))
+        .collect();
+    let job = TsFlushJob {
+        key: key.clone(),
+        segment_dir,
+        now_ms: 1_000_000,
+        fold: TsPartitionFold::Now,
+        flush_wal_lsn: 2,
+        stamp: TsReplayStamp::default(),
+        kek: None,
+        buckets,
+    };
+    core.last_ts_ingest = None;
+    assert!(
+        core.ts_replay.flush_worker.try_submit(job).is_ok(),
+        "submit"
+    );
+
+    // Wait for worker completion by draining into `poll_ts_flush_completions`.
+    let start = std::time::Instant::now();
+    while core.ts_replay.flush_worker.has_pending(&key) {
+        core.poll_ts_flush_completions();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "timed out waiting for failing worker job"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        core.last_ts_ingest.is_some(),
+        "failed offloaded flush must re-arm last_ts_ingest for automatic retry (#795)"
+    );
+}

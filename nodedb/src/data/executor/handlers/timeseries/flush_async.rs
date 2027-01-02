@@ -95,6 +95,9 @@ impl CoreLoop {
     pub(in crate::data::executor) fn poll_ts_flush_completions(&mut self) {
         while let Some(done) = self.ts_replay.flush_worker.try_pop_done() {
             if let Err(e) = self.finish_offloaded_ts_flush(done) {
+                // Restart the idle cooldown so maintenance retries without
+                // requiring a new INSERT (#795).
+                self.last_ts_ingest = Some(std::time::Instant::now());
                 tracing::error!(
                     core = self.core_id,
                     error = %e,
