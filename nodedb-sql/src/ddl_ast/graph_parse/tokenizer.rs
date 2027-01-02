@@ -124,20 +124,32 @@ fn consume_delimited<'a>(
 fn consume_object<'a>(sql: &'a str, bytes: &[u8], start: usize, out: &mut Vec<Tok<'a>>) -> usize {
     let mut depth = 0i32;
     let mut j = start;
-    let mut in_quote = false;
+    let mut quote: Option<u8> = None;
     while j < bytes.len() {
         let c = bytes[j];
-        if in_quote {
-            if c == b'\'' {
-                if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
-                    j += 2;
+        match quote {
+            Some(b'\'') => {
+                if c == b'\'' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                        j += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
+            Some(b'"') => {
+                if c == b'\\' {
+                    j = (j + 2).min(bytes.len());
                     continue;
                 }
-                in_quote = false;
+                if c == b'"' {
+                    quote = None;
+                }
             }
-        } else {
-            match c {
-                b'\'' => in_quote = true,
+            Some(_) => {}
+            None => match c {
+                b'\'' => quote = Some(b'\''),
+                b'"' => quote = Some(b'"'),
                 b'{' => depth += 1,
                 b'}' => {
                     depth -= 1;
@@ -147,7 +159,7 @@ fn consume_object<'a>(sql: &'a str, bytes: &[u8], start: usize, out: &mut Vec<To
                     }
                 }
                 _ => {}
-            }
+            },
         }
         j += 1;
     }
