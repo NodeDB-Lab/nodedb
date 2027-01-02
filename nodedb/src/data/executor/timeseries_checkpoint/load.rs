@@ -82,6 +82,12 @@ impl CoreLoop {
         if self.ts_registries.contains_key(&key) {
             return Ok(());
         }
+        // A live offloaded flush owns the collection directory until it
+        // finishes installing; running crash recovery now would delete its
+        // in-flight `pending-*` staging directories (#795).
+        if self.ts_replay.flush_worker.has_pending(&key) {
+            return Ok(());
+        }
         let ts_dir = crate::data::executor::handlers::timeseries::paths::ts_collection_dir(
             &self.data_dir,
             database_id.as_u64(),

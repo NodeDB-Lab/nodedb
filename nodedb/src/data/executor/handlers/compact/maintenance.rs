@@ -137,6 +137,7 @@ impl CoreLoop {
                             .map(|(k, _)| k.clone())
                             .collect();
                         let mut flushed = 0usize;
+                        let mut retry_needed = false;
                         for (db, tid, collection) in &collections {
                             let res = match self.try_offload_ts_flush(*tid, *db, collection, now_ms)
                             {
@@ -149,6 +150,7 @@ impl CoreLoop {
                             match res {
                                 Ok(()) => flushed += 1,
                                 Err(e) => {
+                                    retry_needed = true;
                                     tracing::error!(
                                         collection = %collection,
                                         error = %e,
@@ -170,8 +172,14 @@ impl CoreLoop {
                                 flushed, "idle flush: timeseries memtables flushed"
                             );
                         }
-                        // Reset so we don't re-flush until next ingest.
-                        self.last_ts_ingest = None;
+                        // On error, restart the cooldown timer instead of
+                        // leaving a stale timestamp (tight spin) or clearing
+                        // to `None` (never retrying until next INSERT) (#795).
+                        self.last_ts_ingest = if retry_needed {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
                         self.checkpoint_coordinator
                             .record_flush("timeseries", flushed.max(*pages));
                     } else {

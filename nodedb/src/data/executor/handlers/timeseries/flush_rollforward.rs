@@ -57,6 +57,9 @@ impl CoreLoop {
         key: &TsCollectionKey,
         now_ms: i64,
     ) -> crate::Result<bool> {
+        if self.ts_replay.flush_worker.has_pending(key) {
+            return Ok(false);
+        }
         let ts_dir =
             super::paths::ts_collection_dir(&self.data_dir, key.0.as_u64(), key.1.as_u64(), &key.2);
         let Some(manifest) = read_manifest(&ts_dir)? else {
@@ -79,6 +82,9 @@ impl CoreLoop {
             .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
+            if self.ts_replay.flush_worker.has_pending(&key) {
+                continue;
+            }
             if let Err(e) = self.roll_forward_ts_flush(&key, now_ms) {
                 tracing::warn!(
                     collection = %key.2,
