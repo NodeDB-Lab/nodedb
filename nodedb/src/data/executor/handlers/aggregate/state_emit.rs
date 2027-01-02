@@ -115,7 +115,7 @@ impl CoreLoop {
             };
 
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         let rows = match Self::partial_state_rows(groups, group_by) {

@@ -104,7 +104,9 @@ fn a_full_read_past_its_budget_is_refused() {
     assert!(
         matches!(
             refused,
-            Err(crate::Error::DataPlane(ErrorCode::ResourcesExhausted))
+            Err(crate::Error::DataPlane(
+                crate::bridge::envelope::ErrorCode::ResourcesExhausted
+            ))
         ),
         "{refused:?}"
     );

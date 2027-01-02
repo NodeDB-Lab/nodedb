@@ -135,6 +135,7 @@ impl CoreLoop {
         } = params;
         // A read at a cut scores the version of each document visible there.
         // A transaction snapshot also merges the block's staged writes.
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
         let cut = match super::search_cut::SearchCut::of(system_time) {
             Ok(cut) => cut,
             Err(e) => return self.response_error(task, e),
@@ -196,6 +197,9 @@ impl CoreLoop {
 
         let database_id = task.request.database_id.as_u64();
         let key = Self::sparse_index_key(database_id, tid, collection, field_name);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         // Each hit's `id` is its surrogate's storage key and `doc_id` stays
         // unset, as in the dense vector search. The Control-Plane translator
         // resolves the surrogate to the user PK. An absent index ranks
@@ -226,6 +230,9 @@ impl CoreLoop {
         // RLS/residual filters inside a transaction, the Control Plane makes
         // the filter + top-k cut after merging staged hits. Outside one, enforce
         // fail-closed RLS before WHERE here.
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let overlay_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
         if let Some(txn_id) = overlay_txn {
             let truncate_to = if rls.is_empty() && residual.is_empty() {

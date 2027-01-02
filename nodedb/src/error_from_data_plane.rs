@@ -27,6 +27,10 @@ pub(crate) fn data_plane_code_to_public(code: ErrorCode) -> NodeDbError {
         ErrorCode::DeadlineExceeded | ErrorCode::ExpiredBeforeExecution => {
             NodeDbError::deadline_exceeded()
         }
+        ErrorCode::QueryCancelled => NodeDbError::from_wire(
+            PublicCode::DEADLINE_EXCEEDED,
+            "canceling statement due to user request",
+        ),
         // The Data Plane's `RejectedConstraint` carries no collection name,
         // only the constraint kind and detail — leave collection blank
         // rather than misreport the kind string as the collection.

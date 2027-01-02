@@ -7,7 +7,6 @@
 //! that passes the budget fails the read with `ResourcesExhausted`. So the
 //! read returns every row that passes, or it fails.
 
-use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
@@ -61,7 +60,7 @@ impl CoreLoop {
             scan.collection,
             |id, bytes| {
                 if scan.deadline.expired() {
-                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                    return Err(crate::Error::DataPlane(scan.deadline.error_code()));
                 }
                 if !ScanFilter::rls_then_where_binary(&rls, &filters, bytes, &crs)? {
                     return Ok(());

@@ -114,6 +114,8 @@ pub struct QueryContext {
     pub(super) read_only_transaction: std::sync::atomic::AtomicBool,
     /// Calling connection's active `client_encoding` parameter (`"UTF8"` by default).
     pub(super) client_encoding: std::sync::Mutex<String>,
+    /// Calling connection's pgwire backend PID (`0` outside pgwire).
+    pub(super) backend_pid: std::sync::atomic::AtomicI32,
 }
 
 impl QueryContext {
@@ -166,6 +168,7 @@ impl QueryContext {
             txn_id: std::sync::Mutex::new(None),
             read_only_transaction: std::sync::atomic::AtomicBool::new(false),
             client_encoding: std::sync::Mutex::new("UTF8".to_owned()),
+            backend_pid: std::sync::atomic::AtomicI32::new(0),
         }
     }
 
@@ -209,6 +212,7 @@ impl QueryContext {
             txn_id: std::sync::Mutex::new(None),
             read_only_transaction: std::sync::atomic::AtomicBool::new(false),
             client_encoding: std::sync::Mutex::new("UTF8".to_owned()),
+            backend_pid: std::sync::atomic::AtomicI32::new(0),
         }
     }
 }
@@ -292,5 +296,16 @@ impl QueryContext {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Update the calling connection's pgwire backend PID for the next plan call.
+    pub fn set_backend_pid(&self, pid: i32) {
+        self.backend_pid
+            .store(pid, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Read the active pgwire backend PID bound to this context.
+    pub(super) fn backend_pid(&self) -> i32 {
+        self.backend_pid.load(std::sync::atomic::Ordering::Relaxed)
     }
 }

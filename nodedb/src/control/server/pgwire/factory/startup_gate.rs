@@ -47,6 +47,22 @@ impl<'a, C> StartupSinkGate<'a, C> {
         self.inner
     }
 
+    /// Override the connection's `BackendKeyData` both on the client handle
+    /// and inside the held post-SCRAM message burst so every connection gets a
+    /// server-wide unique backend PID and matching cancel secret.
+    pub(super) fn set_backend_key_data(&mut self, pid: i32, secret: i32)
+    where
+        C: ClientInfo,
+    {
+        self.inner
+            .set_pid_and_secret_key(pid, SecretKey::I32(secret));
+        for msg in &mut self.held {
+            if let PgWireBackendMessage::BackendKeyData(key) = msg {
+                *key = pgwire::messages::startup::BackendKeyData::new(pid, SecretKey::I32(secret));
+            }
+        }
+    }
+
     /// Flush every buffered post-SCRAM message (`AuthenticationOk`,
     /// `ParameterStatus*`, `BackendKeyData`, `ReadyForQuery`) in original order.
     pub(super) async fn flush_held(&mut self) -> Result<(), C::Error>

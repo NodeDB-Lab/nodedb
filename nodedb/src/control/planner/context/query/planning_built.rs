@@ -79,6 +79,7 @@ impl QueryContext {
             .with_read_only_transaction(self.read_only_transaction())
             .with_session_users(&sec.auth.username, &sec.identity.username)
             .with_client_encoding(self.client_encoding())
+            .with_backend_pid(self.backend_pid())
             .with_jwt_claims(sec.auth.jwt_claims.clone());
         let plans = build(&catalog).map_err(|error| map_plan_error(error, tenant_id))?;
         let (output_schema, _) =

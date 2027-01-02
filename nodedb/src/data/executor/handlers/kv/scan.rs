@@ -148,7 +148,7 @@ impl CoreLoop {
         } = kept;
 
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         // An envelope scan carries no sort, so the read kept at most `count`
@@ -168,7 +168,7 @@ impl CoreLoop {
         };
 
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         if !sort_keys.is_empty()

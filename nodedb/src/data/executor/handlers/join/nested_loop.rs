@@ -68,7 +68,7 @@ impl CoreLoop {
         };
 
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         let right_docs = match self.join_side_rows(
@@ -87,7 +87,7 @@ impl CoreLoop {
         };
 
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         // Parse join condition predicates.
@@ -128,7 +128,7 @@ impl CoreLoop {
 
         for (_, left_bytes) in &left_docs {
             if deadline.expired() {
-                return self.response_error(task, ErrorCode::DeadlineExceeded);
+                return self.response_error(task, deadline.error_code());
             }
             if results.len() >= probe_limit {
                 break;
@@ -137,7 +137,7 @@ impl CoreLoop {
             let mut left_matched = false;
             for (ri, (_, right_bytes)) in right_docs.iter().enumerate() {
                 if deadline.expired() {
-                    return self.response_error(task, ErrorCode::DeadlineExceeded);
+                    return self.response_error(task, deadline.error_code());
                 }
                 if results.len() >= probe_limit {
                     break;
@@ -208,7 +208,7 @@ impl CoreLoop {
         if is_right {
             for (ri, (_, right_bytes)) in right_docs.iter().enumerate() {
                 if deadline.expired() {
-                    return self.response_error(task, ErrorCode::DeadlineExceeded);
+                    return self.response_error(task, deadline.error_code());
                 }
                 if results.len() >= probe_limit {
                     break;

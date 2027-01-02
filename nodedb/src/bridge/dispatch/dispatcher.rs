@@ -47,16 +47,29 @@ pub struct BridgeRequest {
     pub outcome_floor: Lsn,
     /// The request's record group and the groups settled since the last push.
     pub journal: WriteSetJournal,
+    /// Optional cooperative cancellation flag propagated from the Control-Plane
+    /// session (`CancelRequest` / `pg_cancel_backend`). Always `None` for
+    /// `Admission::Exempt(ExemptReason::AlreadyOrdered)`.
+    pub cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+tokio::task_local! {
+    /// Active user-query cancellation flag for the current Control-Plane task.
+    /// Read automatically by [`Dispatcher::try_dispatch_journalled`] so every
+    /// dispatched Data-Plane request receives the flag with zero churn to
+    /// `Request` struct literals.
+    pub static ACTIVE_CANCEL_FLAG: Arc<std::sync::atomic::AtomicBool>;
 }
 
 impl BridgeRequest {
-    /// A request that carries no outcome floor and no journal. A core that
-    /// reads it learns nothing about either.
+    /// A request that carries no outcome floor, no journal, and no cancel flag.
+    /// A core that reads it learns nothing about any of them.
     pub fn unfloored(inner: envelope::Request) -> Self {
         Self {
             inner,
             outcome_floor: Lsn::ZERO,
             journal: WriteSetJournal::default(),
+            cancel_flag: None,
         }
     }
 }
@@ -178,6 +191,7 @@ impl Dispatcher {
                 outstanding: HashSet::new(),
                 journals: HashMap::new(),
                 settled_write_sets: Vec::new(),
+                cancel_flags: HashMap::new(),
             });
 
             data_sides.push(CoreChannelDataSide {

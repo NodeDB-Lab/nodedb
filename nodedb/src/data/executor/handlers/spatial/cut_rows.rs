@@ -13,7 +13,6 @@
 use nodedb_types::Surrogate;
 use nodedb_types::columnar::ColumnarSchema;
 
-use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::columnar_resolve::CurrentColumnarRow;
@@ -149,7 +148,7 @@ impl CoreLoop {
             let mut rows = Vec::new();
             self.for_each_columnar_row_at(&engine_key, at, &[], "spatial_read", |row| {
                 if deadline.expired() {
-                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                    return Err(crate::Error::DataPlane(deadline.error_code()));
                 }
                 let row = SpatialRow::columnar(schema, row)?;
                 budget
@@ -216,7 +215,7 @@ impl CoreLoop {
             &|| false,
             |key, raw| {
                 if deadline.expired() {
-                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                    return Err(crate::Error::DataPlane(deadline.error_code()));
                 }
                 let row =
                     sparse_row_to_native_doc(key, raw, format.as_format_ref(), &identity_column)?;

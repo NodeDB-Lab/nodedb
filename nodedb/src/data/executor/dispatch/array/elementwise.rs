@@ -93,6 +93,10 @@ impl CoreLoop {
         if let Err(resp) = self.ensure_array_open(task, right) {
             return resp;
         }
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let (schema, left_hash) = match self.array_engine.store(left) {
             Ok(s) => (s.schema().clone(), s.schema_hash()),
             Err(e) => {
@@ -176,6 +180,9 @@ impl CoreLoop {
 
         let mut rows: Vec<Value> = Vec::with_capacity(combined.row_count() + 1);
         for mut cell in sparse_tile_to_array_cells(&schema, &combined) {
+            if deadline.expired() {
+                return self.response_error(task, deadline.error_code());
+            }
             // `elementwise` checked `attr_idx` against the schema's attrs.
             let Some(result) = cell.attrs.get(attr_idx).cloned() else {
                 return self.response_error(

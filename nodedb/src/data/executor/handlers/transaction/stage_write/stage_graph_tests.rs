@@ -59,6 +59,7 @@ fn stage_task(plan: &PhysicalPlan, source: EventSource, txn_id: TxnId) -> Execut
         state: TaskState::Running,
         wal_lsn: None,
         resolved_now_ms: None,
+        cancel_flag: None,
     }
 }
 

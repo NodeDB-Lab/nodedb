@@ -2,6 +2,7 @@
 
 pub mod array_copy;
 mod auth;
+mod cancel_backend;
 mod connection_admin;
 mod copy_handler;
 mod core;

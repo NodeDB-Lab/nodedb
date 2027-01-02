@@ -13,7 +13,7 @@ services:
     environment:
       NODEDB_HOST: "0.0.0.0"
       NODEDB_DATA_DIR: "/var/lib/nodedb"
-      # NODEDB_MEMORY_LIMIT: "4GiB"       # default: 1 GiB
+      # NODEDB_MEMORY_LIMIT: "4GiB"       # default: 75% of cgroup/host RAM (1 GiB fallback)
       # NODEDB_DATA_PLANE_CORES: "4"       # default: all CPUs minus one
     healthcheck:
       # The runtime image ships no shell and no curl. Use the built-in

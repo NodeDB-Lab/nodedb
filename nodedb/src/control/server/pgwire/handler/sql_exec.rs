@@ -125,6 +125,15 @@ impl NodeDbPgHandler {
         {
             return result;
         }
+        if let Some((pid, col_name)) = super::cancel_backend::parse_pg_cancel_backend(sql_trimmed) {
+            return super::cancel_backend::handle_pg_cancel_backend(
+                &self.state,
+                identity,
+                pid,
+                col_name,
+                requested,
+            );
+        }
 
         // ── Wire-streaming COPY shapes: backup, restore, array load ───
         if let Some(r) = self

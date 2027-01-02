@@ -96,6 +96,17 @@ impl Dispatcher {
             ));
         }
 
+        let cancel_flag = if matches!(
+            request.admission,
+            envelope::Admission::Exempt(envelope::ExemptReason::AlreadyOrdered)
+        ) {
+            None
+        } else {
+            super::dispatcher::ACTIVE_CANCEL_FLAG
+                .try_with(std::sync::Arc::clone)
+                .ok()
+        };
+
         // Enqueue into the WFQ. A full queue hands the request back.
         if let Err(request) = channel.wfq.try_enqueue(database_id, request) {
             let scope = DispatchCapacityScope::QueueFull {
@@ -109,6 +120,9 @@ impl Dispatcher {
         }
         if let Some(journal) = journal {
             channel.journals.insert(req_id, journal);
+        }
+        if let Some(flag) = cancel_flag {
+            channel.cancel_flags.insert(req_id, flag);
         }
 
         self.commit_enqueued(core_id, database_id, tenant_id, req_id, wal_lsn);

@@ -50,6 +50,10 @@ impl CoreLoop {
         if let Err(resp) = self.ensure_array_open(task, array_id) {
             return resp;
         }
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let slice: Slice = match zerompk::from_msgpack(slice_msgpack) {
             Ok(s) => s,
             Err(e) => {
@@ -116,6 +120,9 @@ impl CoreLoop {
 
         let mut rows: Vec<(String, Vec<u8>)> = Vec::new();
         for (_, sparse) in tiles {
+            if deadline.expired_now() {
+                return self.response_error(task, deadline.error_code());
+            }
             if !tile_overlaps_slice(&sparse.mbr.dim_mins, &sparse.mbr.dim_maxs, &slice) {
                 continue;
             }
@@ -133,6 +140,9 @@ impl CoreLoop {
             // A slice holds live rows only, and a stored live row always holds
             // its bound surrogate.
             for row in 0..filtered.row_count() {
+                if deadline.expired() {
+                    return self.response_error(task, deadline.error_code());
+                }
                 let sur = match filtered.live_surrogate(row) {
                     Ok(sur) => sur,
                     Err(e) => {

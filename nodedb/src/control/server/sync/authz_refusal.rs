@@ -138,6 +138,7 @@ pub(super) fn deterministic_refusal(
         | crate::Error::Dispatch { .. }
         | crate::Error::DispatchCapacity { .. }
         | crate::Error::DeadlineExceeded { .. }
+        | crate::Error::QueryCancelled { .. }
         | crate::Error::ConflictRetry { .. }
         | crate::Error::CalvinSerializationConflict
         | crate::Error::CalvinParticipantError

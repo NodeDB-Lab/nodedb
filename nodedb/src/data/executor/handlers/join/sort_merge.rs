@@ -67,7 +67,7 @@ impl CoreLoop {
         };
 
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         let right_docs = match self.join_side_rows(
@@ -86,7 +86,7 @@ impl CoreLoop {
         };
 
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         let left_keys: Vec<&str> = on.iter().map(|(l, _)| l.as_str()).collect();
@@ -99,14 +99,14 @@ impl CoreLoop {
             Err(error) => return self.response_error(task, ErrorCode::from(error)),
         };
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
         let right_match_keys = match rows_match_keys(&right_docs, &right_keys) {
             Ok(keys) => keys,
             Err(error) => return self.response_error(task, ErrorCode::from(error)),
         };
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         let is_left = join_type == "left" || join_type == "full";
@@ -162,7 +162,7 @@ impl CoreLoop {
         let mut results: Vec<Vec<u8>> = Vec::with_capacity(pairs.len());
         for pair in pairs {
             if deadline.expired() {
-                return self.response_error(task, ErrorCode::DeadlineExceeded);
+                return self.response_error(task, deadline.error_code());
             }
             let merged = match pair {
                 Pair::Matched(l, r) => merge_join_docs_binary(

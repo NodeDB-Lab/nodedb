@@ -53,6 +53,10 @@ impl CoreLoop {
             ?scope,
             "graph temporal neighbors"
         );
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         // One row per base edge: every system-time version of an edge is no
         // single row.
         let Some(cutoff_ordinal) = scope.cutoff_ordinal() else {

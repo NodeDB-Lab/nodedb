@@ -13,7 +13,6 @@ use std::collections::HashMap;
 
 use nodedb_mem::{EngineId, ScopedMemory};
 
-use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::ScanFilter;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
@@ -128,7 +127,7 @@ impl CoreLoop {
                 break;
             }
             if deadline.expired_now() {
-                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                return Err(crate::Error::DataPlane(deadline.error_code()));
             }
             for (_, value) in chunk {
                 // WHERE-filter evaluation is fatal to the whole accumulation

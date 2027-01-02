@@ -92,6 +92,10 @@ impl CoreLoop {
         scope: &GraphReadScope,
     ) -> Response {
         debug!(core = self.core_id, tid, "graph match execution");
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let database_id = task.request.database_id.as_u64();
 
         // Deserialize the MatchQuery from MessagePack.
@@ -144,6 +148,9 @@ impl CoreLoop {
         // document from the sparse engine, keyed by node-id within the query's
         // `IN '<collection>'`.
         let props = view.property_lookup(&self.sparse, database_id, tid, *scope);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         match crate::engine::graph::pattern::executor::execute(
             &query,
             crate::engine::graph::pattern::executor::MatchExecCtx {
@@ -198,6 +205,10 @@ impl CoreLoop {
             core = self.core_id,
             tid, "graph match continuation execution"
         );
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let database_id = task.request.database_id.as_u64();
 
         // Deserialize the already-optimized MatchQuery.
@@ -312,6 +323,10 @@ impl CoreLoop {
             core = self.core_id,
             tid, "graph match variable-length resume execution"
         );
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let database_id = task.request.database_id.as_u64();
 
         let query: MatchQuery = match zerompk::from_msgpack(query_bytes) {

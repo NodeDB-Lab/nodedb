@@ -23,6 +23,8 @@ pub struct SessionEvalContext {
     pub current_database: String,
     /// Session client character encoding (`pg_client_encoding()`).
     pub client_encoding: String,
+    /// Backend PID advertised in pgwire `BackendKeyData` (`pg_backend_pid()`).
+    pub backend_pid: i32,
     /// Optional verified JWT claims map for `jwt_claim(path)`.
     pub jwt_claims: Option<Arc<HashMap<String, serde_json::Value>>>,
 }
@@ -34,6 +36,7 @@ impl Default for SessionEvalContext {
             session_user: "nodedb".to_owned(),
             current_database: "default".to_owned(),
             client_encoding: "UTF8".to_owned(),
+            backend_pid: 0,
             jwt_claims: None,
         }
     }
@@ -65,6 +68,13 @@ impl SessionEvalContext {
     #[must_use]
     pub fn with_client_encoding(mut self, encoding: impl Into<String>) -> Self {
         self.client_encoding = encoding.into();
+        self
+    }
+
+    /// Set `backend_pid` (`pg_backend_pid()`).
+    #[must_use]
+    pub fn with_backend_pid(mut self, pid: i32) -> Self {
+        self.backend_pid = pid;
         self
     }
 
@@ -127,6 +137,7 @@ pub(crate) fn try_eval_with_session(
         }
         "current_schema" => Some(Ok(Value::String("public".into()))),
         "pg_client_encoding" => Some(Ok(Value::String(session.client_encoding.clone()))),
+        "pg_backend_pid" => Some(Ok(Value::Integer(i64::from(session.backend_pid)))),
         "jwt_claim" => Some(jwt_claim(args, session)),
         "pg_encoding_to_char" => Some(pg_encoding_to_char(args)),
         "format_type" => Some(format_type(args)),

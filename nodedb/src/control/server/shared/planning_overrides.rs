@@ -96,6 +96,8 @@ pub fn apply_planning_session_overrides(
         .unwrap_or_else(|| "UTF8".to_owned());
     query_ctx.set_client_encoding(&client_encoding);
 
+    query_ctx.set_backend_pid(sessions.backend_pid(session_id).unwrap_or(0));
+
     // Distributed shuffle-join override (`SET nodedb.force_shuffle_join = on`
     // and, optionally, `SET nodedb.shuffle_num_parts = N`).
     let force_shuffle_join = sessions

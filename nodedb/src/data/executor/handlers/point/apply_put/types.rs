@@ -168,6 +168,7 @@ pub(in crate::data::executor) fn map_enforcement_error(e: ErrorCode) -> crate::E
         // Every other verdict keeps its code, so the statement renders the
         // SQLSTATE the transactional path renders for it.
         other @ (ErrorCode::DeadlineExceeded
+        | ErrorCode::QueryCancelled
         | ErrorCode::RejectedConstraint { .. }
         | ErrorCode::RejectedPrevalidation { .. }
         | ErrorCode::RetryableRefusal { .. }

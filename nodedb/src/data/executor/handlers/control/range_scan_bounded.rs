@@ -224,7 +224,7 @@ impl CoreLoop {
             return self.response_error(task, code);
         }
         if deadline.tripped() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
         match response_codec::encode_raw_document_rows(&rows) {
             Ok(payload) => self.response_with_payload(task, payload),
@@ -364,7 +364,7 @@ impl CoreLoop {
             return self.response_error(task, code);
         }
         if deadline.tripped() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
         if ascending {
             matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));

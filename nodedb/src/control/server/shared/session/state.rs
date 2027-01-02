@@ -276,6 +276,9 @@ pub struct ConnSession {
     /// The pgwire connection's registry row and kill signal. Set at startup,
     /// after authentication. Removing the session entry removes the row.
     pub binding: Option<std::sync::Arc<crate::control::security::sessions::SessionBinding>>,
+    /// Backend PID advertised in pgwire `BackendKeyData` for `CancelRequest`
+    /// and `pg_backend_pid()`.
+    pub backend_pid: Option<i32>,
     /// Database- and tenant-scoped connection slots this session holds.
     ///
     /// pgwire takes them during the startup handshake, once the bound database
@@ -375,6 +378,7 @@ impl ConnSession {
             in_flight: AtomicU32::new(0),
             binding: None,
             admission_permit: None,
+            backend_pid: None,
         }
     }
 

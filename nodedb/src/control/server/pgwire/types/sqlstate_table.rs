@@ -205,6 +205,11 @@ pub(super) fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, St
         crate::Error::DeadlineExceeded { .. } => {
             ("ERROR", sqlstate::QUERY_CANCELED.0, err.to_string())
         }
+        crate::Error::QueryCancelled { .. } => (
+            "ERROR",
+            sqlstate::QUERY_CANCELED.0,
+            "canceling statement due to user request".into(),
+        ),
         // Nothing ran, and a retry plans against caught-up state.
         crate::Error::AuthorizationStateBehind { .. } => {
             ("ERROR", sqlstate::STALE_READ_NOT_LEADER, err.to_string())

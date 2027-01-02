@@ -87,8 +87,14 @@ pub(super) struct ScanDeadline<'a> {
 impl ScanDeadline<'_> {
     /// The error of an expired scan.
     pub(super) fn exceeded(&self) -> crate::Error {
-        crate::Error::DeadlineExceeded {
-            request_id: self.request_id,
+        if self.check.error_code() == crate::bridge::envelope::ErrorCode::QueryCancelled {
+            crate::Error::QueryCancelled {
+                request_id: self.request_id,
+            }
+        } else {
+            crate::Error::DeadlineExceeded {
+                request_id: self.request_id,
+            }
         }
     }
 }

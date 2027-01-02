@@ -260,7 +260,7 @@ impl CoreLoop {
         // Safe point: phase 1 finished and nothing has been emitted, so the
         // statement stops here rather than paying for phase 2 as well.
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         // ── Phase 2: live memtable ──────────────────────────────────────────
@@ -350,7 +350,7 @@ impl CoreLoop {
             // than return a result set the client cannot tell from a complete
             // one.
             if deadline.tripped() {
-                return self.response_error(task, ErrorCode::DeadlineExceeded);
+                return self.response_error(task, deadline.error_code());
             }
         }
 
@@ -399,7 +399,7 @@ impl CoreLoop {
         // matched row count, and it has just finished. Nothing is emitted
         // yet, so stopping here costs the client only the error.
         if !sort_keys.is_empty() && deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         if let Some(surrogates) = surrogates {

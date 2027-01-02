@@ -230,6 +230,15 @@ impl NodeDbPgHandlerFactory {
         {
             warn!(connection_id = id.get(), %peer_addr, "pgwire LISTEN cleanup panicked");
         }
+        if std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(pid) = self.sessions.backend_pid(id) {
+                self.state.cancel_registry.unregister(pid);
+            }
+        }))
+        .is_err()
+        {
+            warn!(connection_id = id.get(), %peer_addr, "pgwire cancel registry cleanup panicked");
+        }
         if std::panic::catch_unwind(AssertUnwindSafe(|| self.sessions.remove(id))).is_err() {
             warn!(connection_id = id.get(), %peer_addr, "pgwire session removal panicked");
         }

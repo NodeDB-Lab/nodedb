@@ -174,6 +174,7 @@ impl SharedState {
             audit,
             audit_recorder: std::sync::OnceLock::new(),
             bearer_refusal_throttle: Default::default(),
+            cancel_registry: Default::default(),
             api_keys,
             roles,
             permissions,

@@ -17,6 +17,9 @@ impl GatewayErrorMap {
                 format!("MOVED 0 {leader_addr}")
             }
             Error::DeadlineExceeded { .. } => "TIMEOUT query deadline exceeded".into(),
+            Error::QueryCancelled { .. } => {
+                "CANCELED canceling statement due to user request".into()
+            }
             Error::CollectionNotFound { collection, .. } => {
                 format!("NOTFOUND collection \"{collection}\" does not exist")
             }

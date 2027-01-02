@@ -59,6 +59,7 @@ fn is_transient_verdict(code: &ErrorCode) -> bool {
         | ErrorCode::OllpRetryRequired
         | ErrorCode::TransactionRollback { .. } => true,
         ErrorCode::DeadlineExceeded
+        | ErrorCode::QueryCancelled
         | ErrorCode::ActiveSqlTransaction { .. }
         | ErrorCode::DependentObjectsExist { .. }
         | ErrorCode::NodeLabelLimit { .. }
@@ -225,6 +226,7 @@ pub(crate) fn write_definitely_not_applied(code: &ErrorCode) -> bool {
         // * `BadRequest` — raised by many engine paths, some of them after a
         //   multi-row plan already wrote rows.
         ErrorCode::DeadlineExceeded
+        | ErrorCode::QueryCancelled
         | ErrorCode::BadRequest { .. }
         | ErrorCode::RollbackFailed { .. }
         | ErrorCode::ResourcesExhausted

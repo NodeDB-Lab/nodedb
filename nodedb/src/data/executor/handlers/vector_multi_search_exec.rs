@@ -41,6 +41,7 @@ impl CoreLoop {
             system_time,
         } = params;
         debug!(core = self.core_id, %collection, top_k, "vector multi-search");
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
         let cut = match super::search_cut::SearchCut::of(system_time) {
             Ok(cut) => cut,
             Err(e) => return self.response_error(task, e),
@@ -97,6 +98,9 @@ impl CoreLoop {
         let mut any_field_of_width = false;
 
         for (key, coll) in &self.vector_collections {
+            if deadline.expired_now() {
+                return self.response_error(task, deadline.error_code());
+            }
             if key.0 != db || key.1 != tenant_id {
                 continue;
             }
@@ -180,6 +184,9 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
         let with_body = |mut hit: VectorSearchHit| -> crate::Result<VectorSearchHit> {
+            if deadline.expired() {
+                return Err(crate::Error::DataPlane(deadline.error_code()));
+            }
             if attach
                 && let Some(body) =
                     self.fused_hit_body(&coll_key, staged_rows.as_ref(), cut.at, &hit.id)?

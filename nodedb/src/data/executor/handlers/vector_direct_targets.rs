@@ -111,6 +111,26 @@ impl CoreLoop {
         collection: &str,
         filters: &[ScanFilter],
     ) -> Result<Vec<Surrogate>, ErrorCode> {
+        let deadline = crate::data::executor::deadline::DeadlineCheck::none();
+        self.scan_vector_sidecar_matches_with_deadline(
+            database_id,
+            tid,
+            collection,
+            filters,
+            &deadline,
+        )
+    }
+
+    /// Like [`Self::scan_vector_sidecar_matches`], aborting with
+    /// `deadline.error_code()` when `deadline` trips during the scan.
+    pub(in crate::data::executor) fn scan_vector_sidecar_matches_with_deadline(
+        &self,
+        database_id: u64,
+        tid: u64,
+        collection: &str,
+        filters: &[ScanFilter],
+        deadline: &crate::data::executor::deadline::DeadlineCheck,
+    ) -> Result<Vec<Surrogate>, ErrorCode> {
         let crs = self.crs_context();
         let identity_column = self.identity_column(database_id, tid, collection);
         let vector_field = self
@@ -121,6 +141,10 @@ impl CoreLoop {
         let mut out = Vec::new();
         self.sparse
             .scan_documents_while(database_id, tid, collection, |key, body| {
+                if deadline.expired() {
+                    matched = Err(deadline.error_code());
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
                 let vector_storage = match vector_field.as_deref() {
                     Some(field) => match self.committed_primary_vector(
                         database_id,

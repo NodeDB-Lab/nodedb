@@ -102,7 +102,7 @@ impl RowSink<'_> {
         surrogate: Option<Surrogate>,
     ) -> Result<bool, ErrorCode> {
         if self.deadline.expired() {
-            return Err(ErrorCode::DeadlineExceeded);
+            return Err(self.deadline.error_code());
         }
         let (key_str, mut doc) = kv_row_to_doc_with_shape(key, value, self.shape.as_shape())?;
         // An all-versions row carries the millisecond of the write that set
@@ -267,7 +267,7 @@ impl CoreLoop {
         {
             view.for_each_addition(|key, value| -> Result<bool, ErrorCode> {
                 if sink.deadline.expired() {
-                    return Err(ErrorCode::DeadlineExceeded);
+                    return Err(deadline.error_code());
                 }
                 if matches_pattern_pub(&key, match_pattern) {
                     let surrogate = if extras == KeptExtras::Surrogates {

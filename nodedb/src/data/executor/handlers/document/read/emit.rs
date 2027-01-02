@@ -59,7 +59,7 @@ impl CoreLoop {
             // `DeadlineExceeded`, and the Control Plane surfaces the error
             // rather than the rows it collected. See the module docs.
             if deadline.expired_now() {
-                return self.response_error(task, ErrorCode::DeadlineExceeded);
+                return self.response_error(task, deadline.error_code());
             }
             let is_last = i == last_idx;
             match response_codec::encode_raw_document_rows(chunk) {

@@ -39,6 +39,9 @@ pub(super) fn execution_error(context: &str, error: crate::Error) -> ClusterErro
         crate::Error::DeadlineExceeded { .. } => ClusterError::DataPlane {
             code: DataPlaneErrorCode::DeadlineExceeded,
         },
+        crate::Error::QueryCancelled { .. } => ClusterError::DataPlane {
+            code: DataPlaneErrorCode::QueryCancelled,
+        },
         capacity @ crate::Error::DispatchCapacity { .. } => ClusterError::DataPlane {
             code: DataPlaneErrorCode::DispatchCapacity {
                 reason: capacity.to_string(),

@@ -104,3 +104,29 @@ fn sparse_insert_notes_its_write() {
         "sparse insert must note its write"
     );
 }
+
+#[test]
+fn sparse_search_aborts_on_expired_deadline() {
+    let h = make_core();
+    let mut task = make_task_with_lsn(42);
+    task.request.deadline = Instant::now() - Duration::from_secs(1);
+
+    let response = h.core.execute_sparse_search(
+        &task,
+        1,
+        SparseSearchParams {
+            collection: "sparse_docs",
+            field_name: "vec",
+            query_entries: &[(3, 1.0)],
+            top_k: Some(5),
+            filters: &[],
+            rls_filters: &[],
+            system_time: nodedb_types::SystemTimeScope::Current,
+        },
+    );
+    assert_eq!(response.status, Status::Error);
+    assert!(matches!(
+        response.error_code.as_deref(),
+        Some(ErrorCode::DeadlineExceeded)
+    ));
+}

@@ -11,7 +11,6 @@ use std::ops::ControlFlow;
 
 use nodedb_types::{StorageKey, Surrogate, SurrogateBitmap};
 
-use crate::bridge::envelope::ErrorCode;
 use crate::bridge::scan_filter::{ScanFilter, decode_scan_filters};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
@@ -139,7 +138,7 @@ impl CoreLoop {
                     cut.at,
                 )? {
                     if deadline.expired() {
-                        return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                        return Err(crate::Error::DataPlane(deadline.error_code()));
                     }
                     let key = StorageKey::for_surrogate(surrogate);
                     if admits(&key, &bytes, body_format, None)? {
@@ -155,9 +154,7 @@ impl CoreLoop {
                             collection,
                             |key, bytes| {
                                 if deadline.expired() {
-                                    return Err(crate::Error::DataPlane(
-                                        ErrorCode::DeadlineExceeded,
-                                    ));
+                                    return Err(crate::Error::DataPlane(deadline.error_code()));
                                 }
                                 if admits(key, bytes, body_format, None)? {
                                     eligible.insert(key.surrogate());
@@ -196,7 +193,7 @@ impl CoreLoop {
                             &|| deadline.expired(),
                         )?;
                         if deadline.tripped() {
-                            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                            return Err(crate::Error::DataPlane(deadline.error_code()));
                         }
                         if let Some(e) = failure.into_inner() {
                             return Err(e);
@@ -212,7 +209,7 @@ impl CoreLoop {
             let staged_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
             for item in rows.overlay.iter_for_collection(&coll_key) {
                 if deadline.expired() {
-                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                    return Err(crate::Error::DataPlane(deadline.error_code()));
                 }
                 let (surrogate, staged) = item?;
                 let keep = match &*staged {

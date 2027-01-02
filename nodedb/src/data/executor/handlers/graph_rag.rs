@@ -117,6 +117,10 @@ impl CoreLoop {
             final_top_k,
             "graph rag fusion"
         );
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
 
         let (vector_results, vector_scores, seeds) = match self.vector_search_to_node_scores(
             task,
@@ -155,6 +159,9 @@ impl CoreLoop {
         );
 
         let (vector_k, graph_k) = rrf_k;
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
 
         let vector_list = vector_ranked_list(&vector_scores);
 

@@ -15,7 +15,7 @@ pub(super) const VARIANT_COUNT: usize = 60;
 /// until [`samples`] carries it.
 pub(super) fn variant_index(code: &ErrorCode) -> usize {
     match code {
-        ErrorCode::DeadlineExceeded => 0,
+        ErrorCode::DeadlineExceeded | ErrorCode::QueryCancelled => 0,
         ErrorCode::RejectedConstraint { .. } => 1,
         ErrorCode::RejectedPrevalidation { .. } => 2,
         ErrorCode::RetryableRefusal { .. } => 3,

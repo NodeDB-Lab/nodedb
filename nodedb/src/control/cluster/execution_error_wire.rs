@@ -31,6 +31,9 @@ pub(crate) fn execution_error_to_typed(err: crate::Error) -> TypedClusterError {
         crate::Error::DeadlineExceeded { .. } => {
             TypedClusterError::DeadlineExceeded { elapsed_ms: 0 }
         }
+        crate::Error::QueryCancelled { .. } => TypedClusterError::DataPlane {
+            code: DataPlaneErrorCode::QueryCancelled,
+        },
         // A redirect crosses as the wire's own redirect, with the leader and
         // the term this node knows it at, so the coordinator moves its
         // routing hint and retries against that leader.

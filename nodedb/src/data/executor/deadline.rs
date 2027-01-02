@@ -24,7 +24,11 @@
 //! `statement_timeout` is expressed in.
 
 use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::bridge::envelope::ErrorCode;
 
 use super::task::ExecutionTask;
 
@@ -52,20 +56,34 @@ pub(in crate::data::executor) const REPLAY_DEADLINE: Duration = Duration::from_s
 pub(in crate::data::executor) struct DeadlineCheck {
     /// `None` for already-ordered work, which runs to completion.
     deadline: Option<Instant>,
+    cancel_flag: Option<Arc<AtomicBool>>,
     countdown: Cell<u32>,
     tripped: Cell<bool>,
+    cancelled_by_user: Cell<bool>,
 }
 
 impl DeadlineCheck {
-    /// Take the execution deadline off the request envelope this task arrived on.
+    /// Take the execution deadline and optional cancel flag off the task.
     pub(in crate::data::executor) fn for_task(task: &ExecutionTask) -> Self {
+        let already_ordered = matches!(
+            task.request.admission,
+            crate::bridge::envelope::Admission::Exempt(
+                crate::bridge::envelope::ExemptReason::AlreadyOrdered
+            )
+        );
         Self {
             deadline: task.request.execution_deadline(),
-            // The first call reads the clock: a task that entered execution
-            // barely inside its deadline must stop on its first row, not after
-            // a full stride.
+            cancel_flag: if already_ordered {
+                None
+            } else {
+                task.cancel_flag.clone()
+            },
+            // The first call reads the clock / flag: a task that entered
+            // execution barely inside its deadline or already cancelled must
+            // stop on its first row, not after a full stride.
             countdown: Cell::new(1),
             tripped: Cell::new(false),
+            cancelled_by_user: Cell::new(false),
         }
     }
 
@@ -75,8 +93,10 @@ impl DeadlineCheck {
     pub(in crate::data::executor) fn none() -> Self {
         Self {
             deadline: None,
+            cancel_flag: None,
             countdown: Cell::new(1),
             tripped: Cell::new(false),
+            cancelled_by_user: Cell::new(false),
         }
     }
 
@@ -104,13 +124,31 @@ impl DeadlineCheck {
         self.read_clock()
     }
 
-    /// Whether an earlier check already found the deadline passed. Reads no
-    /// clock, so a caller can ask after a scan returned without paying for it.
+    /// Whether an earlier check already found the deadline passed or cancel flag set.
+    /// Reads no clock, so a caller can ask after a scan returned without paying for it.
     pub(in crate::data::executor) fn tripped(&self) -> bool {
         self.tripped.get()
     }
 
+    /// The Data-Plane error code corresponding to how this check tripped:
+    /// [`ErrorCode::QueryCancelled`] for an explicit user cancel, or
+    /// [`ErrorCode::DeadlineExceeded`] for a statement timeout.
+    pub(in crate::data::executor) fn error_code(&self) -> ErrorCode {
+        if self.cancelled_by_user.get() {
+            ErrorCode::QueryCancelled
+        } else {
+            ErrorCode::DeadlineExceeded
+        }
+    }
+
     fn read_clock(&self) -> bool {
+        if let Some(flag) = &self.cancel_flag
+            && flag.load(Ordering::Relaxed)
+        {
+            self.cancelled_by_user.set(true);
+            self.tripped.set(true);
+            return true;
+        }
         let Some(deadline) = self.deadline else {
             return false;
         };

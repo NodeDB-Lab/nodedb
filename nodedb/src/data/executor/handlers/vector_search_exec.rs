@@ -42,6 +42,7 @@ impl CoreLoop {
             Ok(cut) => cut,
             Err(e) => return self.response_error(task, e),
         };
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
         let has_residual_bytes = !rls_filters.is_empty() || !filters.is_empty();
         // RLS and residual WHERE require body fetch regardless of projection.
         let skip_payload_fetch = if skip_payload_fetch && has_residual_bytes {
@@ -341,6 +342,9 @@ impl CoreLoop {
             at: cut.at,
             filter_columns: filter_columns.as_deref(),
         };
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         // Bounded searches widen the ANN window until `k` filtered rows pass;
         // unbounded searches (`top_k == None`) rank every eligible vector
         // exhaustively under exact distance, bypassing HNSW beam caps.
@@ -406,6 +410,9 @@ impl CoreLoop {
             hits = match hits
                 .into_iter()
                 .map(|hit| {
+                    if deadline.expired() {
+                        return Err(crate::Error::DataPlane(deadline.error_code()));
+                    }
                     self.attach_body(
                         task.request.database_id.as_u64(),
                         tid,
@@ -460,6 +467,7 @@ impl CoreLoop {
                     rls: &rls,
                     residual: &residual,
                     filter_bitmap,
+                    deadline: &deadline,
                 },
                 &mut hits,
             )
@@ -469,6 +477,9 @@ impl CoreLoop {
         if top_k.is_none() {
             let mut budget = RowBudget::new(self.effective_scan_budget_bytes());
             for hit in &hits {
+                if deadline.expired() {
+                    return self.response_error(task, deadline.error_code());
+                }
                 let bytes = hit
                     .body
                     .as_ref()

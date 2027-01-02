@@ -84,6 +84,10 @@ impl CoreLoop {
         if let Err(resp) = self.ensure_array_open(task, array_id) {
             return resp;
         }
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let slice: Slice = match zerompk::from_msgpack(slice_msgpack) {
             Ok(s) => s,
             Err(e) => {
@@ -173,6 +177,9 @@ impl CoreLoop {
                     shard_bucket,
                     &filter,
                     |version| {
+                        if deadline.expired() {
+                            return Err(AllVersionsScanError::Budget(deadline.error_code()));
+                        }
                         if let Some(cap) = cap {
                             let entry = AuditEntry(version);
                             if heap.len() < cap {
@@ -217,6 +224,9 @@ impl CoreLoop {
                 // Collect rows.
                 let mut rows: Vec<Vec<u8>> = Vec::with_capacity(versions.len());
                 for (_, coord, sys_ms, payload) in versions {
+                    if deadline.expired() {
+                        return self.response_error(task, deadline.error_code());
+                    }
                     // Build coords from CoordValue.
                     let coords: Vec<Value> = coord.iter().map(coord_value_to_value).collect();
                     // Build attrs from payload, applying projection.
@@ -314,6 +324,9 @@ impl CoreLoop {
 
                 let mut rows: Vec<Vec<u8>> = Vec::new();
                 'outer: for (hp, sparse) in resolved_tiles {
+                    if deadline.expired_now() {
+                        return self.response_error(task, deadline.error_code());
+                    }
                     if !shard_bucket_admits(shard_bucket, hp) {
                         continue;
                     }
@@ -360,6 +373,9 @@ impl CoreLoop {
                         .into_iter()
                         .enumerate()
                     {
+                        if deadline.expired() {
+                            return self.response_error(task, deadline.error_code());
+                        }
                         if let Some(f) = cell_filter {
                             // A slice holds live rows only, one per cell, and
                             // a stored live row always holds its surrogate.

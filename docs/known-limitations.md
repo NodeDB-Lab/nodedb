@@ -75,6 +75,8 @@ See [Getting Started](getting-started.md) and [WASM](wasm.md).
 ## Runtime, Cluster, and Operations
 
 - **Core fail-stop.** Three panics in a row within 60 seconds pause a core for 30 seconds before recovery. A storage error, an uncaught panic, or a thread exit stops that core permanently. The node does not respawn the thread. `/healthz` returns `503` with `reason` `"data_plane_core_fail_stopped"`, and `nodedb_data_plane_core_fail_stopped` increments. Monitor `/healthz`, route traffic to healthy replicas, and restart the node to replay the WAL.
+- **Storage quota lag.** `max_storage_bytes` enforces soft limits from periodic cluster totals. Writes pass until the first complete report arrives, and bursts can overshoot during the sample window.
+- **Write-batch coalescing.** Coalesced single-row writes isolate oversized-row errors. Any other apply error aborts sibling writes in that batch so clients retry them individually.
 - **Missing remote metrics.** Peer RPC for CPU, byte, and QPS load metrics is unimplemented. The rebalancer sees zero peer load. Set explicit placement config or rebalance manually.
 - **Offline `MOVE TENANT`.** `MOVE TENANT` revokes active tenant sessions and blocks writes during snapshot and cutover. Run tenant moves during a maintenance window.
 - **Database mirrors.** Mirrors stay read-only until promoted (`ALTER DATABASE ... PROMOTE`) and cannot be cloned before promotion. Mirrors lag by at least `cut_interval_ms` and fail if pinned source logs exceed `max_pinned_bytes_per_group`. Read current state from the source, or promote the mirror before writing.

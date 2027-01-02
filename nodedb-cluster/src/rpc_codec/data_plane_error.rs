@@ -284,6 +284,8 @@ pub enum DataPlaneErrorCode {
     Backpressure {
         engine: String,
     },
+    /// Statement cancelled by user request (SQLSTATE `57014`).
+    QueryCancelled,
 }
 
 /// Wire mirror of `nodedb_types::text_search::TextColumnFault`.

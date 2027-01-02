@@ -21,6 +21,7 @@ pub fn is_session_function(name: &str) -> bool {
         || name.eq_ignore_ascii_case("current_catalog")
         || name.eq_ignore_ascii_case("current_database")
         || name.eq_ignore_ascii_case("pg_client_encoding")
+        || name.eq_ignore_ascii_case("pg_backend_pid")
 }
 
 /// Evaluate a session function name against `session`, returning `None` when

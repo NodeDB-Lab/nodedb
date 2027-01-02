@@ -412,11 +412,10 @@ impl SequencerStateMachine {
                         self.undurable
                             .note(index, vshard, batch.epoch, txn.position);
                     }
-                    // The armed catch-up replays it in log order.
-                    Delivery::Deferred => {
-                        dropped += 1;
-                        drop_pairs.push((vshard, "catch_up"));
-                    }
+                    // The armed catch-up replays it in log order; nothing was
+                    // dropped, so do not count it as backpressure or emit a
+                    // diagnostic capture on the Raft tick thread (#803).
+                    Delivery::Deferred => {}
                     Delivery::DroppedFull => {
                         warn!(
                             epoch = batch.epoch,
@@ -1267,5 +1266,61 @@ mod tests {
         });
         sm.apply(42, &data);
         assert_eq!(sm.current_committed_index(), Some(42));
+    }
+
+    /// Boot-time / catch-up `Deferred` deliveries are replayed in log order
+    /// and must never be counted as backpressure drops (#803).
+    #[test]
+    fn deferred_catch_up_delivery_is_not_counted_as_dropped() {
+        let (batch, va, vb) = make_batch_with_two_vshards();
+        let (tx_a, _rx_a) = mpsc::channel(64);
+        let (tx_b, _rx_b) = mpsc::channel(64);
+        let mut senders = HashMap::new();
+        senders.insert(va, tx_a);
+        senders.insert(vb, tx_b);
+        let mut sm = SequencerStateMachine::new(senders, CalvinCompletionRegistry::new_detached());
+        sm.arm_catch_up_from(va, 1);
+        sm.arm_catch_up_from(vb, 1);
+
+        let data = encode_entry(&SequencerEntry::EpochBatch { batch });
+        sm.apply(10, &data);
+
+        assert_eq!(
+            sm.metrics.txns_dropped_backpressure.load(Ordering::Relaxed),
+            0,
+            "Deferred deliveries during catch-up must not increment txns_dropped_backpressure"
+        );
+        assert_eq!(sm.peek_catch_up_from(va), Some(1));
+        assert_eq!(sm.peek_catch_up_from(vb), Some(1));
+    }
+
+    /// Genuine `DroppedFull` backpressure still increments the drop counter.
+    #[test]
+    fn full_channel_backpressure_still_counts_as_dropped() {
+        let (batch, va, vb) = make_batch_with_two_vshards();
+        let (tx_a, _rx_a) = mpsc::channel(1);
+        let (tx_b, _rx_b) = mpsc::channel(64);
+        // Saturate vshard A's channel so `try_send` returns `Full`.
+        tx_a.try_send(SchedulerInput::Release {
+            owner: crate::calvin::types::TxnIdWire {
+                epoch: 1,
+                position: u32::MAX,
+            },
+            reason: crate::calvin::types::ReleaseReason::Timeout,
+        })
+        .expect("fill channel");
+        let mut senders = HashMap::new();
+        senders.insert(va, tx_a);
+        senders.insert(vb, tx_b);
+        let mut sm = SequencerStateMachine::new(senders, CalvinCompletionRegistry::new_detached());
+
+        let data = encode_entry(&SequencerEntry::EpochBatch { batch });
+        sm.apply(11, &data);
+
+        assert!(
+            sm.metrics.txns_dropped_backpressure.load(Ordering::Relaxed) >= 1,
+            "genuine full-channel backpressure must still increment txns_dropped_backpressure"
+        );
+        assert_eq!(sm.peek_catch_up_from(va), Some(11));
     }
 }

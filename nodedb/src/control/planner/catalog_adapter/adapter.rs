@@ -76,6 +76,8 @@ pub struct OriginCatalog {
     pub(super) session_user: String,
     /// Session client encoding (`pg_client_encoding()`).
     pub(super) client_encoding: String,
+    /// Backend PID advertised in pgwire `BackendKeyData` (`pg_backend_pid()`).
+    pub(super) backend_pid: i32,
     /// Optional verified JWT claims snapshot for `jwt_claim(path)`.
     pub(super) jwt_claims: Option<Arc<HashMap<String, serde_json::Value>>>,
 }
@@ -115,6 +117,7 @@ impl OriginCatalog {
             current_user: "nodedb".to_owned(),
             session_user: "nodedb".to_owned(),
             client_encoding: "UTF8".to_owned(),
+            backend_pid: 0,
             jwt_claims: None,
         }
     }
@@ -147,6 +150,7 @@ impl OriginCatalog {
             current_user: "nodedb".to_owned(),
             session_user: "nodedb".to_owned(),
             client_encoding: "UTF8".to_owned(),
+            backend_pid: 0,
             jwt_claims: None,
         }
     }
@@ -199,6 +203,12 @@ impl OriginCatalog {
     /// Bind the calling connection's `client_encoding` value.
     pub fn with_client_encoding(mut self, encoding: impl Into<String>) -> Self {
         self.client_encoding = encoding.into();
+        self
+    }
+
+    /// Bind the calling connection's pgwire backend PID (`pg_backend_pid()`).
+    pub fn with_backend_pid(mut self, pid: i32) -> Self {
+        self.backend_pid = pid;
         self
     }
 

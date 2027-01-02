@@ -94,7 +94,8 @@ pub(super) fn spawn_slab_budget(
     num_cores: usize,
     accounts: Vec<Arc<ConsumerSlabAccount>>,
 ) {
-    let budget = SlabBudget::for_cores(num_cores);
+    let budget =
+        SlabBudget::for_cores_with_limit(num_cores, shared_state.governor.global_ceiling());
     let mut shutdown_rx = shutdown.raw_receiver();
     let handle = tokio::spawn(async move {
         loop {

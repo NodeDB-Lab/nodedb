@@ -53,6 +53,8 @@ pub struct SharedState {
     pub session_handles: crate::control::security::session_handle::SessionHandleStore,
     /// Active session registry for KILL SESSIONS and bus-consumer hard-revoke.
     pub session_registry: Arc<crate::control::security::sessions::SessionRegistry>,
+    /// Per-backend cooperative query cancellation registry.
+    pub cancel_registry: crate::control::server::shared::cancel_registry::CancelRegistry,
     /// Auto-escalation engine (violations → suspend → ban).
     pub escalation: crate::control::security::escalation::EscalationEngine,
     /// Usage metering counter (per-core atomic, periodic flush).

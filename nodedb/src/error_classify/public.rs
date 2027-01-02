@@ -32,6 +32,10 @@ pub(crate) fn classify(e: &Error) -> NodeDbError {
         // render for a regressed offset.
         Error::OffsetRegression { .. } => NodeDbError::data_exception(e.to_string()),
         Error::DeadlineExceeded { .. } => NodeDbError::deadline_exceeded(),
+        Error::QueryCancelled { .. } => NodeDbError::from_wire(
+            nodedb_types::error::ErrorCode::DEADLINE_EXCEEDED,
+            "canceling statement due to user request",
+        ),
         // Same contract as a write conflict, which callers already retry.
         Error::RetryableRefusal { reason } => NodeDbError::write_conflict("crdt", reason.clone()),
         Error::ConflictRetry {
