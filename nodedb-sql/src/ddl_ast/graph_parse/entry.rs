@@ -451,6 +451,72 @@ mod tests {
     }
 
     #[test]
+    fn parse_graph_algo_personalization_json_string_edges() {
+        let cases = [
+            (
+                r#"GRAPH ALGO PAGERANK ON 'users' PERSONALIZATION {"a}b": 1.0}"#,
+                "a}b",
+                None,
+            ),
+            (
+                r#"GRAPH ALGO PAGERANK ON 'users' PERSONALIZATION {"a{b": 1.0} ITERATIONS 5"#,
+                "a{b",
+                Some(5),
+            ),
+            (
+                r#"GRAPH ALGO PAGERANK ON 'users' PERSONALIZATION {"o'neil": 1.0} ITERATIONS 5"#,
+                "o'neil",
+                Some(5),
+            ),
+            (
+                r#"GRAPH ALGO PAGERANK ON 'users' PERSONALIZATION {"a\"b}": 1.0} ITERATIONS 5"#,
+                r#"a"b}"#,
+                Some(5),
+            ),
+            (
+                r#"GRAPH ALGO PAGERANK ON 'users' PERSONALIZATION {"a\\": 1.0} ITERATIONS 5"#,
+                r"a\",
+                Some(5),
+            ),
+        ];
+        for (sql, expected_key, expected_iterations) in cases {
+            match parsed(sql) {
+                NodedbStatement::Graph(GraphStmt::GraphAlgo {
+                    personalization,
+                    max_iterations,
+                    ..
+                }) => {
+                    let raw = personalization.expect("personalization present");
+                    let map: std::collections::HashMap<String, f64> =
+                        sonic_rs::from_str(&raw).unwrap_or_else(|e| panic!("{sql}: {raw}: {e}"));
+                    assert_eq!(map.get(expected_key), Some(&1.0), "{sql}");
+                    assert_eq!(max_iterations, expected_iterations, "{sql}");
+                }
+                other => panic!("{sql}: expected GraphAlgo, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_graph_algo_personalization_nested_braces() {
+        let sql = r#"GRAPH ALGO PAGERANK ON 'users' PERSONALIZATION {"nested": {"k": "v}x"}} ITERATIONS 3"#;
+        match parsed(sql) {
+            NodedbStatement::Graph(GraphStmt::GraphAlgo {
+                personalization,
+                max_iterations,
+                ..
+            }) => {
+                assert_eq!(
+                    personalization.as_deref(),
+                    Some(r#"{"nested": {"k": "v}x"}}"#)
+                );
+                assert_eq!(max_iterations, Some(3));
+            }
+            other => panic!("expected GraphAlgo, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn parse_match_query_captures_raw() {
         let stmt = parsed("MATCH (x)-[:l]->(y) RETURN x, y");
         match stmt {
