@@ -11,7 +11,6 @@
 use std::sync::Arc;
 
 use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
-use nodedb_types::strip_prefix_ascii_case_insensitive;
 use pgwire::api::portal::Format;
 use pgwire::api::results::{DataRowEncoder, QueryResponse, Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
@@ -36,7 +35,15 @@ impl NodeDbPgHandler {
         requested: &Format,
     ) -> PgWireResult<Vec<Response>> {
         let sql_trimmed = sql.trim();
-        let upper = sql_trimmed.to_ascii_uppercase();
+        let cleaned = nodedb_sql::parser::preprocess::lex::without_comments_checked(sql_trimmed)
+            .map_err(|_| {
+                super::super::types::sqlstate_error(
+                    nodedb_types::error::sqlstate::SYNTAX_ERROR,
+                    "unterminated /* comment",
+                )
+            })?;
+        let sql_cleaned = cleaned.trim();
+        let upper = sql_cleaned.to_ascii_uppercase();
 
         if sql_trimmed.is_empty() || sql_trimmed == ";" {
             return Ok(vec![Response::EmptyQuery]);
@@ -46,7 +53,7 @@ impl NodeDbPgHandler {
         // Their session handlers own the aborted-block state, so they run
         // before the failed-transaction guard.
 
-        if let Some(control) = classify_txn_control(sql_trimmed) {
+        if let Some(control) = classify_txn_control(sql_cleaned) {
             return match control {
                 TxnControl::Begin(modes) => {
                     let result = self.handle_begin(session_id, &modes);
@@ -192,7 +199,15 @@ impl NodeDbPgHandler {
         // ── Session commands ──────────────────────────────────────────
 
         if upper.starts_with("SET ") {
-            return self.handle_set(identity, session_id, sql_trimmed);
+            let cleaned =
+                nodedb_sql::parser::preprocess::lex::without_comments_checked(sql_trimmed)
+                    .map_err(|_| {
+                        super::super::types::sqlstate_error(
+                            nodedb_types::error::sqlstate::SYNTAX_ERROR,
+                            "unterminated /* comment",
+                        )
+                    })?;
+            return self.handle_set(identity, session_id, cleaned.trim());
         }
 
         if upper == "SHOW CONNECTIONS" {
@@ -250,8 +265,9 @@ impl NodeDbPgHandler {
         // parameter allowlist and rejects unknown names with `42704`.
         // See [the dispatch order below].
 
-        if let Some(rest) = strip_prefix_ascii_case_insensitive(sql_trimmed, "RESET ") {
-            let param = rest.trim().to_lowercase();
+        if let Some(param) =
+            crate::control::server::shared::session::parse_reset_command(sql_trimmed)
+        {
             // `RESET TENANT` is the inverse of `SET TENANT = ...` and must
             // clear the session's effective_tenant_id override (not just an
             // entry in the parameter bag). All policy checks (superuser,

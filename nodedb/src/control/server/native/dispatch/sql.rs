@@ -3,7 +3,6 @@
 //! SQL dispatch: DataFusion planning + Data Plane execution.
 
 use nodedb_types::protocol::NativeResponse;
-use nodedb_types::strip_prefix_ascii_case_insensitive;
 use nodedb_types::value::Value;
 
 use std::sync::Arc;
@@ -99,6 +98,18 @@ async fn handle_sql_inner(
         return resp(NativeResponse::ok(seq));
     }
 
+    let cleaned = match nodedb_sql::parser::preprocess::lex::without_comments_checked(sql_trimmed) {
+        Ok(c) => c,
+        Err(_) => {
+            return resp(sqlstate_error(
+                seq,
+                nodedb_types::error::sqlstate::SYNTAX_ERROR,
+                "unterminated /* comment",
+            ));
+        }
+    };
+    let sql_cleaned = cleaned.trim();
+
     let statements = split_statements(sql);
     if statements.is_empty() {
         return resp(NativeResponse::ok(seq));
@@ -107,7 +118,7 @@ async fn handle_sql_inner(
         return resp(super::sql_batch::handle_multi_statement(ctx, seq, sql, &statements).await);
     }
 
-    let upper = sql_trimmed.to_uppercase();
+    let upper = sql_cleaned.to_uppercase();
 
     // Each statement's DDL proposals carry its own text, with the parameters
     // inlined above. A credential statement installs its redacted text.
@@ -119,7 +130,7 @@ async fn handle_sql_inner(
     // Transaction control. Its session handlers own the aborted-block state,
     // so it runs before the failed-transaction guard. pgwire classifies with
     // the same function, so both protocols accept the same spellings.
-    if let Some(control) = classify_txn_control(sql_trimmed) {
+    if let Some(control) = classify_txn_control(sql_cleaned) {
         return resp(handle_txn_control(ctx, seq, control).await);
     }
 
@@ -130,13 +141,13 @@ async fn handle_sql_inner(
 
     // SET / SHOW / RESET.
     if upper.starts_with("SET ") {
-        return resp(handle_set_sql(ctx, seq, sql_trimmed));
+        return resp(handle_set_sql(ctx, seq, sql_cleaned));
     }
-    if let Some(rest) = strip_prefix_ascii_case_insensitive(sql_trimmed, "RESET ") {
+    if let Some(param) = crate::control::server::shared::session::parse_reset_command(sql_cleaned) {
         // The SQL form and the opcode form share one contract: the same
         // allowlist, and the connection default restored rather than an empty
         // string stored over the parameter.
-        return resp(handle_reset(ctx, seq, rest.trim()));
+        return resp(handle_reset(ctx, seq, &param));
     }
     if let Some(target) = nodedb_sql::classify_discard(sql_trimmed) {
         return resp(handle_discard(ctx, seq, target));
@@ -176,7 +187,7 @@ async fn handle_sql_inner(
     // SHOW falls through to the session-variable handler only after the
     // DDL/admin router declines it.
     if upper.starts_with("SHOW ") && is_session_show(&upper) {
-        return resp(handle_show_sql(ctx, seq, sql_trimmed));
+        return resp(handle_show_sql(ctx, seq, sql_cleaned));
     }
 
     // Quota check.
