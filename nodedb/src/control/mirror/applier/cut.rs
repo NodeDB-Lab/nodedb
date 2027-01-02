@@ -310,11 +310,15 @@ impl Session<'_> {
             positions: resume,
             ..MirrorCutAdvance::default()
         };
-        // This proposal retries until it lands, so the cut stays taken.
-        let _ = self.fill_applied(&mut advance).await;
+        // This proposal retries until it lands. Restore the popped applied cut
+        // on any early exit so it is not lost when leadership or apply halts.
+        let mut taken = self.fill_applied(&mut advance).await;
         let mut backoff = FIRST_RETRY_BACKOFF;
         loop {
             if !self.still_leads() {
+                if let Some(cut) = taken.take() {
+                    self.applied.restore(cut);
+                }
                 return Err(SessionEnd::LostLeadership);
             }
             let proposed = propose_mirror_cut(
@@ -334,6 +338,9 @@ impl Session<'_> {
                      apply"
                 );
                 if let Some(failure) = self.halted_apply() {
+                    if let Some(cut) = taken.take() {
+                        self.applied.restore(cut);
+                    }
                     return Err(failure.into());
                 }
             } else {
@@ -344,7 +351,12 @@ impl Session<'_> {
                         return Ok(());
                     }
                     // A later fence took the mirror, or PROMOTE sealed it.
-                    Ok(_) => return Err(SessionEnd::LostLeadership),
+                    Ok(_) => {
+                        if let Some(cut) = taken.take() {
+                            self.applied.restore(cut);
+                        }
+                        return Err(SessionEnd::LostLeadership);
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "mirror applier: a cut state read failed");
                     }
@@ -357,8 +369,16 @@ impl Session<'_> {
 
     /// Put what the groups applied on `advance`.
     async fn fill_applied(&mut self, advance: &mut MirrorCutAdvance) -> Option<PendingCut> {
-        let Ok(raft) = self.raft().map(Arc::clone) else {
-            return None;
+        let raft = match self.raft() {
+            Ok(raft) => Arc::clone(raft),
+            Err(error) => {
+                tracing::warn!(
+                    database = %self.database,
+                    %error,
+                    "mirror applier: raft handle unavailable while reading applied cut"
+                );
+                return None;
+            }
         };
         let newest = self
             .applied
