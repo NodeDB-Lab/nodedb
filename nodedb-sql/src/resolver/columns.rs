@@ -469,19 +469,31 @@ impl TableScope {
     }
 
     /// The declared column a reference names, when the relation declares it.
-    pub fn declared_column(&self, table_ref: Option<&str>, column: &str) -> Option<&ColumnInfo> {
+    pub fn declared_column_with_engine(
+        &self,
+        table_ref: Option<&str>,
+        column: &str,
+    ) -> Option<(crate::types::EngineType, &ColumnInfo)> {
         let col = column;
         match table_ref {
-            Some(tref) => self
-                .table_by_ref(tref)?
-                .info
-                .columns
-                .iter()
-                .find(|c| c.name == col),
-            None => self
-                .tables_in_order()
-                .find_map(|t| t.info.columns.iter().find(|c| c.name == col)),
+            Some(tref) => {
+                let table = self.table_by_ref(tref)?;
+                let info = table.info.columns.iter().find(|c| c.name == col)?;
+                Some((table.info.engine, info))
+            }
+            None => self.tables_in_order().find_map(|t| {
+                t.info
+                    .columns
+                    .iter()
+                    .find(|c| c.name == col)
+                    .map(|c| (t.info.engine, c))
+            }),
         }
+    }
+
+    pub fn declared_column(&self, table_ref: Option<&str>, column: &str) -> Option<&ColumnInfo> {
+        self.declared_column_with_engine(table_ref, column)
+            .map(|(_, info)| info)
     }
 
     /// Resolve tables from a FROM clause.
