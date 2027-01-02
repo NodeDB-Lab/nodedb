@@ -57,12 +57,12 @@ fn declared_columns_take_their_declared_types() {
     );
 }
 
-/// A text primary key compares by the text its key renders to.
+/// A text primary key takes the `text` type like any other text column.
 #[test]
-fn a_text_primary_key_carries_no_type() {
+fn a_text_primary_key_takes_the_text_type() {
     assert_eq!(
-        column_type(&column(SqlDataType::String, true)),
-        OperandType::Unknown
+        name(column_type(&column(SqlDataType::String, true))),
+        "text"
     );
     assert_eq!(
         name(column_type(&column(SqlDataType::Int64, true))),
