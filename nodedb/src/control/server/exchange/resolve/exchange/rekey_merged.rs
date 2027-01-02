@@ -6,37 +6,31 @@
 //! cannot list its star at plan time, so its rows carry inner qualifiers
 //! (`t.id`, `t.g`, `r.id`, `r.rg`). When `q` becomes an embedded join input:
 //!
-//! - A column owned by exactly one inner side across the whole result set
-//!   becomes bare `column`, so the outer join's `q.g` finds it directly.
-//! - A column owned by two or more inner sides across the whole result set
-//!   becomes `\0{side_index}:{column}`, keeping both values distinct and
-//!   preserving the planner's `42702` refusal on ambiguous references.
+//! - A column name that one field holds across the whole result set becomes
+//!   bare `column`, so the outer join's `q.g` finds it directly.
+//! - Fields that share a name, of two sides or of one side that is itself a
+//!   join, take an internal key each. This keeps every value and the planner's
+//!   `42702` refusal on ambiguous references. See [`side_names`].
 //! - Fields are emitted in `sides` order (first relation, then second).
 //! - Inner qualifiers vanish so an outer `CROSS JOIN t` never sees inner `t.*`.
 //! - Every internal key records a `GatheredSource::Renamed` entry for both
 //!   the internal key and its shown name against each source collection so
 //!   redaction masks the value under either lookup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use nodedb_physical::physical_plan::{GatheredSource, RenamedColumn};
-use nodedb_query::expr::relation_row_key;
 use nodedb_query::msgpack_scan;
 use nodedb_types::object_msgpack::{ObjectFormat, ObjectView};
 
 use super::join_sides::SideOrigins;
-use crate::control::planner::row_keys::match_side_prefix;
+use crate::control::planner::computed_row_key::computed_display_name;
+use crate::control::planner::row_keys::{SideName, match_side_prefix, side_names};
 
-/// Sentinel owner marking a column seen on two or more distinct sides.
-const MULTI_OWNER: usize = usize::MAX;
-
-fn record_owners_from_row(
-    row: &[u8],
-    sides: &[String],
-    owners: &mut HashMap<String, usize>,
-) -> crate::Result<()> {
+/// Add every key of `row` to `keys`.
+fn collect_row_keys(row: &[u8], keys: &mut BTreeSet<String>) -> crate::Result<()> {
     if row.is_empty() {
         return Ok(());
     }
@@ -47,42 +41,27 @@ fn record_owners_from_row(
         let (key, _) = field.map_err(|e| crate::Error::Internal {
             detail: format!("rekey_merged_join: invalid field: {e}"),
         })?;
-        if let Some((idx, column)) = match_side_prefix(key, sides) {
-            let shown = crate::control::planner::computed_row_key::computed_display_name(column);
-            owners
-                .entry(shown.into_owned())
-                .and_modify(|owner| {
-                    if *owner != idx {
-                        *owner = MULTI_OWNER;
-                    }
-                })
-                .or_insert(idx);
+        if !keys.contains(key) {
+            keys.insert(key.to_owned());
         }
     }
     Ok(())
 }
 
-/// Re-key one merged join row in `sides` order using whole-result `owners`.
-///
-/// Single-owner columns take their bare name; multi-owner columns take
-/// `\u{0}{side_index}:{column}`. Records every `(side_idx, output, column)`
-/// produced into `rekeyed_keys` and every `old_key -> new_key` mapping into
-/// `key_map`.
-fn rekey_row_with_owners(
+/// Re-key one merged join row by `names`, its fields in the order of the
+/// `sides` sides.
+fn rekey_row(
     row: &[u8],
-    sides: &[String],
-    owners: &HashMap<String, usize>,
-    rekeyed_keys: &mut HashSet<(usize, String, String, bool)>,
-    key_map: &mut HashMap<String, String>,
+    sides: usize,
+    names: &HashMap<String, SideName>,
 ) -> crate::Result<Vec<u8>> {
-    if sides.is_empty() || row.is_empty() {
+    if sides == 0 || row.is_empty() {
         return Ok(row.to_vec());
     }
     let view = ObjectView::new(row).map_err(|e| crate::Error::Internal {
         detail: format!("rekey_merged_join_row: invalid object row: {e}"),
     })?;
-    let mut buckets: Vec<Vec<(String, &[u8])>> = (0..=sides.len()).map(|_| Vec::new()).collect();
-    let other_bucket = sides.len();
+    let mut buckets: Vec<Vec<(&str, &[u8])>> = (0..=sides).map(|_| Vec::new()).collect();
     for field in view.fields() {
         let (key, value) = field.map_err(|e| crate::Error::Internal {
             detail: format!("rekey_merged_join_row: invalid field: {e}"),
@@ -91,24 +70,9 @@ fn rekey_row_with_owners(
             .map_err(|e| crate::Error::Internal {
                 detail: format!("rekey_merged_join_row: invalid field value: {e}"),
             })?;
-        if let Some((idx, column)) = match_side_prefix(key, sides) {
-            let shown = crate::control::planner::computed_row_key::computed_display_name(column);
-            let multi = owners.get(shown.as_ref()).copied() == Some(MULTI_OWNER);
-            let output = if multi {
-                let internal = relation_row_key(idx, &shown);
-                rekeyed_keys.insert((idx, internal.clone(), shown.into_owned(), true));
-                internal
-            } else {
-                let bare = shown.into_owned();
-                rekeyed_keys.insert((idx, bare.clone(), bare.clone(), false));
-                bare
-            };
-            key_map
-                .entry(key.to_owned())
-                .or_insert_with(|| output.clone());
-            buckets[idx].push((output, value));
-        } else {
-            buckets[other_bucket].push((key.to_owned(), value));
+        match names.get(key) {
+            Some(name) => buckets[name.side].push((name.key.as_str(), value)),
+            None => buckets[sides].push((key, value)),
         }
     }
     let total: usize = buckets.iter().map(Vec::len).sum();
@@ -117,46 +81,66 @@ fn rekey_row_with_owners(
         out.extend_from_slice(&[0x92, 7]);
     }
     msgpack_scan::write_map_header(&mut out, total);
-    for bucket in &buckets {
-        for (key, value) in bucket {
-            msgpack_scan::write_str(&mut out, key);
-            out.extend_from_slice(value);
-        }
+    for (key, value) in buckets.iter().flatten() {
+        msgpack_scan::write_str(&mut out, key);
+        out.extend_from_slice(value);
     }
     Ok(out)
 }
 
-/// Update every existing `GatheredSource::Renamed` entry to follow the re-key
-/// mapping, then append `Renamed` entries for every re-keyed key against its
-/// side's collection (or every collection when the side is a nested body with
-/// no single known collection).
+/// The new keys of a renamed column that the rows held under `output`.
+///
+/// A recorded name can show the column while the rows hold an internal key of
+/// it. Every field of that side with the same shown name then counts, so no
+/// value escapes redaction.
+fn renamed_outputs(
+    output: &str,
+    names: &HashMap<String, SideName>,
+    sides: &[String],
+) -> Vec<String> {
+    if let Some(name) = names.get(output) {
+        return vec![name.key.clone()];
+    }
+    let Some((side, column)) = match_side_prefix(output, sides) else {
+        return vec![output.to_string()];
+    };
+    let shown = computed_display_name(column);
+    let mut keys: Vec<String> = names
+        .values()
+        .filter(|name| name.side == side && name.shown == shown)
+        .map(|name| name.key.clone())
+        .collect();
+    if keys.is_empty() {
+        keys.push(shown.into_owned());
+    }
+    keys.sort();
+    keys
+}
+
+/// Update every existing `GatheredSource::Renamed` entry to follow `names`,
+/// then append `Renamed` entries for every new key against its side's
+/// collection (or every collection when the side is a nested body with no
+/// single known collection).
 fn record_rekeyed_sources(
     sources: &mut Vec<GatheredSource>,
-    rekeyed_keys: &HashSet<(usize, String, String, bool)>,
-    key_map: &HashMap<String, String>,
+    names: &HashMap<String, SideName>,
     sides: &[String],
-    owners: &HashMap<String, usize>,
     origins: &SideOrigins,
 ) {
-    for source in sources.iter_mut() {
+    let present = std::mem::take(sources);
+    for source in present {
         let GatheredSource::Renamed(renamed) = source else {
+            sources.push(source);
             continue;
         };
-        if let Some(mapped) = key_map.get(&renamed.output) {
-            renamed.output.clone_from(mapped);
-            continue;
-        }
-        if let Some((idx, column)) = match_side_prefix(&renamed.output, sides) {
-            let shown = crate::control::planner::computed_row_key::computed_display_name(column);
-            let multi = owners.get(shown.as_ref()).copied() == Some(MULTI_OWNER);
-            renamed.output = if multi {
-                relation_row_key(idx, &shown)
-            } else {
-                shown.into_owned()
-            };
+        for output in renamed_outputs(&renamed.output, names, sides) {
+            sources.push(GatheredSource::Renamed(RenamedColumn {
+                output,
+                ..renamed.clone()
+            }));
         }
     }
-    if origins.masked || rekeyed_keys.is_empty() {
+    if origins.masked || names.is_empty() {
         return;
     }
     let all_collections: Vec<String> = sources
@@ -166,30 +150,29 @@ fn record_rekeyed_sources(
             _ => None,
         })
         .collect();
-    for (idx, output_key, shown, multi) in rekeyed_keys {
-        let known = sides.get(*idx).and_then(|s| origins.collections.get(s));
+    let mut add = |output: &str, collection: &str, column: &str| {
+        let entry = GatheredSource::Renamed(RenamedColumn {
+            output: output.to_string(),
+            collection: collection.to_string(),
+            column: column.to_string(),
+        });
+        if !sources.contains(&entry) {
+            sources.push(entry);
+        }
+    };
+    let ordered: BTreeMap<&String, &SideName> = names.iter().collect();
+    for name in ordered.into_values() {
+        let known = sides
+            .get(name.side)
+            .and_then(|side| origins.collections.get(side));
         let targets: &[String] = match known {
             Some(coll) => std::slice::from_ref(coll),
             None => &all_collections,
         };
         for collection in targets {
-            let entry = GatheredSource::Renamed(RenamedColumn {
-                output: output_key.clone(),
-                collection: collection.clone(),
-                column: shown.clone(),
-            });
-            if !sources.contains(&entry) {
-                sources.push(entry);
-            }
-            if *multi && known.is_none() {
-                let shown_entry = GatheredSource::Renamed(RenamedColumn {
-                    output: shown.clone(),
-                    collection: collection.clone(),
-                    column: shown.clone(),
-                });
-                if !sources.contains(&shown_entry) {
-                    sources.push(shown_entry);
-                }
+            add(&name.key, collection, &name.shown);
+            if name.shared && known.is_none() {
+                add(&name.shown, collection, &name.shown);
             }
         }
     }
@@ -217,30 +200,23 @@ pub(in crate::control::server::exchange::resolve) fn rekey_inline_if_merged(
     if rows.is_empty() {
         return Ok(rows);
     }
-    let mut owners = HashMap::new();
+    let mut keys = BTreeSet::new();
     let mut raw_rows: Vec<Vec<u8>> = Vec::new();
     crate::data::executor::response_codec::for_each_flat_row_in_context(
         &rows,
         crate::data::executor::response_codec::RowContext::Flat,
         |row| {
-            record_owners_from_row(row, &sides, &mut owners)?;
+            collect_row_keys(row, &mut keys)?;
             raw_rows.push(row.to_vec());
             Ok(())
         },
     )?;
-    let mut rekeyed_keys = HashSet::new();
-    let mut key_map = HashMap::new();
+    let names = side_names(keys.iter().map(String::as_str), &sides);
     let mut rekeyed = Vec::with_capacity(raw_rows.len());
     for row in &raw_rows {
-        rekeyed.push(rekey_row_with_owners(
-            row,
-            &sides,
-            &owners,
-            &mut rekeyed_keys,
-            &mut key_map,
-        )?);
+        rekeyed.push(rekey_row(row, sides.len(), &names)?);
     }
-    record_rekeyed_sources(sources, &rekeyed_keys, &key_map, &sides, &owners, origins);
+    record_rekeyed_sources(sources, &names, &sides, origins);
     let mut out = Vec::with_capacity(rows.len() + rekeyed.len() * 8);
     msgpack_scan::write_array_header(&mut out, rekeyed.len());
     for row in &rekeyed {
@@ -260,7 +236,7 @@ pub(in crate::control::server::exchange::resolve) fn rekey_spill_if_merged(
     let Some(sides) = merged_sides(sources) else {
         return Ok(());
     };
-    let mut owners = HashMap::new();
+    let mut keys = BTreeSet::new();
     {
         let mut reader = BufReader::new(std::fs::File::open(path).map_err(crate::Error::Io)?);
         let mut len_buf = [0u8; 4];
@@ -276,12 +252,11 @@ pub(in crate::control::server::exchange::resolve) fn rekey_spill_if_merged(
             let len = u32::from_le_bytes(len_buf) as usize;
             let mut row = vec![0u8; len];
             reader.read_exact(&mut row).map_err(crate::Error::Io)?;
-            record_owners_from_row(&row, &sides, &mut owners)?;
+            collect_row_keys(&row, &mut keys)?;
         }
     }
     let tmp = path.with_extension("rekey.tmp");
-    let mut rekeyed_keys = HashSet::new();
-    let mut key_map = HashMap::new();
+    let names = side_names(keys.iter().map(String::as_str), &sides);
     let res = (|| -> crate::Result<()> {
         let mut reader = BufReader::new(std::fs::File::open(path).map_err(crate::Error::Io)?);
         let mut writer = BufWriter::new(std::fs::File::create(&tmp).map_err(crate::Error::Io)?);
@@ -298,8 +273,7 @@ pub(in crate::control::server::exchange::resolve) fn rekey_spill_if_merged(
             let len = u32::from_le_bytes(len_buf) as usize;
             let mut row = vec![0u8; len];
             reader.read_exact(&mut row).map_err(crate::Error::Io)?;
-            let next =
-                rekey_row_with_owners(&row, &sides, &owners, &mut rekeyed_keys, &mut key_map)?;
+            let next = rekey_row(&row, sides.len(), &names)?;
             let next_len = u32::try_from(next.len()).map_err(|_| crate::Error::Internal {
                 detail: "rekey_merged_join_spill: re-keyed row exceeds u32 length".into(),
             })?;
@@ -316,7 +290,7 @@ pub(in crate::control::server::exchange::resolve) fn rekey_spill_if_merged(
         return Err(err);
     }
     std::fs::rename(&tmp, path).map_err(crate::Error::Io)?;
-    record_rekeyed_sources(sources, &rekeyed_keys, &key_map, &sides, &owners, origins);
+    record_rekeyed_sources(sources, &names, &sides, origins);
     Ok(())
 }
 

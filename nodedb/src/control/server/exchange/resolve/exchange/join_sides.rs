@@ -88,6 +88,8 @@ fn collect_side_collections(
             right_alias,
             left_input,
             right_input,
+            left_rows,
+            right_rows,
             projection,
             computed_projection,
             ..
@@ -95,18 +97,24 @@ fn collect_side_collections(
             if !projection.is_empty() || !computed_projection.is_empty() {
                 return;
             }
-            record_side_collection(
-                left_input.as_deref(),
-                left_alias.as_deref(),
-                left_collection,
-                out,
-            );
-            record_side_collection(
-                right_input.as_deref(),
-                right_alias.as_deref(),
-                right_collection,
-                out,
-            );
+            // A named relation with a body can hold columns of several
+            // collections. It records none, and redaction asks them all.
+            if *left_rows != SideRows::Derived {
+                record_side_collection(
+                    left_input.as_deref(),
+                    left_alias.as_deref(),
+                    left_collection,
+                    out,
+                );
+            }
+            if *right_rows != SideRows::Derived {
+                record_side_collection(
+                    right_input.as_deref(),
+                    right_alias.as_deref(),
+                    right_collection,
+                    out,
+                );
+            }
         }
         QueryOp::NestedLoopJoin {
             left_collection,

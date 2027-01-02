@@ -36,14 +36,17 @@ pub(crate) fn merged_join_sides(plan: &PhysicalPlan) -> Option<Vec<String>> {
             right_alias,
             left_input,
             right_input,
+            left_rows,
+            right_rows,
             projection,
             computed_projection,
             ..
         } => {
-            if !add_nested(&mut sides, left_input.as_deref()) {
+            // The sides of a named relation's body end at its name.
+            if *left_rows == SideRows::Derived || !add_nested(&mut sides, left_input.as_deref()) {
                 add_side(&mut sides, left_alias.as_deref(), left_collection);
             }
-            if !add_nested(&mut sides, right_input.as_deref()) {
+            if *right_rows == SideRows::Derived || !add_nested(&mut sides, right_input.as_deref()) {
                 add_side(&mut sides, right_alias.as_deref(), right_collection);
             }
             if !keeps_side_keys(&sides, projection, computed_projection) {

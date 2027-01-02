@@ -212,3 +212,78 @@ async fn a_named_set_operation_gives_its_columns_to_every_reader() {
         expected(&both)
     );
 }
+
+/// A star over three nested joins shows bare names at every depth, and each
+/// name keeps its own value.
+#[tokio::test]
+async fn a_star_over_nested_named_joins_shows_bare_names() {
+    let server = start().await;
+    for sql in [
+        "CREATE COLLECTION nj_u (uid INT PRIMARY KEY, w TEXT)",
+        "INSERT INTO nj_u (uid, w) VALUES (7, 'last')",
+    ] {
+        server.exec(sql).await.expect(sql);
+    }
+    let two = format!("SELECT * FROM ({JOINED} WHERE t.n = 3) o CROSS JOIN nj_u a");
+    let sql = format!("SELECT * FROM ({two}) p CROSS JOIN nj_u b");
+    assert_eq!(
+        cells(&server, &sql).await,
+        expected(&[&[
+            ("id", "1"),
+            ("g", "x"),
+            ("n", "3"),
+            ("extra", "more"),
+            ("rid", "10"),
+            ("rg", "x"),
+            ("name", "Ex"),
+            ("uid", "7"),
+            ("w", "last"),
+            ("uid", "7"),
+            ("w", "last"),
+        ]]),
+        "{sql}"
+    );
+}
+
+/// A name that two relations inside one side hold, and the other side too,
+/// keeps its three values.
+#[tokio::test]
+async fn a_star_over_nested_joins_keeps_each_value_of_a_shared_name() {
+    let server = start().await;
+    for sql in [
+        "CREATE COLLECTION ns_a",
+        "CREATE COLLECTION ns_b",
+        "CREATE COLLECTION ns_c",
+        "CREATE COLLECTION ns_d",
+        "INSERT INTO ns_a (id, g) VALUES ('a', 'ga')",
+        "INSERT INTO ns_b (id, g) VALUES ('b', 'gb')",
+        "INSERT INTO ns_c (id, g) VALUES ('c', 'gc')",
+        "INSERT INTO ns_d (did, w) VALUES ('d', 'wd')",
+    ] {
+        server.exec(sql).await.expect(sql);
+    }
+    let inner = "SELECT * FROM ns_a CROSS JOIN ns_b";
+    let two = format!("SELECT * FROM ({inner}) o CROSS JOIN ns_c");
+    let shared = [
+        ("id", "a"),
+        ("g", "ga"),
+        ("id", "b"),
+        ("g", "gb"),
+        ("id", "c"),
+        ("g", "gc"),
+    ];
+    for sql in [two.clone(), format!("SELECT * FROM ({two}) p")] {
+        assert_eq!(cells(&server, &sql).await, expected(&[&shared]), "{sql}");
+    }
+
+    let sql = format!("SELECT * FROM ({two}) p CROSS JOIN ns_d");
+    let rows = cells(&server, &sql).await;
+    assert_eq!(rows.len(), 1, "{sql}");
+    for cell in expected(&[&shared]).concat() {
+        assert!(rows[0].contains(&cell), "{sql}: {cell:?} in {rows:?}");
+    }
+    assert!(
+        rows[0].contains(&("w".to_string(), "wd".to_string())),
+        "{sql}"
+    );
+}
