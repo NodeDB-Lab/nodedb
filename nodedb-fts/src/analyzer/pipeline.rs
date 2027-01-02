@@ -5,7 +5,7 @@
 //! Pipeline stages (applied at both index time and query time):
 //! 1. Unicode NFD normalization + strip combining marks
 //! 2. Lowercase
-//! 3. Split on non-alphanumeric boundaries (preserving hyphens within words)
+//! 3. Split on non-alphanumeric boundaries (preserving hyphens and underscores within words)
 //! 4. For CJK segments: generate bigrams (or dictionary segmentation if enabled)
 //! 5. For non-CJK: filter empty tokens and single characters
 //! 6. Remove stop words (language-specific)
