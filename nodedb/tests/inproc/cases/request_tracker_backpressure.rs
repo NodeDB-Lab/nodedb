@@ -28,6 +28,7 @@ fn partial(id: u64, data: &[u8]) -> Response {
         error_code: None,
         stage_vote: None,
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 

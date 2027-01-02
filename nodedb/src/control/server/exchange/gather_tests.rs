@@ -36,6 +36,7 @@ async fn gather_all_vshards_propagates_not_found_instead_of_empty() {
                                 stage_vote: None,
                                 read_vshards: crate::types::ReadShards::new(),
                                 write_set: Vec::new(),
+                                read_surrogates: None,
                             }
                         } else {
                             Response {
@@ -49,6 +50,7 @@ async fn gather_all_vshards_propagates_not_found_instead_of_empty() {
                                 stage_vote: None,
                                 read_vshards: crate::types::ReadShards::new(),
                                 write_set: Vec::new(),
+                                read_surrogates: None,
                             }
                         };
                         side.response_tx

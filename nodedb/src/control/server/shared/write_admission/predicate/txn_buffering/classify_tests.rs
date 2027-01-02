@@ -260,6 +260,7 @@ fn document_variants_match_oracle() {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c"),
             path: "$.f".into(),
             value: "v".into(),
+            values: Vec::new(),
             also: Vec::new(),
             filters: Vec::new(),
             rls_filters: Vec::new(),

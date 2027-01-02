@@ -207,6 +207,7 @@ pub(in crate::control::planner::sql_plan_convert) struct DocumentIndexLookupArgs
     pub collection: &'a str,
     pub field: &'a str,
     pub value: &'a SqlValue,
+    pub values: &'a [SqlValue],
     /// Further indexed equalities whose ids the fetch intersects.
     pub also: &'a [nodedb_sql::types::IndexProbe],
     pub filters: &'a [Filter],
@@ -228,6 +229,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_document_index_look
         collection,
         field,
         value,
+        values,
         also,
         filters,
         projection,
@@ -265,6 +267,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_document_index_look
         collection: qualified_collection,
         path: field.into(),
         value: sql_value_to_index_text(value),
+        values: values.iter().map(sql_value_to_index_text).collect(),
         also: also
             .iter()
             .map(|probe| nodedb_physical::physical_plan::IndexProbe {

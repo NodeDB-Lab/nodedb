@@ -192,5 +192,6 @@ async fn dispatch_external_crdt_apply(
         // A write scans no vShard a read-set entry names.
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     })
 }

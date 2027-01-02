@@ -14,6 +14,7 @@ use tracing::{debug, warn};
 use crate::bridge::envelope::{ErrorCode, Response};
 use nodedb_physical::physical_plan::{IndexProbe, SortKeySpec};
 
+use super::index_fetch_lookup::capture_read_surrogates;
 use super::index_fetch_narrow::NarrowSort;
 use super::sort;
 use crate::bridge::scan_filter::ScanFilter;
@@ -35,6 +36,9 @@ pub(in crate::data::executor) struct IndexedFetchParams<'a> {
     pub collection: &'a str,
     pub path: &'a str,
     pub value: &'a str,
+    /// Multi-key lookup values (`IN` / `= ANY` / same-column `OR`).
+    /// Empty for single-key lookups.
+    pub values: &'a [String],
     /// Further indexed equalities. A row stays only when every index holds
     /// it, so a wide index never costs a body decode per row.
     pub also: &'a [IndexProbe],
@@ -54,36 +58,6 @@ pub(in crate::data::executor) struct IndexedFetchParams<'a> {
 }
 
 impl CoreLoop {
-    /// Execute a secondary index lookup: find all doc IDs where `path = value`.
-    ///
-    /// Returns a JSON array of document IDs as the payload.
-    pub(in crate::data::executor) fn execute_document_index_lookup(
-        &mut self,
-        task: &ExecutionTask,
-        tid: u64,
-        collection: &str,
-        path: &str,
-        value: &str,
-        system_time: &nodedb_types::SystemTimeScope,
-    ) -> Response {
-        match self.index_lookup_keys(task, tid, collection, path, value, system_time) {
-            Ok(doc_ids) => {
-                let doc_ids: Vec<String> = doc_ids.iter().map(|k| k.to_string()).collect();
-                let payload = serde_json::json!(doc_ids);
-                match sonic_rs::to_vec(&payload) {
-                    Ok(bytes) => self.response_with_payload(task, bytes),
-                    Err(e) => self.response_error(
-                        task,
-                        ErrorCode::Internal {
-                            detail: format!("index lookup encode: {e}"),
-                        },
-                    ),
-                }
-            }
-            Err(e) => self.response_error(task, e),
-        }
-    }
-
     /// The rows whose indexed `path` equals `value`, as a surrogate bitmap.
     /// The rows are the ones `execute_document_index_lookup` names, without
     /// the encoded id list between the index and the bitmap.
@@ -108,7 +82,7 @@ impl CoreLoop {
     /// read and a transaction snapshot read merge the rows the transaction
     /// staged. A historical read sees committed rows only. `AllVersions`
     /// has no single cut and is refused.
-    fn index_lookup_keys(
+    pub(super) fn index_lookup_keys(
         &mut self,
         task: &ExecutionTask,
         tid: u64,
@@ -204,6 +178,7 @@ impl CoreLoop {
             collection,
             path,
             value,
+            values,
             also,
             filters,
             rls_filters,
@@ -234,6 +209,7 @@ impl CoreLoop {
             collection,
             path,
             value,
+            values,
             also,
             as_of,
         }) {
@@ -320,25 +296,38 @@ impl CoreLoop {
         };
         if let Some(txn_id) = overlay_txn {
             let (is_array, case_insensitive) = self.index_path_flags(&config_key, path);
-            if let Err(e) = self.merge_overlay_into_index_lookup(
-                super::super::transaction::overlay::IndexOverlayMergeParams {
-                    txn_id,
-                    coll_key: &coll_key,
-                    path,
-                    value,
-                    is_array,
-                    case_insensitive,
-                    rls: &rls,
-                    residual: &residual,
-                    strict_schema: strict_schema.as_ref(),
-                },
-                &mut doc_ids,
-                &|body| self.decode_indexed_body(&config_key, body),
-            ) {
-                return self.response_error(task, e);
+            let single;
+            let probe_values: &[String] = if values.is_empty() {
+                single = value.to_string();
+                std::slice::from_ref(&single)
+            } else {
+                values
+            };
+            for probe_val in probe_values {
+                if let Err(e) = self.merge_overlay_into_index_lookup(
+                    super::super::transaction::overlay::IndexOverlayMergeParams {
+                        txn_id,
+                        coll_key: &coll_key,
+                        path,
+                        value: probe_val,
+                        is_array,
+                        case_insensitive,
+                        rls: &rls,
+                        residual: &residual,
+                        strict_schema: strict_schema.as_ref(),
+                    },
+                    &mut doc_ids,
+                    &|body| self.decode_indexed_body(&config_key, body),
+                ) {
+                    return self.response_error(task, e);
+                }
             }
         }
 
+        // Capture candidate surrogates BEFORE residual filtering so a
+        // concurrent update to an unindexed column of either a returned or a
+        // filtered-out candidate is detected at commit (#801, #758).
+        let read_surrogates = capture_read_surrogates(task.request.txn_id.is_some(), &doc_ids);
         let identity_column = self.identity_column(database_id, tid, collection);
         // `offset` and `limit` count rows that pass the residual, so the
         // residual runs on every candidate before either applies. A no-LIMIT
@@ -484,7 +473,11 @@ impl CoreLoop {
         }
 
         match super::super::super::response_codec::encode_raw_document_rows(&rows) {
-            Ok(bytes) => self.response_with_payload(task, bytes),
+            Ok(bytes) => {
+                let mut resp = self.response_with_payload(task, bytes);
+                resp.read_surrogates = read_surrogates;
+                resp
+            }
             Err(e) => self.response_error(task, ErrorCode::from(e)),
         }
     }

@@ -46,6 +46,7 @@ impl CoreLoop {
             error_code: None,
             stage_vote: None,
             write_set: Vec::new(),
+            read_surrogates: None,
         }
     }
 
@@ -65,6 +66,7 @@ impl CoreLoop {
             error_code: None,
             stage_vote: None,
             write_set: Vec::new(),
+            read_surrogates: None,
         }
     }
 
@@ -80,6 +82,7 @@ impl CoreLoop {
             error_code: None,
             stage_vote: None,
             write_set: Vec::new(),
+            read_surrogates: None,
         }
     }
 
@@ -125,6 +128,7 @@ impl CoreLoop {
             error_code: None,
             stage_vote: None,
             write_set: Vec::new(),
+            read_surrogates: None,
         }
     }
 
@@ -152,6 +156,7 @@ impl CoreLoop {
             error_code: Some(Box::new(error_code)),
             stage_vote: None,
             write_set: Vec::new(),
+            read_surrogates: None,
         }
     }
 

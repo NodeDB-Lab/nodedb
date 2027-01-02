@@ -249,6 +249,7 @@ mod tests {
             hidden_aggregates: false,
             input_joins: false,
             time_key: Some("ts".into()),
+            indexes: Vec::new(),
         };
 
         let range = Filter {
@@ -338,6 +339,7 @@ mod tests {
             hidden_aggregates: false,
             input_joins: false,
             time_key: Some("ts".into()),
+            indexes: Vec::new(),
         };
 
         let col = |name: &str| SqlExpr::Column {

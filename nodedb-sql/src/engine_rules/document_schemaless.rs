@@ -166,7 +166,30 @@ impl EngineRules for SchemalessRules {
 
     fn plan_aggregate(&self, p: AggregateParams) -> Result<SqlPlan> {
         p.temporal.require_bitemporal(&p.collection, p.bitemporal)?;
-        let base_scan = SqlPlan::Scan {
+        let indexed_base = if p.group_by.is_empty() && p.grouping_sets.is_none() {
+            let scan_params = ScanParams {
+                collection: p.collection.clone(),
+                alias: p.alias.clone(),
+                filters: p.filters.clone(),
+                projection: Vec::new(),
+                sort_keys: Vec::new(),
+                limit: None,
+                offset: 0,
+                distinct: false,
+                window_functions: Vec::new(),
+                indexes: p.indexes,
+                temporal: p.temporal,
+                bitemporal: p.bitemporal,
+                has_auto_tier: p.has_auto_tier,
+            };
+            crate::engine_rules::try_document_index_lookup(
+                &scan_params,
+                EngineType::DocumentSchemaless,
+            )
+        } else {
+            None
+        };
+        let base_scan = indexed_base.unwrap_or_else(|| SqlPlan::Scan {
             collection: p.collection,
             alias: p.alias,
             engine: EngineType::DocumentSchemaless,
@@ -178,7 +201,7 @@ impl EngineRules for SchemalessRules {
             distinct: false,
             window_functions: Vec::new(),
             temporal: p.temporal,
-        };
+        });
         Ok(SqlPlan::Aggregate {
             input: Box::new(base_scan),
             group_by: p.group_by,

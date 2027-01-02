@@ -234,6 +234,7 @@ impl CoreLoop {
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             };
         }
 

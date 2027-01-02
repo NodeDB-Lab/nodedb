@@ -102,6 +102,7 @@ fn answer(request_id: crate::types::RequestId, status: Status) -> Response {
         stage_vote: (status == Status::Ok).then_some(StageVote::Commit),
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 

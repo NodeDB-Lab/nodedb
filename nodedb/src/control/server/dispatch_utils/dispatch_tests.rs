@@ -119,6 +119,7 @@ async fn answer_capturing_array_lsn(
                         stage_vote: None,
                         read_vshards: crate::types::ReadShards::new(),
                         write_set: Vec::new(),
+                        read_surrogates: None,
                     },
                 })
                 .expect("fake data-plane response queue has capacity");
@@ -294,6 +295,7 @@ async fn respond_once_with(
                         stage_vote: None,
                         read_vshards: crate::types::ReadShards::new(),
                         write_set: Vec::new(),
+                        read_surrogates: None,
                     },
                 })
                 .expect("fake data-plane response queue has capacity");

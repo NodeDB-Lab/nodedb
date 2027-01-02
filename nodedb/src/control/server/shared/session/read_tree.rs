@@ -13,7 +13,9 @@
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::control::planner::plan_children::children;
-use crate::control::server::shared::plan_util::{extract_collection, plan_engine, read_key_of};
+use crate::control::server::shared::plan_util::{
+    extract_collection, indexed_read_keys, plan_engine, read_key_of,
+};
 use crate::types::{DatabaseId, ReadShards, TenantId, VShardId};
 
 use super::read_set::ReadSetEntry;
@@ -26,6 +28,9 @@ pub(super) struct ReadTree<'a> {
     pub read_vshards: &'a ReadShards,
     /// Whether the root point read observed a present row.
     pub found: bool,
+    /// Optional bounded candidate surrogates returned by a document
+    /// secondary-index read inside a transaction (`#801`).
+    pub read_surrogates: Option<&'a [u32]>,
     pub database_id: DatabaseId,
     pub tenant_id: TenantId,
 }
@@ -35,7 +40,7 @@ impl ReadTree<'_> {
     /// Duplicate entries are kept once.
     pub(super) fn entries(&self) -> Vec<ReadSetEntry> {
         let mut entries = Vec::new();
-        for entry in self.plan_entries(self.plan, self.found) {
+        for entry in self.plan_entries(self.plan, self.found, self.read_surrogates) {
             push_distinct(&mut entries, entry);
         }
         self.push_nested(&mut entries);
@@ -65,7 +70,7 @@ impl ReadTree<'_> {
             let rows_of_its_own = !matches!(child, PhysicalPlan::Query(_))
                 || extract_collection(child).is_some_and(|collection| !collection.is_empty());
             if rows_of_its_own {
-                for entry in self.plan_entries(child, false) {
+                for entry in self.plan_entries(child, false, None) {
                     push_distinct(entries, entry);
                 }
             }
@@ -79,38 +84,48 @@ impl ReadTree<'_> {
     /// vShard, and one homed entry per other reported vShard. A plan that
     /// names no collection observed every collection on each reported
     /// vShard: it records one homed entry per reported vShard.
-    fn plan_entries(&self, plan: &PhysicalPlan, found: bool) -> Vec<ReadSetEntry> {
+    fn plan_entries(
+        &self,
+        plan: &PhysicalPlan,
+        found: bool,
+        read_surrogates: Option<&[u32]>,
+    ) -> Vec<ReadSetEntry> {
         let engine = plan_engine(plan);
-        let key = read_key_of(plan, found);
+        let keys = indexed_read_keys(plan, read_surrogates)
+            .unwrap_or_else(|| vec![read_key_of(plan, found)]);
         let collection = extract_collection(plan)
             .map(String::from)
             .unwrap_or_default();
-        let entry = |home: Option<VShardId>| ReadSetEntry {
-            engine,
-            database_id: self.database_id,
-            tenant_id: self.tenant_id,
-            collection: collection.clone(),
-            key: key.clone(),
-            // The read ran at the block's snapshot.
-            observed_at: None,
-            home,
+        let make_entries = |home: Option<VShardId>| {
+            let collection = &collection;
+            keys.iter().cloned().map(move |key| ReadSetEntry {
+                engine,
+                database_id: self.database_id,
+                tenant_id: self.tenant_id,
+                collection: collection.clone(),
+                key,
+                // The read ran at the block's snapshot.
+                observed_at: None,
+                home,
+            })
         };
         match nodedb_types::CollectionKey::from_qualified_str(self.database_id, &collection) {
             Ok(collection_key) if !collection.is_empty() => {
                 let validation = collection_key.vshard();
-                let mut entries = vec![entry(None)];
-                entries.extend(
-                    self.read_vshards
-                        .iter()
-                        .filter(|vshard| *vshard != validation)
-                        .map(|vshard| entry(Some(vshard))),
-                );
+                let mut entries: Vec<ReadSetEntry> = make_entries(None).collect();
+                for vshard in self
+                    .read_vshards
+                    .iter()
+                    .filter(|vshard| *vshard != validation)
+                {
+                    entries.extend(make_entries(Some(vshard)));
+                }
                 entries
             }
             _ => self
                 .read_vshards
                 .iter()
-                .map(|vshard| entry(Some(vshard)))
+                .flat_map(|vshard| make_entries(Some(vshard)))
                 .collect(),
         }
     }

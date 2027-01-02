@@ -26,6 +26,7 @@ fn test_response() -> Response {
         error_code: None,
         stage_vote: None,
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 

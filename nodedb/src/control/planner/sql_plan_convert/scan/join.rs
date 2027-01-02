@@ -117,6 +117,7 @@ fn bitmap_hint_to_plan(hint: &BitmapHint, database_id: DatabaseId) -> Option<Box
         collection,
         path: hint.field.clone(),
         value: value_str,
+        values: Vec::new(),
         also: Vec::new(),
         filters: Vec::new(),
         rls_filters: Vec::new(),

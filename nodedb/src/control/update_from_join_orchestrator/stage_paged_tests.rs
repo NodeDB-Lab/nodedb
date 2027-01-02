@@ -459,6 +459,7 @@ async fn paged_driver_handles_empty_returning_and_propagates_dp_rejection() {
             error_code: None,
             stage_vote: None,
             write_set: Vec::new(),
+            read_surrogates: None,
         })
     })
     .await
@@ -483,6 +484,7 @@ async fn paged_driver_handles_empty_returning_and_propagates_dp_rejection() {
             })),
             stage_vote: None,
             write_set: Vec::new(),
+            read_surrogates: None,
         })
     })
     .await;

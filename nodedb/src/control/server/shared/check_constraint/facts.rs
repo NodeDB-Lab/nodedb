@@ -192,6 +192,7 @@ impl FactsReader<'_> {
                                 plan: &plan,
                                 read_vshards: &response.read_vshards,
                                 found: response.status == Status::Ok,
+                                read_surrogates: response.read_surrogates.as_deref(),
                                 distributed_reads: &answered.distributed_reads,
                             },
                         )

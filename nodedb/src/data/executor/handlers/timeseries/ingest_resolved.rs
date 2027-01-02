@@ -407,6 +407,7 @@ impl CoreLoop {
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             },
             Err(e) => self.response_error(task, ErrorCode::from(e)),
         }

@@ -152,6 +152,7 @@ pub(crate) async fn handle_graph_match(
                 plan: &plan_for_response,
                 read_vshards: &response.read_vshards,
                 found: response.status == Status::Ok,
+                read_surrogates: response.read_surrogates.as_deref(),
                 distributed_reads: &[],
             },
         )

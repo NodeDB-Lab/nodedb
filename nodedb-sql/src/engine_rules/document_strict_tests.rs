@@ -21,6 +21,7 @@ fn aggregate_params(bitemporal: bool, temporal: TemporalScope) -> AggregateParam
         bitemporal,
         temporal,
         time_key: None,
+        indexes: Vec::new(),
     }
 }
 
@@ -53,5 +54,33 @@ fn aggregate_requires_bitemporal_for_valid_time() {
         StrictRules
             .plan_aggregate(aggregate_params(false, sys_only))
             .is_ok()
+    );
+}
+
+#[test]
+fn ungrouped_count_star_over_ready_index_uses_index_lookup() {
+    let mut p = aggregate_params(false, TemporalScope::default());
+    p.indexes = vec![IndexSpec {
+        name: "idx_k".into(),
+        field: "$.k".into(),
+        unique: false,
+        case_insensitive: false,
+        state: IndexState::Ready,
+        predicate: None,
+    }];
+    p.filters = vec![Filter {
+        expr: FilterExpr::Comparison {
+            field: "k".into(),
+            op: CompareOp::Eq,
+            value: SqlValue::Int(42),
+        },
+    }];
+    let plan = StrictRules.plan_aggregate(p).expect("plan aggregate");
+    assert!(
+        matches!(
+            plan,
+            SqlPlan::Aggregate { ref input, .. } if matches!(**input, SqlPlan::DocumentIndexLookup(_))
+        ),
+        "expected Aggregate over DocumentIndexLookup, got {plan:?}"
     );
 }

@@ -151,6 +151,7 @@ pub(super) fn synthetic_affected_response(
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 
@@ -167,6 +168,7 @@ pub(super) fn synthetic_empty_returning_response(request_id: RequestId) -> Respo
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 

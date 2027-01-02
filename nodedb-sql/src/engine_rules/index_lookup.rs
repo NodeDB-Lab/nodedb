@@ -49,6 +49,7 @@ pub(crate) fn try_document_index_lookup(
         filter_index: i,
         index: idx,
         value,
+        values,
         residual,
         others,
     } = find_indexed_equality(&params.filters, &params.indexes)?;
@@ -80,6 +81,7 @@ pub(crate) fn try_document_index_lookup(
         engine,
         field: idx.field.clone(),
         value,
+        values,
         also: others,
         filters: remaining,
         projection: computed_tail::body_projection(&params.projection),
@@ -120,6 +122,9 @@ pub(crate) struct IndexedEquality<'a> {
     pub index: &'a IndexSpec,
     /// The literal to look up, lowercased for a case-insensitive index.
     pub value: SqlValue,
+    /// Distinct non-NULL values for multi-key `IN` / `= ANY` / `OR` lookups.
+    /// Empty for single-key lookups.
+    pub values: Vec<SqlValue>,
     /// The filter's other conjuncts. `None` when the filter was a bare
     /// equality.
     pub residual: Option<SqlExpr>,
@@ -164,10 +169,17 @@ pub(crate) fn find_indexed_equality<'a>(
     let candidates = filters.iter().enumerate().flat_map(|(i, f)| {
         equality_candidates(&f.expr)
             .into_iter()
-            .map(move |(field, value, residual)| (i, field, value, residual))
+            .map(move |(field, value, values, residual)| (i, field, value, values, residual))
     });
-    let mut matched: Vec<(usize, &IndexSpec, SqlValue, Option<SqlExpr>)> = Vec::new();
-    for (filter_index, field, value, residual) in candidates {
+    type MatchedEquality<'m> = (
+        usize,
+        &'m IndexSpec,
+        SqlValue,
+        Vec<SqlValue>,
+        Option<SqlExpr>,
+    );
+    let mut matched: Vec<MatchedEquality<'_>> = Vec::new();
+    for (filter_index, field, value, values, residual) in candidates {
         let canonical = canonical_index_field(&field);
         let Some(index) = indexes.iter().find(|i| {
             i.state == IndexState::Ready
@@ -181,13 +193,21 @@ pub(crate) fn find_indexed_equality<'a>(
         } else {
             value
         };
-        matched.push((filter_index, index, value, residual));
+        let values = if index.case_insensitive {
+            values.iter().map(lowercase_string_value).collect()
+        } else {
+            values
+        };
+        matched.push((filter_index, index, value, values, residual));
     }
     let mut matched = matched.into_iter();
-    let (filter_index, index, value, residual) = matched.next()?;
+    let (filter_index, index, value, values, residual) = matched.next()?;
     let mut others: Vec<IndexProbe> = Vec::new();
-    for (_, other, other_value, _) in matched {
-        if other.field != index.field && others.iter().all(|p| p.field != other.field) {
+    for (_, other, other_value, other_values, _) in matched {
+        if other_values.is_empty()
+            && other.field != index.field
+            && others.iter().all(|p| p.field != other.field)
+        {
             others.push(IndexProbe {
                 field: other.field.clone(),
                 value: other_value,
@@ -198,23 +218,35 @@ pub(crate) fn find_indexed_equality<'a>(
         filter_index,
         index,
         value,
+        values,
         residual,
         others,
     })
 }
 
-/// Every `(column_name, equality_value, residual_expr)` a filter offers as an
-/// index lookup: one per column-equals-literal conjunct. The residual is the
-/// rest of the conjunction with that equality removed, in the original order
-/// — `None` when the filter was a bare equality. Empty when the filter holds
-/// no usable equality.
-fn equality_candidates(expr: &FilterExpr) -> Vec<(String, SqlValue, Option<SqlExpr>)> {
+fn equality_candidates(
+    expr: &FilterExpr,
+) -> Vec<(String, SqlValue, Vec<SqlValue>, Option<SqlExpr>)> {
     match expr {
         FilterExpr::Comparison {
             field,
             op: CompareOp::Eq,
             value,
-        } if !matches!(value, SqlValue::Null) => vec![(field.clone(), value.clone(), None)],
+        } if !matches!(value, SqlValue::Null) => {
+            vec![(field.clone(), value.clone(), Vec::new(), None)]
+        }
+        FilterExpr::InList { .. } => {
+            match super::index_multi_key::extract_multi_key_equality(expr) {
+                Some(mk) if mk.values.len() == 1 => {
+                    vec![(mk.field, mk.values[0].clone(), Vec::new(), None)]
+                }
+                Some(mk) if mk.values.len() >= 2 => {
+                    let first = mk.values[0].clone();
+                    vec![(mk.field, first, mk.values, None)]
+                }
+                _ => Vec::new(),
+            }
+        }
         FilterExpr::Expr(sql_expr) => equalities_from_expr(sql_expr),
         _ => Vec::new(),
     }
@@ -222,24 +254,43 @@ fn equality_candidates(expr: &FilterExpr) -> Vec<(String, SqlValue, Option<SqlEx
 
 /// The equalities of an `AND` conjunction tree, each with the residual of its
 /// sibling conjuncts. Non-equality conjuncts offer none.
-fn equalities_from_expr(expr: &SqlExpr) -> Vec<(String, SqlValue, Option<SqlExpr>)> {
+fn equalities_from_expr(expr: &SqlExpr) -> Vec<(String, SqlValue, Vec<SqlValue>, Option<SqlExpr>)> {
     let mut conjuncts: Vec<SqlExpr> = Vec::new();
     flatten_and(expr, &mut conjuncts);
 
     (0..conjuncts.len())
-        .filter(|&i| is_column_eq_literal(&conjuncts[i]))
         .filter_map(|i| {
-            let (col, lit) = match &conjuncts[i] {
+            let (col, lit, multi) = match &conjuncts[i] {
                 SqlExpr::BinaryOp { left, op, right } => {
                     match (left.as_ref(), op, right.as_ref()) {
                         (SqlExpr::Column { name, .. }, BinaryOp::Eq, SqlExpr::Literal(v))
-                        | (SqlExpr::Literal(v), BinaryOp::Eq, SqlExpr::Column { name, .. }) => {
-                            (name.clone(), v.clone())
+                        | (SqlExpr::Literal(v), BinaryOp::Eq, SqlExpr::Column { name, .. })
+                            if !matches!(v, SqlValue::Null) =>
+                        {
+                            (name.clone(), v.clone(), Vec::new())
                         }
-                        _ => return None,
+                        _ => {
+                            let mk = super::index_multi_key::extract_from_expr(&conjuncts[i])?;
+                            let first = mk.values.first()?.clone();
+                            let multi = if mk.values.len() >= 2 {
+                                mk.values
+                            } else {
+                                Vec::new()
+                            };
+                            (mk.field, first, multi)
+                        }
                     }
                 }
-                _ => return None,
+                other => {
+                    let mk = super::index_multi_key::extract_from_expr(other)?;
+                    let first = mk.values.first()?.clone();
+                    let multi = if mk.values.len() >= 2 {
+                        mk.values
+                    } else {
+                        Vec::new()
+                    };
+                    (mk.field, first, multi)
+                }
             };
             let siblings = conjuncts
                 .iter()
@@ -247,7 +298,7 @@ fn equalities_from_expr(expr: &SqlExpr) -> Vec<(String, SqlValue, Option<SqlExpr
                 .filter(|&(j, _)| j != i)
                 .map(|(_, c)| c.clone())
                 .collect();
-            Some((col, lit, rebuild_and(siblings)))
+            Some((col, lit, multi, rebuild_and(siblings)))
         })
         .collect()
 }
@@ -316,19 +367,6 @@ fn partial_index_entailed(predicate: Option<&str>, query_conjuncts: &[SqlExpr]) 
     })
 }
 
-fn is_column_eq_literal(expr: &SqlExpr) -> bool {
-    matches!(
-        expr,
-        SqlExpr::BinaryOp { left, op: BinaryOp::Eq, right }
-            if matches!(
-                (left.as_ref(), right.as_ref()),
-                (SqlExpr::Column { .. }, SqlExpr::Literal(v))
-                | (SqlExpr::Literal(v), SqlExpr::Column { .. })
-                if !matches!(v, SqlValue::Null)
-            )
-    )
-}
-
 fn canonical_index_field(field: &str) -> String {
     if field.starts_with("$.") || field.starts_with('$') {
         field.to_string()
@@ -346,136 +384,5 @@ fn lowercase_string_value(v: &SqlValue) -> SqlValue {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ready_index(field: &str) -> IndexSpec {
-        IndexSpec {
-            name: format!("idx_{field}"),
-            field: format!("$.{field}"),
-            unique: false,
-            case_insensitive: false,
-            state: IndexState::Ready,
-            predicate: None,
-        }
-    }
-
-    #[test]
-    fn null_equality_does_not_drive_index_lookup() {
-        let indexes = [ready_index("email"), ready_index("tag")];
-
-        let cmp_null = [Filter {
-            expr: FilterExpr::Comparison {
-                field: "email".into(),
-                op: CompareOp::Eq,
-                value: SqlValue::Null,
-            },
-        }];
-        assert!(find_indexed_equality(&cmp_null, &indexes).is_none());
-
-        let expr_null = [Filter {
-            expr: FilterExpr::Expr(SqlExpr::BinaryOp {
-                left: Box::new(SqlExpr::Column {
-                    table: None,
-                    name: "email".into(),
-                }),
-                op: BinaryOp::Eq,
-                right: Box::new(SqlExpr::Literal(SqlValue::Null)),
-            }),
-        }];
-        assert!(find_indexed_equality(&expr_null, &indexes).is_none());
-
-        // Sibling non-NULL indexed equality still drives lookup with `email = NULL` kept residual.
-        let mixed = [Filter {
-            expr: FilterExpr::Expr(SqlExpr::BinaryOp {
-                left: Box::new(SqlExpr::BinaryOp {
-                    left: Box::new(SqlExpr::Column {
-                        table: None,
-                        name: "email".into(),
-                    }),
-                    op: BinaryOp::Eq,
-                    right: Box::new(SqlExpr::Literal(SqlValue::Null)),
-                }),
-                op: BinaryOp::And,
-                right: Box::new(SqlExpr::BinaryOp {
-                    left: Box::new(SqlExpr::Column {
-                        table: None,
-                        name: "tag".into(),
-                    }),
-                    op: BinaryOp::Eq,
-                    right: Box::new(SqlExpr::Literal(SqlValue::String("vip".into()))),
-                }),
-            }),
-        }];
-        let hit = find_indexed_equality(&mixed, &indexes).expect("tag equality remains usable");
-        assert_eq!(hit.index.field, "$.tag");
-        assert_eq!(hit.value, SqlValue::String("vip".into()));
-        assert!(hit.residual.is_some());
-        assert!(hit.others.is_empty());
-    }
-
-    #[test]
-    fn distinct_without_computed_tail_declines_index_lookup() {
-        let params = |distinct: bool, projection: Vec<Projection>| ScanParams {
-            collection: "docs".into(),
-            alias: None,
-            filters: vec![Filter {
-                expr: FilterExpr::Comparison {
-                    field: "tag".into(),
-                    op: CompareOp::Eq,
-                    value: SqlValue::String("vip".into()),
-                },
-            }],
-            projection,
-            sort_keys: Vec::new(),
-            limit: Some(2),
-            offset: 0,
-            distinct,
-            window_functions: Vec::new(),
-            indexes: vec![ready_index("tag")],
-            temporal: crate::temporal::TemporalScope::default(),
-            bitemporal: false,
-            has_auto_tier: false,
-        };
-
-        // Plain SELECT without DISTINCT uses index lookup.
-        assert!(matches!(
-            try_document_index_lookup(
-                &params(false, vec![Projection::Column("cat".into())]),
-                EngineType::DocumentStrict,
-            ),
-            Some(SqlPlan::DocumentIndexLookup(_))
-        ));
-
-        // Plain SELECT DISTINCT keeps the index lookup and moves DISTINCT + LIMIT onto the tail.
-        assert!(matches!(
-            try_document_index_lookup(
-                &params(true, vec![Projection::Column("cat".into())]),
-                EngineType::DocumentStrict,
-            ),
-            Some(SqlPlan::Subquery {
-                input,
-                distinct: true,
-                limit: Some(2),
-                ..
-            }) if matches!(*input, SqlPlan::DocumentIndexLookup(ref plan) if !plan.distinct && plan.limit.is_none() && plan.offset == 0)
-        ));
-
-        // Computed projection routes DISTINCT + LIMIT onto the wrapping Subquery tail.
-        let computed = Projection::Computed {
-            expr: SqlExpr::Column {
-                table: None,
-                name: "cat".into(),
-            },
-            alias: "c".into(),
-        };
-        assert!(matches!(
-            try_document_index_lookup(&params(true, vec![computed]), EngineType::DocumentStrict,),
-            Some(SqlPlan::Subquery {
-                distinct: true,
-                limit: Some(2),
-                ..
-            })
-        ));
-    }
-}
+#[path = "index_lookup_tests.rs"]
+mod tests;

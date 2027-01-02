@@ -203,6 +203,7 @@ fn spawn_probe_responder(
                             stage_vote: None,
                             read_vshards: crate::types::ReadShards::new(),
                             write_set: Vec::new(),
+                            read_surrogates: None,
                         },
                     })
                     .expect("response queue capacity");

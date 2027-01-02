@@ -54,6 +54,7 @@ pub(crate) async fn answer_failing_rebuilds(
                         stage_vote: None,
                         read_vshards: crate::types::ReadShards::new(),
                         write_set: Vec::new(),
+                        read_surrogates: None,
                     },
                 })
                 .expect("fake data-plane response queue has capacity");

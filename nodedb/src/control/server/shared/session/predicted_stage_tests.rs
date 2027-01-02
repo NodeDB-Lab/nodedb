@@ -64,6 +64,7 @@ async fn unkeyed_dml_stages_and_records_predicate_read_under_snapshot() {
                 stage_vote: None,
                 read_vshards: ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             })
         }
     };

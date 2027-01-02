@@ -451,6 +451,7 @@ async fn paged_driver_errors_before_marker_and_handles_empty_sources() {
             error_code: None,
             stage_vote: None,
             write_set: Vec::new(),
+            read_surrogates: None,
         })
     })
     .await

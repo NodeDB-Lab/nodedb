@@ -19,7 +19,9 @@ pub use nodedb_physical::kv_atomic::CounterFault;
 pub use nodedb_physical::physical_plan::PhysicalPlan;
 pub use payload::Payload;
 pub use request::{Admission, ExemptReason, Request};
-pub use response::{EdgeImage, Response, RowEffect, RowVersion, WriteSetEntry};
+pub use response::{
+    EdgeImage, MAX_TRACKED_INDEX_POINTS, Response, RowEffect, RowVersion, WriteSetEntry,
+};
 pub use row_context::describe_row_context;
 pub use stage_vote::StageVote;
 pub use status::{Priority, Status};

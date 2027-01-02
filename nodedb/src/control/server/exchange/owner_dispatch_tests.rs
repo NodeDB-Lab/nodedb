@@ -33,6 +33,7 @@ async fn dispatch_to_owner_propagates_not_found_instead_of_empty_payload() {
                                 stage_vote: None,
                                 read_vshards: crate::types::ReadShards::new(),
                                 write_set: Vec::new(),
+                                read_surrogates: None,
                             }
                         } else {
                             Response {
@@ -46,6 +47,7 @@ async fn dispatch_to_owner_propagates_not_found_instead_of_empty_payload() {
                                 stage_vote: None,
                                 read_vshards: crate::types::ReadShards::new(),
                                 write_set: Vec::new(),
+                                read_surrogates: None,
                             }
                         };
                         side.response_tx

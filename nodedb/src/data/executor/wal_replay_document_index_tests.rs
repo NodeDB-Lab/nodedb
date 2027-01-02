@@ -525,6 +525,7 @@ fn fetch_alice() -> PhysicalPlan {
         collection: qualified(),
         path: OWNER.into(),
         value: "alice".into(),
+        values: Vec::new(),
         also: Vec::new(),
         filters: Vec::new(),
         rls_filters: Vec::new(),

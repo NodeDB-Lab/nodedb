@@ -174,6 +174,9 @@ pub struct ReadCapture<'a> {
     pub plan: &'a PhysicalPlan,
     pub read_vshards: &'a ReadShards,
     pub found: bool,
+    /// Optional bounded candidate surrogates returned by a document
+    /// secondary-index read inside a transaction (`#801`).
+    pub read_surrogates: Option<&'a [u32]>,
 }
 
 /// Record a completed read into the session's transaction read-set.
@@ -211,6 +214,7 @@ pub async fn record_read_set(
         plan,
         read_vshards,
         found,
+        read_surrogates,
     } = capture;
 
     let mut key = read_key_of(plan, found);
@@ -228,6 +232,7 @@ pub async fn record_read_set(
         plan,
         read_vshards,
         found,
+        read_surrogates,
         database_id,
         tenant_id,
     }
@@ -320,6 +325,7 @@ pub fn record_nested_read_set(
         plan: capture.plan,
         read_vshards: capture.read_vshards,
         found: capture.found,
+        read_surrogates: None,
         database_id,
         tenant_id,
     }

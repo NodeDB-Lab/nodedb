@@ -42,6 +42,7 @@ async fn tree_sum_propagates_data_plane_point_get_errors() {
                                 stage_vote: None,
                                 read_vshards: crate::types::ReadShards::new(),
                                 write_set: Vec::new(),
+                                read_surrogates: None,
                             },
                             _ => Response {
                                 request_id: req.inner.request_id,
@@ -54,6 +55,7 @@ async fn tree_sum_propagates_data_plane_point_get_errors() {
                                 stage_vote: None,
                                 read_vshards: crate::types::ReadShards::new(),
                                 write_set: Vec::new(),
+                                read_surrogates: None,
                             },
                         };
                         side.response_tx

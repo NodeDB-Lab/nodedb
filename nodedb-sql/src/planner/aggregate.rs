@@ -98,6 +98,7 @@ pub fn plan_aggregate(
         hidden_aggregates: clauses.hidden_aggregates,
         input_joins,
         time_key,
+        indexes: table.info.indexes.clone(),
     })?;
 
     // The engine rules build the Aggregate node without a projection in scope,

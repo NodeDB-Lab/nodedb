@@ -34,6 +34,7 @@ impl TxnDataPlane for RecordingDp {
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             })
         })
     }
@@ -340,6 +341,7 @@ async fn dispatch_overlay_savepoint_threads_txn_id_and_surfaces_status_error() {
                     stage_vote: None,
                     read_vshards: crate::types::ReadShards::new(),
                     write_set: Vec::new(),
+                    read_surrogates: None,
                 })
             })
         }

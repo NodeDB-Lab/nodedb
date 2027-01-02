@@ -207,6 +207,9 @@ pub struct AggregateParams {
     /// The designated time-key column of a timeseries collection. The native
     /// grouped timeseries scan buckets by this column only.
     pub time_key: Option<String>,
+    /// Secondary indexes declared on the collection, used to route ungrouped
+    /// `COUNT(*)` / aggregates over indexed equalities (`#797`).
+    pub indexes: Vec<IndexSpec>,
 }
 
 /// A `time_bucket(interval, column)` GROUP BY key.

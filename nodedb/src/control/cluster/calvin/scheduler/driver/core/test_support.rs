@@ -522,6 +522,7 @@ pub(super) fn staged_response(status: Status, stage_vote: Option<StageVote>) -> 
         stage_vote,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 

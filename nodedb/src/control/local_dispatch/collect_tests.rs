@@ -24,6 +24,7 @@ fn partial_rows(n: usize) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 
@@ -39,6 +40,7 @@ fn final_rows(n: usize) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 
@@ -55,6 +57,7 @@ fn partial_bytes(bytes: usize) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 
@@ -70,6 +73,7 @@ fn final_bytes(bytes: usize) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 
