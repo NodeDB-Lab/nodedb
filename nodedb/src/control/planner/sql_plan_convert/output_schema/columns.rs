@@ -158,8 +158,9 @@ pub(super) fn column_types_for<C: SqlCatalog + ?Sized>(
 /// Derives an `OutputColumn` for one GROUP BY key expression.
 ///
 /// `display_name` is the explicit alias or the key name. Aliased keys read
-/// `final_name`; unaliased keys read the raw column or `computed_group_key_name`
-/// (`group_0`). Bare columns use `types`; computed keys infer conservatively.
+/// `final_name`, and so do unaliased columns; an unaliased expression reads
+/// `computed_group_key_name` (`group_0`). Bare columns use `types`; computed
+/// keys infer conservatively.
 pub(super) fn group_by_key_column(
     expr: &SqlExpr,
     index: usize,
@@ -168,14 +169,10 @@ pub(super) fn group_by_key_column(
     types: &HashMap<String, DdlColType>,
 ) -> OutputColumn {
     let (row_name, display_name, ty) = match expr {
-        SqlExpr::Column { table, name } => (
-            match table {
-                // Another relation's key shares the name, so the row holds
-                // this one under a key of its own.
-                _ if final_name != name => final_name.to_string(),
-                Some(t) => format!("{t}.{name}"),
-                None => name.clone(),
-            },
+        // The group row holds the key under `final_name`, with no qualifier. A
+        // reader that takes rows by key finds no cell under `t.name`.
+        SqlExpr::Column { name, .. } => (
+            final_name.to_string(),
             name.clone(),
             types.get(name).copied().unwrap_or(DdlColType::Text),
         ),

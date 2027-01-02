@@ -552,6 +552,7 @@ mod session_plan_cache_rls_revoke;
 mod session_set_string_literals;
 mod session_statement_timeout;
 mod set_op_branch_computed;
+mod set_op_grouped_join;
 mod set_operation_types;
 mod several_key_delete;
 mod slow_catalog_ddl_apply;
