@@ -104,6 +104,8 @@ WHERE text_match(body, '全文検索');
 
 Full-text indexes use analyzers to process text. An analyzer is a pipeline: Unicode normalization → lowercase → split → stop word removal → stemming. CJK text is automatically routed to the bigram tokenizer regardless of the configured analyzer.
 
+The `standard` analyzer and all language-specific analyzers keep hyphens (`-`) and underscores (`_`) inside a word and trim leading or trailing ones. Other punctuation, such as `/`, splits text into separate tokens. `simple` splits on whitespace only, and `ngram` / `edge_ngram` split on all non-alphanumeric characters.
+
 | Analyzer                        | What it does                                                                                 |
 | ------------------------------- | -------------------------------------------------------------------------------------------- |
 | `standard`                      | English pipeline: NFD normalize, lowercase, split, English stop words, Snowball English stem |
