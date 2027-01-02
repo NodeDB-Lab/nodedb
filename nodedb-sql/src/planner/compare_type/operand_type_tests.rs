@@ -71,6 +71,70 @@ fn a_text_primary_key_takes_the_text_type() {
 }
 
 #[test]
+fn synthesized_schemaless_pk_is_unknown_while_explicit_text_pk_is_text() {
+    use crate::resolver::columns::{ResolvedTable, TableScope};
+    use crate::types::{CollectionInfo, EngineType};
+
+    let scope_for = |engine: EngineType, raw_type: Option<&str>| {
+        let info = CollectionInfo {
+            name: "t".into(),
+            engine,
+            columns: vec![ColumnInfo {
+                name: "id".into(),
+                data_type: SqlDataType::String,
+                nullable: false,
+                is_primary_key: true,
+                default: None,
+                raw_type: raw_type.map(str::to_string),
+                int_width: None,
+                float_width: None,
+            }],
+            primary_key: Some("id".into()),
+            has_auto_tier: false,
+            indexes: Vec::new(),
+            bitemporal: false,
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+            open_schema: CollectionInfo::open_schema_for(engine),
+            text_indexes: None,
+            vector_indexes: None,
+        };
+        TableScope::single(ResolvedTable {
+            name: info.name.clone(),
+            alias: None,
+            info,
+        })
+        .expect("single-relation scope")
+    };
+    let id_col = SqlExpr::Column {
+        table: None,
+        name: "id".into(),
+    };
+
+    let synth = scope_for(EngineType::DocumentSchemaless, None);
+    assert_eq!(
+        operand_type(&id_col, &ColumnScope::Relations(&synth)),
+        OperandType::Unknown
+    );
+
+    let explicit_schemaless = scope_for(EngineType::DocumentSchemaless, Some("TEXT"));
+    assert_eq!(
+        name(operand_type(
+            &id_col,
+            &ColumnScope::Relations(&explicit_schemaless)
+        )),
+        "text"
+    );
+
+    let strict = scope_for(EngineType::DocumentStrict, None);
+    assert_eq!(
+        name(operand_type(&id_col, &ColumnScope::Relations(&strict))),
+        "text"
+    );
+}
+
+#[test]
 fn casts_take_their_target_types() {
     assert_eq!(name(cast_target_type("TEXT")), "text");
     assert_eq!(name(cast_target_type("SMALLINT")), "smallint");

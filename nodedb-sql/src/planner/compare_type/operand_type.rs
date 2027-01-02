@@ -134,8 +134,14 @@ pub fn operand_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
     match expr {
         SqlExpr::Literal(value) => literal_type(value),
         SqlExpr::Column { table, name } => scope
-            .declared_column(table.as_deref(), name)
-            .map_or(OperandType::Unknown, column_type),
+            .declared_column_with_engine(table.as_deref(), name)
+            .map_or(OperandType::Unknown, |(engine, col)| {
+                if is_synthesized_schemaless_pk(engine, col) {
+                    OperandType::Unknown
+                } else {
+                    column_type(col)
+                }
+            }),
         SqlExpr::Cast { to_type, .. } => cast_target_type(to_type),
         SqlExpr::BinaryOp { left, op, right } => binary_type(expr, left, *op, right, scope),
         SqlExpr::UnaryOp {
@@ -204,6 +210,19 @@ pub fn literal_type(value: &SqlValue) -> OperandType {
             OperandType::Unknown
         }
     }
+}
+
+/// Whether `column` is a synthesized `DocumentSchemaless` primary key
+/// (`id` generated when the collection declares no explicit `id` column).
+///
+/// Explicit `TEXT PRIMARY KEY` declarations carry `raw_type: Some(...)` on
+/// schemaless collections (and use non-schemaless engines on strict/kv/columnar),
+/// so they keep `TEXT` and reject integer comparisons with `42883`.
+fn is_synthesized_schemaless_pk(engine: crate::types::EngineType, column: &ColumnInfo) -> bool {
+    engine == crate::types::EngineType::DocumentSchemaless
+        && column.is_primary_key
+        && column.data_type == SqlDataType::String
+        && column.raw_type.is_none()
 }
 
 /// The type of a declared column.

@@ -65,7 +65,11 @@ impl ColumnScope<'_> {
     /// reads the relation that declares it, so a clause that sees output
     /// names types it as the SELECT list does. `None` under `Unchecked`, for
     /// an enclosing query's column, and for a column no relation declares.
-    pub fn declared_column(&self, table_ref: Option<&str>, column: &str) -> Option<&ColumnInfo> {
+    pub fn declared_column_with_engine(
+        &self,
+        table_ref: Option<&str>,
+        column: &str,
+    ) -> Option<(crate::types::EngineType, &ColumnInfo)> {
         let Self::Relations(scope) = self else {
             return None;
         };
@@ -74,11 +78,17 @@ impl ColumnScope<'_> {
             Some(table) => scope.table_by_ref(table)?,
             None => match scope.resolve_bare(&col).ok()? {
                 BareColumn::Relation(table) => table,
-                BareColumn::Output => return scope.declared_column(None, &col),
+                BareColumn::Output => return scope.declared_column_with_engine(None, &col),
                 BareColumn::Outer => return None,
             },
         };
-        table.info.columns.iter().find(|c| c.name == col)
+        let info = table.info.columns.iter().find(|c| c.name == col)?;
+        Some((table.info.engine, info))
+    }
+
+    pub fn declared_column(&self, table_ref: Option<&str>, column: &str) -> Option<&ColumnInfo> {
+        self.declared_column_with_engine(table_ref, column)
+            .map(|(_, info)| info)
     }
 
     /// Whether an expression here is evaluated once per row of some relation.
