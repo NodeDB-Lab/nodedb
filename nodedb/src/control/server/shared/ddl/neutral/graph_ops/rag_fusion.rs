@@ -189,6 +189,7 @@ pub async fn rag_fusion(
             plan: &plan,
             read_vshards: &ReadShards::new(),
             found: false,
+            read_surrogates: None,
         },
     )
     .await;

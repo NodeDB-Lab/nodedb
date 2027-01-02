@@ -90,6 +90,7 @@ pub(super) fn response(request_id: RequestId, payload: Vec<u8>) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 

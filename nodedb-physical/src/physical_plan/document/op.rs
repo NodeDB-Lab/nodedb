@@ -427,6 +427,10 @@ pub enum DocumentOp {
         /// Equality lookup value. COLLATE NOCASE rewrites normalize to
         /// lowercase before emission, so the handler does not need to.
         value: String,
+        /// Distinct non-NULL lookup values for multi-key `IN`, `= ANY`, or
+        /// same-column `OR` lookups (`#797`). Empty for single-key lookups.
+        #[serde(default)]
+        values: Vec<String>,
         /// Further indexed equalities of the same WHERE. The handler keeps
         /// the ids every index holds before it decodes a body. Each equality
         /// also stays in `filters`.

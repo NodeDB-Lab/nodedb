@@ -127,6 +127,7 @@ pub(super) async fn dispatch_single_task(
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             };
             return data_plane_response_to_native(ctx, seq, &plan_for_staged_response, &synthetic)
                 .await;
@@ -210,6 +211,7 @@ pub(super) async fn dispatch_single_task(
                         plan: &plan_for_response,
                         read_vshards: &resp.read_vshards,
                         found: resp.status == Status::Ok,
+                        read_surrogates: resp.read_surrogates.as_deref(),
                         distributed_reads: &[],
                     },
                 )

@@ -88,6 +88,7 @@ fn spawn_fake_data_plane(mut data_side: CoreChannelDataSide) {
                         error_code: None,
                         stage_vote: None,
                         write_set: Vec::new(),
+                        read_surrogates: None,
                     },
                 };
 

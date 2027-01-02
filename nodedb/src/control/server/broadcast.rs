@@ -123,6 +123,7 @@ pub async fn broadcast_to_all_cores_txn(
         stage_vote: None,
         read_vshards: outcome.read_vshards,
         write_set: Vec::new(),
+        read_surrogates: None,
     })
 }
 
@@ -278,6 +279,7 @@ pub(crate) async fn broadcast_count_to_all_cores_until(
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     })
 }
 

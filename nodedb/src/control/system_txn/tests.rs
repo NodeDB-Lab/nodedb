@@ -114,6 +114,7 @@ async fn answer_all(state: Arc<SharedState>, mut side: CoreChannelDataSide, stop
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             };
             side.response_tx
                 .try_push(BridgeResponse { inner: response })

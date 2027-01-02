@@ -52,6 +52,7 @@ impl NodeDbPgHandler {
                     plan,
                     read_vshards: &resp.read_vshards,
                     found: resp.status == Status::Ok,
+                    read_surrogates: resp.read_surrogates.as_deref(),
                     distributed_reads,
                 },
             )

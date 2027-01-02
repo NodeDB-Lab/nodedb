@@ -131,6 +131,7 @@ async fn commit_of_an_aborted_block_rolls_it_back() {
                         stage_vote: None,
                         read_vshards: crate::types::ReadShards::new(),
                         write_set: Vec::new(),
+                        read_surrogates: None,
                     }),
                     other => Err(crate::Error::Internal {
                         detail: format!("unexpected plan dispatched on aborted commit: {other:?}"),

@@ -34,12 +34,14 @@ pub fn optimize(plan: SqlPlan, catalog: &dyn SqlCatalog) -> crate::Result<SqlPla
             ref engine,
             ref filters,
             ref projection,
+            ref sort_keys,
             ref limit,
             offset,
+            distinct,
             ref window_functions,
             ref temporal,
             ..
-        } if filters.len() == 1
+        } if !filters.is_empty()
             && !temporal.is_temporal()
             && offset == 0
             && *limit != Some(0)
@@ -56,7 +58,9 @@ pub fn optimize(plan: SqlPlan, catalog: &dyn SqlCatalog) -> crate::Result<SqlPla
                 return Ok(plan);
             }
             let pk = info.and_then(|info| info.primary_key);
-            if let Some((key_col, key_val)) = extract_pk_equality(&filters[0], pk.as_deref()) {
+            if filters.len() == 1
+                && let Some((key_col, key_val)) = extract_pk_equality(&filters[0], pk.as_deref())
+            {
                 return Ok(SqlPlan::PointGet {
                     collection: collection.clone(),
                     alias: alias.clone(),
@@ -65,6 +69,105 @@ pub fn optimize(plan: SqlPlan, catalog: &dyn SqlCatalog) -> crate::Result<SqlPla
                     key_value: key_val,
                     projection: projection.iter().cloned().map(to_cp_computed).collect(),
                 });
+            }
+            if sort_keys.is_empty()
+                && !distinct
+                && let Some((key_col, key_val, residual)) =
+                    extract_pk_equality_with_residual(filters, pk.as_deref())
+            {
+                let point = SqlPlan::PointGet {
+                    collection: collection.clone(),
+                    alias: alias.clone(),
+                    engine: *engine,
+                    key_column: key_col,
+                    key_value: key_val,
+                    projection: Vec::new(),
+                };
+                return Ok(SqlPlan::Subquery {
+                    input: Box::new(point),
+                    filters: residual,
+                    projection: projection.clone(),
+                    window_functions: Vec::new(),
+                    sort_keys: Vec::new(),
+                    offset: 0,
+                    distinct: false,
+                    limit: *limit,
+                });
+            }
+            if sort_keys.is_empty()
+                && !distinct
+                && let Some((key_col, values, residual)) =
+                    extract_multi_key_pk_with_residual(filters, pk.as_deref())
+            {
+                const MAX_MULTI_POINT_GET_KEYS: usize = 256;
+                if values.is_empty() {
+                    return Ok(SqlPlan::Subquery {
+                        input: Box::new(SqlPlan::Union {
+                            inputs: Vec::new(),
+                            distinct: false,
+                        }),
+                        filters: Vec::new(),
+                        projection: projection.clone(),
+                        window_functions: Vec::new(),
+                        sort_keys: Vec::new(),
+                        offset: 0,
+                        distinct: false,
+                        limit: Some(0),
+                    });
+                }
+                if values.len() == 1 {
+                    let point = SqlPlan::PointGet {
+                        collection: collection.clone(),
+                        alias: alias.clone(),
+                        engine: *engine,
+                        key_column: key_col,
+                        key_value: values[0].clone(),
+                        projection: if residual.is_empty() {
+                            projection.iter().cloned().map(to_cp_computed).collect()
+                        } else {
+                            Vec::new()
+                        },
+                    };
+                    if residual.is_empty() {
+                        return Ok(point);
+                    }
+                    return Ok(SqlPlan::Subquery {
+                        input: Box::new(point),
+                        filters: residual,
+                        projection: projection.clone(),
+                        window_functions: Vec::new(),
+                        sort_keys: Vec::new(),
+                        offset: 0,
+                        distinct: false,
+                        limit: *limit,
+                    });
+                }
+                if values.len() <= MAX_MULTI_POINT_GET_KEYS {
+                    let inputs = values
+                        .into_iter()
+                        .map(|key_value| SqlPlan::PointGet {
+                            collection: collection.clone(),
+                            alias: alias.clone(),
+                            engine: *engine,
+                            key_column: key_col.clone(),
+                            key_value,
+                            projection: Vec::new(),
+                        })
+                        .collect();
+                    return Ok(SqlPlan::Subquery {
+                        input: Box::new(SqlPlan::Union {
+                            inputs,
+                            distinct: false,
+                        }),
+                        filters: residual,
+                        projection: projection.clone(),
+                        window_functions: Vec::new(),
+                        sort_keys: Vec::new(),
+                        offset: 0,
+                        distinct: false,
+                        limit: *limit,
+                    });
+                }
             }
             Ok(plan)
         }
@@ -119,6 +222,128 @@ fn extract_pk_equality(filter: &Filter, pk: Option<&str>) -> Option<(String, Sql
         return None;
     }
     key_column_named(column, pk).map(|key| (key, value.clone()))
+}
+
+/// Extract a primary-key equality from a conjunction (`id = $1 AND (x = $2)`)
+/// and return the remaining filters as residuals so `PointGet` runs beneath a
+/// residual filter instead of falling back to a full scan (`#797`).
+fn extract_pk_equality_with_residual(
+    filters: &[Filter],
+    pk: Option<&str>,
+) -> Option<(String, SqlValue, Vec<Filter>)> {
+    for (idx, filter) in filters.iter().enumerate() {
+        if let Some((col, val)) = extract_pk_equality(filter, pk) {
+            let mut residual = filters.to_vec();
+            residual.remove(idx);
+            if !residual.is_empty() {
+                return Some((col, val, residual));
+            }
+            return None;
+        }
+        if let FilterExpr::Expr(expr) = &filter.expr {
+            let mut conjuncts = Vec::new();
+            flatten_and_expr(expr, &mut conjuncts);
+            if conjuncts.len() < 2 {
+                continue;
+            }
+            for (c_idx, conjunct) in conjuncts.iter().enumerate() {
+                let candidate = Filter {
+                    expr: FilterExpr::Expr(conjunct.clone()),
+                };
+                if let Some((col, val)) = extract_pk_equality(&candidate, pk) {
+                    let mut residual = filters.to_vec();
+                    let rest: Vec<SqlExpr> = conjuncts
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j != c_idx)
+                        .map(|(_, e)| e.clone())
+                        .collect();
+                    if let Some(rebuilt) = rebuild_and_expr(rest) {
+                        residual[idx] = Filter {
+                            expr: FilterExpr::Expr(rebuilt),
+                        };
+                    } else {
+                        residual.remove(idx);
+                    }
+                    return Some((col, val, residual));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn flatten_and_expr(expr: &SqlExpr, out: &mut Vec<SqlExpr>) {
+    match expr {
+        SqlExpr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            flatten_and_expr(left, out);
+            flatten_and_expr(right, out);
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+fn rebuild_and_expr(mut conjuncts: Vec<SqlExpr>) -> Option<SqlExpr> {
+    let last = conjuncts.pop()?;
+    Some(
+        conjuncts
+            .into_iter()
+            .rfold(last, |acc, next| SqlExpr::BinaryOp {
+                left: Box::new(next),
+                op: BinaryOp::And,
+                right: Box::new(acc),
+            }),
+    )
+}
+
+/// Extract a multi-key PK equality (`id IN (...)`, `id = ANY(...)`,
+/// `id = v1 OR id = v2`) with any sibling conjuncts preserved as residuals.
+fn extract_multi_key_pk_with_residual(
+    filters: &[Filter],
+    pk: Option<&str>,
+) -> Option<(String, Vec<SqlValue>, Vec<Filter>)> {
+    for (idx, filter) in filters.iter().enumerate() {
+        if let Some(mk) = crate::engine_rules::extract_multi_key_equality(&filter.expr)
+            && let Some(key_col) = key_column_named(&mk.field, pk)
+        {
+            let mut residual = filters.to_vec();
+            residual.remove(idx);
+            return Some((key_col, mk.values, residual));
+        }
+        if let FilterExpr::Expr(expr) = &filter.expr {
+            let mut conjuncts = Vec::new();
+            flatten_and_expr(expr, &mut conjuncts);
+            if conjuncts.len() < 2 {
+                continue;
+            }
+            for (c_idx, conjunct) in conjuncts.iter().enumerate() {
+                if let Some(mk) = crate::engine_rules::extract_from_expr(conjunct)
+                    && let Some(key_col) = key_column_named(&mk.field, pk)
+                {
+                    let mut residual = filters.to_vec();
+                    let rest: Vec<SqlExpr> = conjuncts
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j != c_idx)
+                        .map(|(_, e)| e.clone())
+                        .collect();
+                    if let Some(rebuilt) = rebuild_and_expr(rest) {
+                        residual[idx] = Filter {
+                            expr: FilterExpr::Expr(rebuilt),
+                        };
+                    } else {
+                        residual.remove(idx);
+                    }
+                    return Some((key_col, mk.values, residual));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The key column `column` names, spelled as the catalog declares it, or

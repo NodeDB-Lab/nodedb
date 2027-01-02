@@ -58,6 +58,7 @@ pub struct DocumentIndexLookupVisitArgs<'a> {
     pub engine: EngineType,
     pub field: &'a str,
     pub value: &'a SqlValue,
+    pub values: &'a [SqlValue],
     pub also: &'a [IndexProbe],
     pub filters: &'a [Filter],
     pub projection: &'a [Projection],

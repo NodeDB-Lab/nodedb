@@ -245,6 +245,7 @@ pub(crate) async fn run_statement_loop(
                     plan: &plan,
                     read_vshards: &task_response.read_vshards,
                     found: task_response.status == Status::Ok,
+                    read_surrogates: task_response.read_surrogates.as_deref(),
                     distributed_reads: &distributed_reads,
                 },
             )

@@ -158,6 +158,7 @@ async fn reload_isolates_failing_tree_source_and_preserves_healthy_trees() {
                             stage_vote: None,
                             read_vshards: crate::types::ReadShards::new(),
                             write_set: Vec::new(),
+                            read_surrogates: None,
                         }
                     }
                     PhysicalPlan::Document(DocumentOp::Scan { collection, .. })
@@ -174,6 +175,7 @@ async fn reload_isolates_failing_tree_source_and_preserves_healthy_trees() {
                             stage_vote: None,
                             read_vshards: crate::types::ReadShards::new(),
                             write_set: Vec::new(),
+                            read_surrogates: None,
                         }
                     }
                     PhysicalPlan::Document(DocumentOp::Scan { collection, .. })
@@ -192,6 +194,7 @@ async fn reload_isolates_failing_tree_source_and_preserves_healthy_trees() {
                             stage_vote: None,
                             read_vshards: crate::types::ReadShards::new(),
                             write_set: Vec::new(),
+                            read_surrogates: None,
                         }
                     }
                     _ => Response {
@@ -205,6 +208,7 @@ async fn reload_isolates_failing_tree_source_and_preserves_healthy_trees() {
                         stage_vote: None,
                         read_vshards: crate::types::ReadShards::new(),
                         write_set: Vec::new(),
+                        read_surrogates: None,
                     },
                 };
                 side.response_tx

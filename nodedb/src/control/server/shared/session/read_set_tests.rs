@@ -84,6 +84,7 @@ async fn point_read_records_point_key() {
             plan: &kv_get("c", b"k1"),
             read_vshards: &observed("c"),
             found: true,
+            read_surrogates: None,
         },
     )
     .await;
@@ -117,6 +118,7 @@ async fn predicate_read_records_predicate_key() {
             plan: &kv_batch_get("c"),
             read_vshards: &observed("c"),
             found: true,
+            read_surrogates: None,
         },
     )
     .await;
@@ -148,6 +150,7 @@ async fn an_absence_read_records_a_predicate_on_the_name() {
             plan: &plan,
             read_vshards: &observed("gone"),
             found: false,
+            read_surrogates: None,
         },
     )
     .await;
@@ -176,6 +179,7 @@ async fn a_read_records_every_vshard_it_reported() {
             plan: &kv_batch_get("c"),
             read_vshards: &versions,
             found: true,
+            read_surrogates: None,
         },
     )
     .await;
@@ -199,6 +203,7 @@ async fn a_read_with_no_reported_vshard_records_its_collection() {
             plan: &kv_get("c", b"k1"),
             read_vshards: &ReadShards::new(),
             found: false,
+            read_surrogates: None,
         },
     )
     .await;
@@ -270,6 +275,7 @@ async fn absent_key_point_read_is_recorded() {
             plan: &kv_get("c", b"missing"),
             read_vshards: &observed("c"),
             found: false,
+            read_surrogates: None,
         },
     )
     .await;
@@ -311,6 +317,7 @@ async fn document_point_read_hit_records_precise_surrogate() {
             plan: &doc_point_get("docs", 42),
             read_vshards: &observed("docs"),
             found: true,
+            read_surrogates: None,
         },
     )
     .await;
@@ -340,6 +347,7 @@ async fn absent_document_point_read_records_predicate() {
             plan: &doc_point_get("docs", 999),
             read_vshards: &observed("docs"),
             found: false,
+            read_surrogates: None,
         },
     )
     .await;
@@ -364,6 +372,7 @@ async fn autocommit_reads_are_not_recorded() {
             plan: &kv_get("c", b"k1"),
             read_vshards: &observed("c"),
             found: true,
+            read_surrogates: None,
         },
     )
     .await;
@@ -388,6 +397,7 @@ async fn a_read_of_no_collection_records_one_homed_entry_per_vshard() {
             plan: &plan,
             read_vshards: &versions,
             found: true,
+            read_surrogates: None,
         },
     )
     .await;
@@ -442,6 +452,7 @@ async fn a_read_records_the_reads_nested_in_it() {
             plan: &prefiltered_search(),
             read_vshards: &observed("memo"),
             found: true,
+            read_surrogates: None,
         },
     )
     .await;
@@ -467,6 +478,7 @@ async fn nested_recording_skips_the_root_read() {
             plan: &prefiltered_search(),
             read_vshards: &observed("memo"),
             found: true,
+            read_surrogates: None,
         },
     );
     let rs = sessions.take_read_set(a);
@@ -489,6 +501,7 @@ async fn autocommit_nested_reads_are_not_recorded() {
             plan: &prefiltered_search(),
             read_vshards: &observed("memo"),
             found: true,
+            read_surrogates: None,
         },
     )
     .await;
@@ -500,6 +513,7 @@ async fn autocommit_nested_reads_are_not_recorded() {
             plan: &prefiltered_search(),
             read_vshards: &observed("memo"),
             found: true,
+            read_surrogates: None,
         },
     );
     assert!(sessions.take_read_set(a).is_empty());
@@ -531,6 +545,7 @@ fn indexed_fetch(collection: &str, path: &str, value: &str) -> PhysicalPlan {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, collection),
         path: path.to_string(),
         value: value.to_string(),
+        values: Vec::new(),
         also: Vec::new(),
         filters: Vec::new(),
         rls_filters: Vec::new(),
@@ -581,4 +596,89 @@ fn range_scan_records_predicate() {
     // prevent write skew on unindexed columns (#758).
     let plan = range_scan("users", "$.age", Some(b"18"), Some(b"65"));
     assert_eq!(read_key_of(&plan, true), ReadKey::Predicate);
+}
+
+#[test]
+fn indexed_read_keys_narrows_with_surrogates_and_bounds_at_cap() {
+    use crate::bridge::envelope::MAX_TRACKED_INDEX_POINTS;
+    use crate::control::server::shared::plan_util::indexed_read_keys;
+
+    let plan = indexed_fetch("users", "$.grp", "g1");
+    assert_eq!(indexed_read_keys(&plan, None), None);
+
+    // Empty candidate list still emits IndexEq so disjoint empty reads stay concurrent.
+    assert_eq!(
+        indexed_read_keys(&plan, Some(&[])),
+        Some(vec![ReadKey::IndexEq {
+            field: "$.grp".into(),
+            value: "g1".into(),
+        }])
+    );
+
+    // Bounded candidates emit IndexEq + one Point per candidate surrogate.
+    assert_eq!(
+        indexed_read_keys(&plan, Some(&[10, 20])),
+        Some(vec![
+            ReadKey::IndexEq {
+                field: "$.grp".into(),
+                value: "g1".into(),
+            },
+            ReadKey::Point {
+                repr: ReadPoint::Surrogate(10),
+            },
+            ReadKey::Point {
+                repr: ReadPoint::Surrogate(20),
+            },
+        ])
+    );
+
+    // Over-cap degrades cleanly to None (caller keeps ReadKey::Predicate).
+    let over: Vec<u32> = (0..=(MAX_TRACKED_INDEX_POINTS as u32)).collect();
+    assert_eq!(indexed_read_keys(&plan, Some(&over)), None);
+
+    let rplan = range_scan("users", "$.age", Some(b"18"), Some(b"65"));
+    assert_eq!(
+        indexed_read_keys(&rplan, Some(&[7])),
+        Some(vec![
+            ReadKey::IndexRange {
+                field: "$.age".into(),
+                lo: Some("18".into()),
+                hi: Some("65".into()),
+            },
+            ReadKey::Point {
+                repr: ReadPoint::Surrogate(7),
+            },
+        ])
+    );
+
+    // Multi-key IndexedFetch emits one IndexEq per distinct value + Points.
+    let mut multi_plan = indexed_fetch("users", "$.grp", "g1");
+    if let PhysicalPlan::Document(DocumentOp::IndexedFetch { values, .. }) = &mut multi_plan {
+        *values = vec!["g1".into(), "g2".into()];
+    }
+    assert_eq!(
+        indexed_read_keys(&multi_plan, Some(&[11, 22])),
+        Some(vec![
+            ReadKey::IndexEq {
+                field: "$.grp".into(),
+                value: "g1".into(),
+            },
+            ReadKey::IndexEq {
+                field: "$.grp".into(),
+                value: "g2".into(),
+            },
+            ReadKey::Point {
+                repr: ReadPoint::Surrogate(11),
+            },
+            ReadKey::Point {
+                repr: ReadPoint::Surrogate(22),
+            },
+        ])
+    );
+    if let PhysicalPlan::Document(DocumentOp::IndexedFetch { values, .. }) = &mut multi_plan {
+        *values = (0..=(MAX_TRACKED_INDEX_POINTS))
+            .map(|i| format!("g{i}"))
+            .collect();
+    }
+    assert_eq!(indexed_read_keys(&multi_plan, Some(&[])), None);
 }

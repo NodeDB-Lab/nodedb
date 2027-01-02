@@ -23,6 +23,7 @@ fn partial(n: usize) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 
@@ -38,6 +39,7 @@ fn final_frame(n: usize) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 
@@ -53,6 +55,7 @@ fn raw_partial(bytes: usize) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 
@@ -68,6 +71,7 @@ fn error_frame(code: ErrorCode) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 

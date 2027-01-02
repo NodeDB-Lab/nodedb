@@ -26,6 +26,9 @@ pub struct DocumentIndexLookupPlan {
     pub field: String,
     /// Equality value from the WHERE clause.
     pub value: SqlValue,
+    /// Additional/full distinct non-NULL values for multi-key `IN`, `= ANY`,
+    /// or same-column `OR` lookups (`#797`). Empty for single-key lookups.
+    pub values: Vec<SqlValue>,
     /// Further indexed equalities of the WHERE. The executor keeps the ids
     /// every index holds. Each also stays in `filters`.
     pub also: Vec<IndexProbe>,

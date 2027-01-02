@@ -11,4 +11,4 @@ mod read_key;
 
 pub(crate) use collection::{extract_collection, metered_collections};
 pub(crate) use engine::plan_engine;
-pub(crate) use read_key::read_key_of;
+pub(crate) use read_key::{indexed_read_keys, read_key_of};

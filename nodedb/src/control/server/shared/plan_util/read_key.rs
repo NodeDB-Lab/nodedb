@@ -37,6 +37,95 @@ pub(crate) fn read_key_of(plan: &PhysicalPlan, found: bool) -> ReadKey {
     }
 }
 
+/// Narrow a document secondary-index read to `[IndexEq/IndexRange, Point(s)...]`
+/// when the Data Plane returned the bounded candidate surrogate list (`#801`).
+///
+/// Returns `None` when `read_surrogates` is `None` (exceeded the tracking cap
+/// or unavailable), leaving callers on the conservative `ReadKey::Predicate`.
+/// An empty candidate slice `Some(&[])` still emits `IndexEq`/`IndexRange` so
+/// disjoint empty reads stay concurrent.
+pub(crate) fn indexed_read_keys(
+    plan: &PhysicalPlan,
+    read_surrogates: Option<&[u32]>,
+) -> Option<Vec<ReadKey>> {
+    let surrogates = read_surrogates?;
+    if surrogates.len() > crate::bridge::envelope::MAX_TRACKED_INDEX_POINTS {
+        return None;
+    }
+    let PhysicalPlan::Document(op) = plan else {
+        return None;
+    };
+    match op {
+        DocumentOp::IndexedFetch {
+            path,
+            value,
+            values,
+            ..
+        } => {
+            let mut keys = Vec::with_capacity(values.len().max(1) + surrogates.len());
+            if values.is_empty() {
+                keys.push(ReadKey::IndexEq {
+                    field: path.clone(),
+                    value: value.clone(),
+                });
+            } else {
+                if values.len() > crate::bridge::envelope::MAX_TRACKED_INDEX_POINTS {
+                    return None;
+                }
+                for v in values {
+                    keys.push(ReadKey::IndexEq {
+                        field: path.clone(),
+                        value: v.clone(),
+                    });
+                }
+            }
+            for &surrogate in surrogates {
+                keys.push(ReadKey::Point {
+                    repr: ReadPoint::Surrogate(surrogate),
+                });
+            }
+            Some(keys)
+        }
+        DocumentOp::IndexLookup { path, value, .. } => {
+            let mut keys = Vec::with_capacity(1 + surrogates.len());
+            keys.push(ReadKey::IndexEq {
+                field: path.clone(),
+                value: value.clone(),
+            });
+            for &surrogate in surrogates {
+                keys.push(ReadKey::Point {
+                    repr: ReadPoint::Surrogate(surrogate),
+                });
+            }
+            Some(keys)
+        }
+        DocumentOp::RangeScan {
+            field,
+            lower,
+            upper,
+            ..
+        } if lower.is_some() || upper.is_some() => {
+            let mut keys = Vec::with_capacity(1 + surrogates.len());
+            keys.push(ReadKey::IndexRange {
+                field: field.clone(),
+                lo: lower
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned()),
+                hi: upper
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned()),
+            });
+            for &surrogate in surrogates {
+                keys.push(ReadKey::Point {
+                    repr: ReadPoint::Surrogate(surrogate),
+                });
+            }
+            Some(keys)
+        }
+        _ => None,
+    }
+}
+
 fn document_read_key(op: &DocumentOp, found: bool) -> ReadKey {
     match op {
         DocumentOp::PointGet { surrogate, .. } | DocumentOp::PointUpdate { surrogate, .. } => {

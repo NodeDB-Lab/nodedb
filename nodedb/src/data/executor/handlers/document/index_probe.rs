@@ -22,6 +22,9 @@ pub(super) struct IndexProbes<'a> {
     /// The first equality.
     pub path: &'a str,
     pub value: &'a str,
+    /// Multi-key lookup values (`IN` / `= ANY` / same-column `OR`).
+    /// Empty for single-key lookups.
+    pub values: &'a [String],
     /// Further equalities.
     pub also: &'a [IndexProbe],
     /// The system-time ordinal the read sees. `None` reads the current state.
@@ -83,14 +86,34 @@ impl CoreLoop {
                 &probe.path,
             )?;
         }
-        let mut ids = self.sparse.versioned_index_lookup_as_of(
-            probes.database_id,
-            probes.tid,
-            probes.collection,
-            probes.path,
-            probes.value,
-            probes.as_of,
-        )?;
+        let mut ids = if probes.values.is_empty() {
+            self.sparse.versioned_index_lookup_as_of(
+                probes.database_id,
+                probes.tid,
+                probes.collection,
+                probes.path,
+                probes.value,
+                probes.as_of,
+            )?
+        } else {
+            let mut seen = HashSet::new();
+            let mut union = Vec::new();
+            for value in probes.values {
+                for id in self.sparse.versioned_index_lookup_as_of(
+                    probes.database_id,
+                    probes.tid,
+                    probes.collection,
+                    probes.path,
+                    value,
+                    probes.as_of,
+                )? {
+                    if seen.insert(id) {
+                        union.push(id);
+                    }
+                }
+            }
+            union
+        };
         for probe in probes.also {
             if ids.is_empty() {
                 break;

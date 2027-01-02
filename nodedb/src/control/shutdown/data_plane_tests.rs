@@ -76,6 +76,7 @@ fn ok_response(id: u64) -> Response {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }
 

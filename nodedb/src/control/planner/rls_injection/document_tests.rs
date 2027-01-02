@@ -456,6 +456,7 @@ fn indexed_fetch(collection: &str) -> PhysicalPlan {
         ),
         path: "$.email".into(),
         value: "a@b.c".into(),
+        values: Vec::new(),
         also: Vec::new(),
         filters: Vec::new(),
         rls_filters: Vec::new(),

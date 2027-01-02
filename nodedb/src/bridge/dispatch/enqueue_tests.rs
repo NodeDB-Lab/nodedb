@@ -107,6 +107,7 @@ fn two_active_tenants_split_the_capacity_and_an_idle_one_returns_its_share() {
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             },
         })
         .expect("response ring has room");
@@ -254,6 +255,7 @@ fn dispatch_to_core_tracks_request_lifecycle() {
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             },
         })
         .unwrap();

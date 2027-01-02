@@ -9,6 +9,7 @@ pub mod apply_balance_delta;
 pub mod history_charge;
 pub mod index_backfill_versions;
 pub mod index_fetch;
+mod index_fetch_lookup;
 mod index_fetch_narrow;
 mod index_maintained_set;
 pub mod index_maintenance;

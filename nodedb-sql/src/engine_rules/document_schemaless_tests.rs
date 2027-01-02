@@ -21,6 +21,7 @@ fn aggregate_params(bitemporal: bool, temporal: TemporalScope) -> AggregateParam
         bitemporal,
         temporal,
         time_key: None,
+        indexes: Vec::new(),
     }
 }
 

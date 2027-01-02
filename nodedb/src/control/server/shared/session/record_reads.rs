@@ -35,6 +35,7 @@ pub struct ResponseReads<'a> {
     pub plan: &'a PhysicalPlan,
     pub read_vshards: &'a ReadShards,
     pub found: bool,
+    pub read_surrogates: Option<&'a [u32]>,
     pub distributed_reads: &'a [DistributedReadCapture],
 }
 
@@ -64,6 +65,7 @@ pub async fn record_reads_for_response(
                     plan: &cap.scan_plan,
                     read_vshards: &cap.read_vshards,
                     found: false,
+                    read_surrogates: None,
                 },
             )
             .await;
@@ -76,6 +78,7 @@ pub async fn record_reads_for_response(
                 plan: reads.plan,
                 read_vshards: reads.read_vshards,
                 found: false,
+                read_surrogates: None,
             },
         );
     } else {
@@ -88,6 +91,7 @@ pub async fn record_reads_for_response(
                 plan: reads.plan,
                 read_vshards: reads.read_vshards,
                 found: reads.found,
+                read_surrogates: reads.read_surrogates,
             },
         )
         .await;

@@ -26,6 +26,7 @@ fn response_roundtrip() {
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             },
         })
         .unwrap();
@@ -57,6 +58,7 @@ async fn final_response_fires_capacity_freed() {
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             },
         })
         .unwrap();
@@ -186,6 +188,7 @@ fn dead_core_does_not_affect_live_core() {
                 stage_vote: None,
                 read_vshards: crate::types::ReadShards::new(),
                 write_set: Vec::new(),
+                read_surrogates: None,
             },
         })
         .unwrap();
@@ -281,6 +284,7 @@ fn ok_response(request_id: u64) -> BridgeResponse {
             stage_vote: None,
             read_vshards: crate::types::ReadShards::new(),
             write_set: Vec::new(),
+            read_surrogates: None,
         },
     }
 }

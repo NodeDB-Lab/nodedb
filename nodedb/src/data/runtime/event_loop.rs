@@ -233,6 +233,7 @@ fn reject_degraded(core: &mut CoreLoop, core_id: usize, task: &ExecutionTask) {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     };
     if let Err(e) = core
         .response_tx

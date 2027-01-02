@@ -13,6 +13,7 @@ fn response_ok() {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     };
     assert_eq!(resp.status, Status::Ok);
     assert_eq!(resp.watermark_lsn, Lsn::new(42));
@@ -32,6 +33,7 @@ fn response_error() {
         stage_vote: None,
         read_vshards: crate::types::ReadShards::new(),
         write_set: Vec::new(),
+        read_surrogates: None,
     };
     assert_eq!(
         resp.error_code.as_deref(),

@@ -49,5 +49,6 @@ pub(super) fn outcome_to_response(
         stage_vote: None,
         read_vshards,
         write_set: Vec::new(),
+        read_surrogates: None,
     }
 }

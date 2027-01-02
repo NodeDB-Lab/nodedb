@@ -208,7 +208,19 @@ pub struct Response {
     /// *after* the Data Plane applied them (see [`WriteSetEntry`]). Empty for
     /// a response whose pre-dispatch WAL record carries its whole effect.
     pub write_set: Vec<WriteSetEntry>,
+
+    /// Candidate row surrogates observed by a secondary-index read inside an
+    /// active transaction (`task.request.txn_id.is_some()`), captured before
+    /// residual filtering (`#801`). `Some(vec)` (including `Some(vec![])` for
+    /// 0 matches) allows narrowing commit validation to `IndexEq`/`IndexRange`
+    /// plus the returned `Point` surrogates. `None` degrades to
+    /// `ReadKey::Predicate`.
+    pub read_surrogates: Option<Vec<u32>>,
 }
+
+/// Maximum number of candidate surrogates tracked per secondary-index read
+/// before degrading to collection-scoped `ReadKey::Predicate` (`#801`).
+pub const MAX_TRACKED_INDEX_POINTS: usize = 256;
 
 #[cfg(test)]
 #[path = "response_tests.rs"]

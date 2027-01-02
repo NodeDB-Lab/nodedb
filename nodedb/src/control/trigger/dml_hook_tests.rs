@@ -227,6 +227,7 @@ async fn fetch_old_row_enforces_fenced_permission_tree_on_point_get() {
                     error_code: None,
                     stage_vote: None,
                     write_set: Vec::new(),
+                    read_surrogates: None,
                 });
                 return (plan, ds);
             }
@@ -338,6 +339,7 @@ async fn fetch_old_row_propagates_error_status_instead_of_empty_row() {
                     error_code: Some(crate::bridge::envelope::ErrorCode::DeadlineExceeded.into()),
                     stage_vote: None,
                     write_set: Vec::new(),
+                    read_surrogates: None,
                 });
                 return;
             }

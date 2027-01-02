@@ -238,6 +238,7 @@ async fn respond_ok_once(mut side: CoreChannelDataSide, state: Arc<SharedState>)
                         stage_vote: None,
                         read_vshards: crate::types::ReadShards::new(),
                         write_set: Vec::new(),
+                        read_surrogates: None,
                     },
                 })
                 .expect("fake data-plane response queue has capacity");

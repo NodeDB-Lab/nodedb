@@ -35,6 +35,7 @@ fn indexed_fetch(collection: &str, path: &str, value: &str) -> PhysicalPlan {
         collection: qualified(collection),
         path: path.to_owned(),
         value: value.to_owned(),
+        values: Vec::new(),
         also: Vec::new(),
         filters: Vec::new(),
         rls_filters: Vec::new(),
@@ -104,6 +105,7 @@ fn tree<'a>(plan: &'a PhysicalPlan, read_vshards: &'a ReadShards) -> ReadTree<'a
         plan,
         read_vshards,
         found: true,
+        read_surrogates: None,
         database_id: DatabaseId::DEFAULT,
         tenant_id: TENANT,
     }
