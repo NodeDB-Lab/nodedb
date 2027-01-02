@@ -98,3 +98,82 @@ fn a_carried_surrogate_binds() {
         Some(Surrogate::new(7))
     );
 }
+
+/// Existing-row `ResolvedWrite` updates (`precondition: Some(_)`) and deletes
+/// must never bind `document_id` (such as a hex `StorageKey`) as a second
+/// primary key in the surrogate catalog (#792).
+#[test]
+fn resolved_write_existing_row_does_not_bind_new_key() {
+    use nodedb_physical::physical_plan::{DocumentOp, DocumentResolvedMutation, PhysicalPlan};
+
+    let assigner = test_assigner();
+    let coll = CollectionKey::from_bare(DatabaseId::DEFAULT, "c1");
+    let mut insert = PhysicalPlan::Document(DocumentOp::ResolvedWrite {
+        mutations: vec![DocumentResolvedMutation::Put {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c1"),
+            document_id: "daily".into(),
+            surrogate: Surrogate::new(1),
+            pk_bytes: b"daily".to_vec(),
+            value: Vec::new(),
+            precondition: None,
+            precondition_valid_time: None,
+            resolved_sum_targets: Vec::new(),
+            valid_time: Default::default(),
+        }],
+        response_payload: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+    });
+    bind_plan_identities(&assigner, DatabaseId::DEFAULT, TENANT, &mut insert).expect("insert bind");
+    assert_eq!(
+        assigner
+            .lookup_bound(coll, TENANT, b"daily")
+            .expect("lookup"),
+        Some(Surrogate::new(1))
+    );
+
+    let mut update_and_delete = PhysicalPlan::Document(DocumentOp::ResolvedWrite {
+        mutations: vec![
+            DocumentResolvedMutation::Put {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c1"),
+                document_id: "00000001".into(),
+                surrogate: Surrogate::new(1),
+                pk_bytes: b"00000001".to_vec(),
+                value: Vec::new(),
+                precondition: Some(vec![1]),
+                precondition_valid_time: None,
+                resolved_sum_targets: Vec::new(),
+                valid_time: Default::default(),
+            },
+            DocumentResolvedMutation::Delete {
+                collection: QualifiedCollection::new(DatabaseId::DEFAULT, "c1"),
+                document_id: "00000001".into(),
+                surrogate: Surrogate::new(1),
+                pk_bytes: b"00000001".to_vec(),
+                precondition: Some(vec![1]),
+                precondition_valid_time: None,
+                resolved_sum_targets: Vec::new(),
+            },
+        ],
+        response_payload: Vec::new(),
+        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+    });
+    bind_plan_identities(
+        &assigner,
+        DatabaseId::DEFAULT,
+        TENANT,
+        &mut update_and_delete,
+    )
+    .expect("update/delete bind");
+    assert_eq!(
+        assigner
+            .lookup_bound(coll, TENANT, b"00000001")
+            .expect("lookup hex"),
+        None
+    );
+    assert_eq!(
+        assigner
+            .lookup_bound(coll, TENANT, b"daily")
+            .expect("lookup"),
+        Some(Surrogate::new(1))
+    );
+}
