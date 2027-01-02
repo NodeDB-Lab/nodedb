@@ -453,15 +453,26 @@ async fn raft_ready_progress(
     stall_timeout: Duration,
     poll_interval: Duration,
 ) -> crate::Result<()> {
-    let applied_index = || {
+    let metadata_applied = || {
         shared
             .metadata_cache
             .read()
             .map(|c| c.applied_index)
             .unwrap_or_else(|p| p.into_inner().applied_index)
     };
-    let mut clock = StallClock::<1>::new(stall_timeout, Instant::now());
-    clock.observe(Instant::now(), [(0, [applied_index()])]);
+    let sequencer_applied = || {
+        let seq_gid = nodedb_cluster::calvin::SEQUENCER_GROUP_ID;
+        let watcher = shared.applied_index_watcher(seq_gid).current();
+        let raft_last = shared
+            .raft_group_status(seq_gid)
+            .map_or(0, |s| s.last_applied);
+        watcher.max(raft_last)
+    };
+    let mut clock = StallClock::<2>::new(stall_timeout, Instant::now());
+    clock.observe(
+        Instant::now(),
+        [(0, [metadata_applied(), sequencer_applied()])],
+    );
 
     loop {
         match tokio::time::timeout(poll_interval, ready_rx.wait_for(|v| *v)).await {
@@ -471,16 +482,19 @@ async fn raft_ready_progress(
                     detail: "raft readiness watch dropped before signalling ready".into(),
                 });
             }
-            // Not ready yet. Replay that is still advancing is healthy.
+            // Not ready yet. Replay that is still advancing on either the
+            // metadata or sequencer group is healthy (#803).
             Err(_) => {
-                let current = applied_index();
+                let current_meta = metadata_applied();
+                let current_seq = sequencer_applied();
                 let now = Instant::now();
-                clock.observe(now, [(0, [current])]);
+                clock.observe(now, [(0, [current_meta, current_seq])]);
                 if clock.stalled(now) {
                     return Err(crate::Error::Internal {
                         detail: format!(
                             "metadata group applied no entry for {stall_timeout:?} \
-                             (applied_index stuck at {current})"
+                             (applied_index stuck at {current_meta}, \
+                             sequencer applied_index stuck at {current_seq})"
                         ),
                     });
                 }

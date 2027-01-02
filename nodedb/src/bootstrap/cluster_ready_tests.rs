@@ -97,3 +97,36 @@ async fn the_bound_a_caller_passes_is_the_bound_the_failure_reports() {
         "the failure must name the caller's bound, not the shipped default: {err}"
     );
 }
+
+/// Active sequencer log replay counts as forward startup progress even while
+/// the metadata group's applied index waits (#803).
+#[tokio::test(flavor = "multi_thread")]
+async fn sequencer_replay_progress_prevents_metadata_stall_failure() {
+    let shared = test_shared_state();
+    let (sequencer, _gate) = StartupSequencer::new();
+    let raft_gate = sequencer.register_gate(StartupPhase::RaftMetadataReplay, "raft");
+    let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(false);
+
+    let watcher = shared.applied_index_watcher(nodedb_cluster::calvin::SEQUENCER_GROUP_ID);
+    let ticker = tokio::spawn(async move {
+        for index in 1..=20u64 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            watcher.bump(index);
+        }
+        let _ = ready_tx.send(true);
+    });
+
+    let result = wait_for_raft_ready(
+        &shared,
+        &mut ready_rx,
+        &raft_gate,
+        RaftReadyTimeout(Duration::from_millis(100)),
+        Duration::from_millis(10),
+    )
+    .await;
+    ticker.await.expect("sequencer progress ticker");
+    assert!(
+        result.is_ok(),
+        "advancing sequencer applied_index must keep startup alive: {result:?}"
+    );
+}
