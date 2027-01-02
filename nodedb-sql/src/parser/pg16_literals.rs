@@ -184,7 +184,9 @@ fn skip_double_quoted(bytes: &[u8], start: usize) -> usize {
     i
 }
 
-fn try_skip_dollar_quote(sql: &str, open: usize) -> Option<usize> {
+/// The end of the dollar-quoted string that opens at `open`, or the end of
+/// `sql` when it does not close. `None` when no such string opens there.
+pub(crate) fn try_skip_dollar_quote(sql: &str, open: usize) -> Option<usize> {
     let rest = &sql[open + 1..];
     let tag_len = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))

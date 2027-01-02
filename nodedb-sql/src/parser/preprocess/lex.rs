@@ -355,11 +355,53 @@ pub fn without_comments(sql: &str) -> String {
 }
 
 /// Like [`without_comments`], but returns [`UnterminatedBlockComment`] when a
-/// block comment (`/* ...`, nestable) reaches EOF without closing.
+/// block comment (`/* ...`, nestable) reaches EOF without closing. A
+/// dollar-quoted string keeps its text, comment marks included.
 pub fn without_comments_checked(sql: &str) -> Result<String, UnterminatedBlockComment> {
-    let segs = segments(sql);
     let mut out = String::with_capacity(sql.len());
-    for segment in segs {
+    let mut rest = sql;
+    while let Some((start, end)) = first_dollar_quoted(rest) {
+        push_without_comments(&rest[..start], &mut out)?;
+        out.push_str(&rest[start..end]);
+        rest = &rest[end..];
+    }
+    push_without_comments(rest, &mut out)?;
+    Ok(out)
+}
+
+/// The bytes of the first dollar-quoted string of `sql` that opens outside a
+/// literal, a quoted identifier and a comment.
+fn first_dollar_quoted(sql: &str) -> Option<(usize, usize)> {
+    if !sql.contains('$') {
+        return None;
+    }
+    let mut base = 0usize;
+    for segment in segments(sql) {
+        let (SqlSegment::Text(part)
+        | SqlSegment::SingleQuotedString(part)
+        | SqlSegment::QuotedIdent(part)
+        | SqlSegment::LineComment(part)
+        | SqlSegment::BlockComment(part)) = segment;
+        if matches!(segment, SqlSegment::Text(_)) {
+            for (at, _) in part.match_indices('$') {
+                // `a$b$` is one identifier.
+                let in_name = part[..at].ends_with(|c: char| c == '_' || c.is_alphanumeric());
+                let open = base + at;
+                if !in_name
+                    && let Some(end) =
+                        crate::parser::pg16_literals::try_skip_dollar_quote(sql, open)
+                {
+                    return Some((open, end));
+                }
+            }
+        }
+        base += part.len();
+    }
+    None
+}
+
+fn push_without_comments(sql: &str, out: &mut String) -> Result<(), UnterminatedBlockComment> {
+    for segment in segments(sql) {
         match segment {
             SqlSegment::Text(text)
             | SqlSegment::SingleQuotedString(text)
@@ -373,7 +415,7 @@ pub fn without_comments_checked(sql: &str) -> Result<String, UnterminatedBlockCo
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn block_comment_closed(text: &str) -> bool {
@@ -399,6 +441,20 @@ mod tests {
     use super::*;
 
     // ── segments ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_dollar_quoted_string_keeps_its_comment_marks() {
+        for (sql, text) in [
+            ("SELECT $$ /* $$", "SELECT $$ /* $$"),
+            ("SELECT $a$ -- x $$ $a$ -- c", "SELECT $a$ -- x $$ $a$  "),
+            ("/* $$ */ SELECT $$it's$$ /* c */", "  SELECT $$it's$$  "),
+            ("SELECT '$$' /* c */, '$$'", "SELECT '$$'  , '$$'"),
+            ("SELECT $1 /* c */, $2", "SELECT $1  , $2"),
+        ] {
+            assert_eq!(without_comments_checked(sql).as_deref(), Ok(text), "{sql}");
+        }
+        assert!(without_comments_checked("SELECT $$a$$ /* b").is_err());
+    }
 
     #[test]
     fn plain_text_is_single_segment() {
