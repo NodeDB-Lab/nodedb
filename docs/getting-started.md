@@ -81,7 +81,7 @@ ports:
 
 | Variable                  | Default    | Description                  |
 | ------------------------- | ---------- | ---------------------------- |
-| `NODEDB_MEMORY_LIMIT`     | 1 GiB      | e.g. `4GiB`                  |
+| `NODEDB_MEMORY_LIMIT`     | 75% of cgroup/host RAM (1 GiB fallback) | e.g. `4GiB`                  |
 | `NODEDB_DATA_PLANE_CORES` | CPUs - 1   | number of Data Plane threads |
 | `NODEDB_LOG_FORMAT`       | `text`     | `text` or `json`             |
 
@@ -255,7 +255,7 @@ port named — the server never comes up missing a protocol.
 | `ports.resp`       | `NODEDB_PORT_RESP`        | disabled                                              |
 | `ports.ilp`        | `NODEDB_PORT_ILP`         | disabled                                              |
 | `data_dir`         | `NODEDB_DATA_DIR`         | `~/.nodedb/data` (binary), `/var/lib/nodedb` (Docker) |
-| `memory_limit`     | `NODEDB_MEMORY_LIMIT`     | `1 GiB`                                               |
+| `memory_limit`     | `NODEDB_MEMORY_LIMIT`     | `75% of cgroup/host RAM (1 GiB fallback)`             |
 | `data_plane_cores` | `NODEDB_DATA_PLANE_CORES` | CPUs - 1                                              |
 | `max_connections`  | `NODEDB_MAX_CONNECTIONS`  | `4096`                                                |
 | `log_format`       | `NODEDB_LOG_FORMAT`       | `text`                                                |
