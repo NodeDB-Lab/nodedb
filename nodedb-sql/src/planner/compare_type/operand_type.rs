@@ -208,16 +208,13 @@ pub fn literal_type(value: &SqlValue) -> OperandType {
 
 /// The type of a declared column.
 ///
-/// A text primary key carries no comparison type: a row's identity is the
-/// text its key renders to, so a key compares with a number by that text.
 /// A JSON, vector or geometry column, and a column of no known type, carry
-/// none either: the runtime comparison decides them.
+/// no comparison type: the runtime comparison decides them.
 pub fn column_type(column: &ColumnInfo) -> OperandType {
     if crate::planner::declared_vector_coerce::declared_vector_dim(column).is_some() {
         return OperandType::Unknown;
     }
     match column.data_type {
-        SqlDataType::String if column.is_primary_key => OperandType::Unknown,
         SqlDataType::String => TEXT,
         SqlDataType::Int64 => integer(column.int_width.map_or(IntWidth::Int8, IntWidth::from)),
         SqlDataType::Float64 => match column.float_width {

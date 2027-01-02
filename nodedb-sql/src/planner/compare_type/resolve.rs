@@ -15,11 +15,10 @@
 //! - An operand with no plan-time type defers the pair to the runtime
 //!   comparison, `nodedb_types::Value::sql_order`.
 //!
-//! A non-instant primary-key column keeps its literal as written: the engines
-//! derive a row's identity from the literal's own text on the write and the read
-//! side. The literal is still checked against the key's type. An instant-typed
-//! primary key (`TIMESTAMP` / `TIMESTAMPTZ`) is coerced like any other instant
-//! column so numeric and string spellings resolve to the same stored instant.
+//! Primary-key columns follow the same comparison typing rules as non-key
+//! columns: untyped string literals coerce to the key's declared type (so
+//! `PointGet` and every scan/filter/join/DML path agree), and invalid text
+//! fails with SQLSTATE `22P02` (or `22007` / `22003`).
 //!
 //! Two numeric operands of one class compare at run time as they are. Every
 //! engine stores a decimal typed, so `1.5 = 1.50` holds there.
@@ -330,12 +329,12 @@ fn resolve_pair_with_pk(
             }
         }
         (OperandType::Untyped, OperandType::Typed(target)) => {
-            let keep = keep_pk_literal && is_exempt_primary_key(right, scope);
-            coerce_untyped(left, target, keep)
+            let _ = keep_pk_literal;
+            coerce_untyped(left, target, false)
         }
         (OperandType::Typed(target), OperandType::Untyped) => {
-            let keep = keep_pk_literal && is_exempt_primary_key(left, scope);
-            coerce_untyped(right, target, keep)
+            let _ = keep_pk_literal;
+            coerce_untyped(right, target, false)
         }
         (
             OperandType::Untyped | OperandType::Unknown,
@@ -352,22 +351,6 @@ fn undefined(op: &'static str, left: PgType, right: PgType) -> SqlError {
         left: left.name,
         right: right.name,
     }
-}
-
-/// Whether `column` keeps its comparison literal as written. Non-instant
-/// primary keys do; instant-typed keys coerce to typed instants.
-fn keeps_key_literal(column: &ColumnInfo) -> bool {
-    column.is_primary_key && !crate::planner::declared_type_coerce::is_instant(&column.data_type)
-}
-
-/// Whether `expr` is a non-instant primary-key column of `scope`.
-fn is_exempt_primary_key(expr: &SqlExpr, scope: &ColumnScope<'_>) -> bool {
-    let SqlExpr::Column { table, name } = expr else {
-        return false;
-    };
-    scope
-        .declared_column(table.as_deref(), name)
-        .is_some_and(keeps_key_literal)
 }
 
 /// Replace a numeric literal `number` compared with the instant `instant`
@@ -445,9 +428,8 @@ pub(crate) fn read_untyped(text: &str, target: PgType) -> Result<SqlValue> {
 
 /// The value a literal compared with `column` reads as, by the rule
 /// [`type_comparisons`] applies to a query literal. `symbol` names the
-/// operator for an error. A non-instant primary key keeps its literal as
-/// written; an instant-typed primary key coerces like any instant column. A
-/// literal of a family the column does not compare with is `42883`.
+/// operator for an error. A literal of a family the column does not compare
+/// with is `42883`.
 pub fn coerce_column_literal(
     column: &ColumnInfo,
     symbol: &'static str,
@@ -461,12 +443,7 @@ pub fn coerce_column_literal(
             let SqlValue::String(text) = &value else {
                 return Ok(value);
             };
-            let typed = read_untyped(text, target)?;
-            Ok(if keeps_key_literal(column) {
-                value
-            } else {
-                typed
-            })
+            read_untyped(text, target)
         }
         OperandType::Typed(literal) if literal.class == target.class => Ok(value),
         OperandType::Typed(literal)
@@ -663,25 +640,25 @@ mod tests {
             if at.micros == 1_583_402_400_000_000));
     }
 
-    /// A primary key keeps its literal as written, and the literal is still
-    /// checked against the key's type.
+    /// A numeric primary key coerces an untyped numeric literal like any
+    /// other numeric column, and rejects invalid text with `22P02`.
     #[test]
-    fn a_primary_key_keeps_its_literal() {
+    fn a_primary_key_coerces_its_literal() {
         let expr = typed(cmp(
             col("id"),
             BinaryOp::Eq,
             lit(SqlValue::String("5".into())),
         ))
         .expect("types");
-        assert_eq!(right_literal(&expr), &SqlValue::String("5".into()));
-        assert!(
+        assert_eq!(right_literal(&expr), &SqlValue::Int(5));
+        assert!(matches!(
             typed(cmp(
                 col("id"),
                 BinaryOp::Eq,
                 lit(SqlValue::String("x".into()))
-            ))
-            .is_err()
-        );
+            )),
+            Err(SqlError::InvalidTextRepresentation { .. })
+        ));
     }
 
     /// An operand with no plan-time type defers the pair to run time.
@@ -771,10 +748,14 @@ mod tests {
             Err(SqlError::UndefinedOperator { .. })
         ));
         let id = column("id", SqlDataType::String, true);
-        assert_eq!(
+        assert!(matches!(
             coerce_column_literal(&id, "=", SqlValue::Int(5)),
-            Ok(SqlValue::Int(5))
-        );
+            Err(SqlError::UndefinedOperator {
+                op: "=",
+                left: "text",
+                right: "integer",
+            })
+        ));
         let pk_at = column("pk_at", SqlDataType::Timestamp, true);
         let early = SqlValue::Timestamp(NdbDateTime::from_micros(1_583_402_400_000_000));
         assert_eq!(

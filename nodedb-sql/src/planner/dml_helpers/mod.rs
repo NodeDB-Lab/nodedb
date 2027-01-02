@@ -17,6 +17,7 @@ mod ast_extract;
 mod declared_defaults;
 mod insert_columns;
 mod insert_select_bind;
+mod insert_select_defaults;
 mod kv_counter;
 mod kv_insert;
 mod object_value;
@@ -34,6 +35,10 @@ pub(super) use insert_columns::{refuse_row_arity_mismatch, resolve_insert_column
 pub(super) use insert_select_bind::{
     bind_insert_select_columns, expand_insert_select_stars, insert_select_targets,
     name_insert_select_outputs,
+};
+pub(super) use insert_select_defaults::{
+    append_omitted_defaults_to_column_map, append_omitted_defaults_to_query,
+    expand_single_table_select_star,
 };
 pub use kv_counter::{KvCounterFreshRow, KvCounterKind, plan_kv_counter_fresh_row};
 pub(super) use kv_insert::{build_kv_insert_plan, refuse_implicit_key_column};

@@ -5,10 +5,11 @@
 use sqlparser::ast;
 
 use super::super::dml_helpers::{
-    KvInsertParams, VectorPrimaryInsertParams, bind_insert_select_columns, build_kv_insert_plan,
-    build_vector_primary_insert_plan, expand_insert_select_stars, insert_select_targets,
-    is_vector_primary, name_insert_select_outputs, refuse_row_arity_mismatch,
-    refuse_vector_primary_shape, resolve_insert_columns,
+    KvInsertParams, VectorPrimaryInsertParams, append_omitted_defaults_to_column_map,
+    append_omitted_defaults_to_query, bind_insert_select_columns, build_kv_insert_plan,
+    build_vector_primary_insert_plan, expand_insert_select_stars, expand_single_table_select_star,
+    insert_select_targets, is_vector_primary, name_insert_select_outputs,
+    refuse_row_arity_mismatch, refuse_vector_primary_shape, resolve_insert_columns,
 };
 use super::target::{
     OnConflict, classify_on_conflict, column_schema, insert_columns, resolve_target, target_scope,
@@ -230,6 +231,15 @@ fn plan_insert_select(
         Some((q, s)) => (q, s),
         None => (source, select),
     };
+    let expanded_single = if expanded.is_none() {
+        expand_single_table_select_star(source, select, target.info, catalog, functions, temporal)?
+    } else {
+        None
+    };
+    let (source, select) = match &expanded_single {
+        Some((q, s)) => (q, s),
+        None => (source, select),
+    };
     let names = insert_select_targets(target.columns, select, target.info)?;
     // Each copied row takes its interval from data read at run time, which
     // the plan cannot carry as a typed interval.
@@ -237,18 +247,20 @@ fn plan_insert_select(
         crate::valid_time::check_write_column(&target.table_name, target.info.bitemporal, column)?;
         crate::valid_time::refuse_valid_column(&target.table_name, "INSERT ... SELECT", column)?;
     }
-    let (named_source, source_columns) = name_insert_select_outputs(source, &names)?;
+    let (mut named_source, mut source_columns) = name_insert_select_outputs(source, &names)?;
+    append_omitted_defaults_to_query(&mut named_source, &names, &mut source_columns, target.info)?;
     let source_plan =
         super::super::select::plan_query(&named_source, catalog, functions, temporal)?;
     // A plain document scan is read as stored rows, so each target column
     // is bound as an expression over the stored row as well.
-    let column_map = match &source_plan {
+    let mut column_map = match &source_plan {
         SqlPlan::Scan {
             engine: EngineType::DocumentSchemaless | EngineType::DocumentStrict,
             ..
         } => bind_insert_select_columns(catalog, functions, temporal, &names, select)?,
         _ => Vec::new(),
     };
+    append_omitted_defaults_to_column_map(&names, &mut column_map, target.info, catalog)?;
     engine_rules::resolve_engine_rules(target.info.engine).plan_insert_select(InsertSelectParams {
         collection: target.table_name,
         source: Box::new(source_plan),

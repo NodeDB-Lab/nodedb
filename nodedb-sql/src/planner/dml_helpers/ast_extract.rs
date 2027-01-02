@@ -303,12 +303,15 @@ mod tests {
         assert!(keys(&info, "pk_at = 'not a date'").is_empty());
     }
 
-    /// A non-instant key keeps its literal as written, the write side's
-    /// primary-key exemption.
+    /// A text primary key refuses an integer literal (takes the predicate path
+    /// where `42883` is reported); a numeric primary key coerces a numeric
+    /// string literal to its declared integer type.
     #[test]
-    fn a_non_instant_key_keeps_its_literal() {
-        let info = collection(column("id", SqlDataType::String));
-        assert_eq!(keys(&info, "id = 5"), vec![SqlValue::Int(5)]);
+    fn a_non_instant_key_coerces_by_its_declared_type() {
+        let text_pk = collection(column("id", SqlDataType::String));
+        assert!(keys(&text_pk, "id = 5").is_empty());
+        let int_pk = collection(column("id", SqlDataType::Int64));
+        assert_eq!(keys(&int_pk, "id = '5'"), vec![SqlValue::Int(5)]);
     }
 
     #[test]
