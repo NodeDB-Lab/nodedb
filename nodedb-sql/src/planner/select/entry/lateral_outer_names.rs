@@ -8,7 +8,7 @@
 //! collection name. Each outer column takes the marked outer qualifier, so
 //! the join binds it to the outer row's value.
 
-use super::fixtures::plan_select_sql;
+use super::fixtures::{plan_select_sql, try_plan_select_sql};
 use crate::types::plan::referenced_columns;
 use crate::types::*;
 
@@ -134,7 +134,7 @@ fn an_order_by_key_naming_a_renamed_inner_column_sorts_by_that_column() {
 }
 
 /// `FROM t, LATERAL (SELECT * FROM t WHERE t.k = 1) s` reads the inner `t`,
-/// as in PostgreSQL: the filter and the sort key name no outer column.
+/// as in PostgreSQL. It reads no outer row, so it is a plain join side.
 #[test]
 fn a_qualifier_shared_with_an_outer_relation_reads_the_inner_relation() {
     for sql in [
@@ -143,30 +143,47 @@ fn a_qualifier_shared_with_an_outer_relation_reads_the_inner_relation() {
         "SELECT s.views FROM articles, LATERAL (SELECT * FROM articles \
          WHERE articles.views = 1 ORDER BY articles.title LIMIT 1) s",
     ] {
-        let SqlPlan::LateralLoop(lateral_loop) = plan_select_sql(sql) else {
-            panic!("{sql}: expected LateralLoop with no correlation");
+        let plan = plan_select_sql(sql);
+        let SqlPlan::Join { right, .. } = &plan else {
+            panic!("{sql}: expected a plain join, got {plan:?}");
         };
-        assert!(
-            lateral_loop.correlation_predicates.is_empty(),
-            "{sql}: {lateral_loop:?}"
-        );
-        let SqlPlan::Scan {
-            filters, sort_keys, ..
-        } = lateral_loop.inner.as_ref()
-        else {
-            panic!("{sql}: expected an inner Scan, got {lateral_loop:?}");
-        };
-        assert!(
-            !format!("{filters:?}").contains("lateral_outer"),
-            "{sql}: {filters:?}"
-        );
-        assert!(
-            key_columns(sort_keys)
-                .iter()
-                .flatten()
-                .all(|c| c == "title"),
-            "{sql}: {sort_keys:?}"
-        );
+        assert!(!format!("{right:?}").contains("lateral_outer"), "{sql}");
+    }
+}
+
+/// A LATERAL subquery that reads no outer row keeps each of its clauses, a
+/// second relation included.
+#[test]
+fn an_independent_lateral_plans_as_a_derived_table() {
+    for (body, kept) in [
+        (
+            "SELECT * FROM articles a JOIN orders o ON o.id = a.id",
+            "right: Scan { collection: \"orders\"",
+        ),
+        (
+            "SELECT a.title, count(*) AS c FROM articles a GROUP BY a.title",
+            "Aggregate {",
+        ),
+        ("SELECT DISTINCT a.title FROM articles a", "distinct: true"),
+    ] {
+        let sql = format!("SELECT s.* FROM users u, LATERAL ({body}) s");
+        let plan = format!("{:?}", plan_select_sql(&sql));
+        assert!(plan.contains(kept), "{sql}: {plan}");
+        assert!(!plan.contains("LateralLoop"), "{sql}: {plan}");
+    }
+}
+
+/// The plan of a correlated subquery scans one inner relation, so a second
+/// one is refused and never dropped.
+#[test]
+fn a_correlated_lateral_refuses_a_second_inner_relation() {
+    for body in [
+        "SELECT a.* FROM articles a JOIN orders o ON o.id = a.id WHERE a.id = u.id",
+        "SELECT * FROM articles a, orders o WHERE a.id = u.id",
+    ] {
+        let sql = format!("SELECT s.* FROM users u, LATERAL ({body}) s");
+        let error = try_plan_select_sql(&sql).expect_err(&sql).to_string();
+        assert!(error.contains("one relation of its own"), "{sql}: {error}");
     }
 }
 

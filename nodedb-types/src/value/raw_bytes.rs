@@ -35,8 +35,8 @@ pub fn scalar_to_raw_bytes(value: &Value) -> Result<Vec<u8>, NotScalar> {
         Value::String(s) | Value::Uuid(s) | Value::Ulid(s) => Ok(s.as_bytes().to_vec()),
         Value::Bytes(b) => Ok(b.clone()),
         Value::DateTime(dt) | Value::NaiveDateTime(dt) => Ok(dt.to_iso8601().into_bytes()),
-        Value::Duration(_)
-        | Value::Array(_)
+        Value::Duration(d) => Ok(d.to_pg_interval().into_bytes()),
+        Value::Array(_)
         | Value::Object(_)
         | Value::Set(_)
         | Value::Regex(_)
@@ -78,6 +78,15 @@ mod tests {
             b"true".to_vec()
         );
         assert!(scalar_to_raw_bytes(&Value::Null).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duration_is_pg_interval_text() {
+        assert_eq!(
+            scalar_to_raw_bytes(&Value::Duration(crate::NdbDuration::from_hours(2).unwrap()))
+                .unwrap(),
+            b"02:00:00".to_vec()
+        );
     }
 
     #[test]

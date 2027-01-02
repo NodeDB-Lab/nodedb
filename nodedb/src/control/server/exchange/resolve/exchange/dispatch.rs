@@ -120,6 +120,8 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
             right_rls_filters,
             left_scan_filters,
             right_scan_filters,
+            left_rows,
+            right_rows,
         }) => {
             hash_join_arm::resolve_hash_join(
                 state,
@@ -145,6 +147,8 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
                     right_rls_filters,
                     left_scan_filters,
                     right_scan_filters,
+                    left_rows,
+                    right_rows,
                 },
             )
             .await
@@ -157,6 +161,7 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
         // gathered here, so the relational tail never runs per-shard.
         PhysicalPlan::Query(QueryOp::PostProcess {
             input,
+            input_rows,
             filters,
             projection,
             computed_columns,
@@ -172,6 +177,7 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
                 captures,
                 PostProcessFields {
                     input,
+                    input_rows,
                     filters,
                     projection,
                     computed_columns,

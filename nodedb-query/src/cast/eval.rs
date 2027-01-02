@@ -20,7 +20,8 @@ use super::text::{parse_bool, parse_float8, parse_int, parse_numeric};
 /// - Text input follows PostgreSQL's input function for the type
 ///   ([`super::text`]). Text that spells no value of the type is
 ///   [`EvalError::InvalidTextRepresentation`] (`22P02`), or
-///   [`EvalError::InvalidDatetimeFormat`] (`22007`) for a timestamp.
+///   [`EvalError::InvalidDatetimeFormat`] (`22007`) for a timestamp or a date.
+/// - A timestamp casts to `DATE` as its day in UTC.
 /// - A float casts to `smallint`, `integer` or `bigint` rounded half to
 ///   even, a decimal rounded half away from zero. A result past the type's
 ///   range is [`EvalError::OutOfRange`] (`22003`).
@@ -69,7 +70,37 @@ pub fn eval_cast(val: &Value, to_type: &crate::expr::CastType) -> Result<Value, 
                 .ok_or_else(|| invalid_text("duration", s))?,
             other => return Err(invalid_text("duration", &value_to_display_string(other))),
         },
+        CastType::Json => to_json_text(val, "json")?,
+        CastType::Jsonb => to_json_text(val, "jsonb")?,
+        CastType::Date => {
+            let day = instant(val, "date")?.components();
+            Value::String(format!("{:04}-{:02}-{:02}", day.year, day.month, day.day))
+        }
     })
+}
+
+/// Validate and convert `val` to JSON text for `::json` / `::jsonb`.
+/// Malformed JSON text fails with SQLSTATE `22P02`.
+fn to_json_text(val: &Value, type_name: &'static str) -> Result<Value, EvalError> {
+    match val {
+        Value::String(s) => {
+            serde_json::from_str::<serde_json::Value>(s).map_err(|_| invalid_text(type_name, s))?;
+            Ok(Value::String(s.clone()))
+        }
+        Value::Integer(i) => Ok(Value::String(i.to_string())),
+        Value::Float(f) => {
+            if f.is_finite() {
+                Ok(Value::String(f.to_string()))
+            } else {
+                Err(invalid_text(type_name, &f.to_string()))
+            }
+        }
+        Value::Decimal(d) => Ok(Value::String(d.to_string())),
+        Value::Bool(b) => Ok(Value::String(b.to_string())),
+        other => Ok(Value::String(
+            serde_json::Value::from(other.clone()).to_string(),
+        )),
+    }
 }
 
 /// `val` as an integer of `width`. An integer past the width, and a float
@@ -249,6 +280,8 @@ mod tests {
             CastType::Duration,
             CastType::Int2,
             CastType::Int4,
+            CastType::Json,
+            CastType::Jsonb,
         ] {
             assert_eq!(cast_ok(&Value::Null, &to_type), Value::Null, "{to_type:?}");
         }
@@ -388,5 +421,28 @@ mod tests {
             eval_cast(&Value::String("soon".into()), &CastType::Timestamp),
             Err(EvalError::InvalidDatetimeFormat { .. })
         ));
+    }
+
+    #[test]
+    fn cast_to_json_and_jsonb_validates_syntax() {
+        for to_type in [CastType::Json, CastType::Jsonb] {
+            assert_eq!(
+                cast_ok(&Value::String(r#"{"a": 1}"#.into()), &to_type),
+                Value::String(r#"{"a": 1}"#.into())
+            );
+            assert_eq!(
+                cast_ok(&Value::Integer(42), &to_type),
+                Value::String("42".into())
+            );
+            for bad in [r#"{"a": 1"#, "{bad}", "", "undefined"] {
+                assert!(
+                    matches!(
+                        eval_cast(&Value::String(bad.into()), &to_type),
+                        Err(EvalError::InvalidTextRepresentation { .. })
+                    ),
+                    "{to_type:?} must refuse malformed JSON {bad:?}"
+                );
+            }
+        }
     }
 }

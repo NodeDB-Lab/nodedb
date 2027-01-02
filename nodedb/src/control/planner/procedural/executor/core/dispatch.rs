@@ -229,8 +229,14 @@ impl<'a> StatementExecutor<'a> {
         if txn.is_none() {
             let open = match self.joined {
                 Some(ctx) => {
-                    OpenSystemTxn::join(self.state, self.identity.clone(), ctx, self.tenant_id)
-                        .await?
+                    OpenSystemTxn::join(
+                        self.state,
+                        self.identity.clone(),
+                        ctx,
+                        self.tenant_id,
+                        self.event_source,
+                    )
+                    .await?
                 }
                 None => {
                     let mut open =
@@ -305,10 +311,14 @@ impl<'a> StatementExecutor<'a> {
     }
 
     /// A server-run body commits once, at its end, so it refuses statements
-    /// that end its transaction early.
+    /// that end its transaction early. A procedure called inside a transaction
+    /// block refuses them too: the block owns the transaction.
     fn refuse_in_atomic_body(&self, statement: &str) -> crate::Result<()> {
         match self.body {
             Some(ref body) => Err(body.refuse_transaction_control(statement)),
+            None if self.joined.is_some() => Err(crate::Error::NotInTransactionBlock {
+                statement: format!("{statement} in a procedure body"),
+            }),
             None => Ok(()),
         }
     }

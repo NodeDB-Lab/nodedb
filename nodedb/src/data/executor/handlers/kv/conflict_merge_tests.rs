@@ -159,3 +159,75 @@ fn declared_columns_are_retyped_in_both_branches() {
         "{err:?}"
     );
 }
+
+/// Plain-msgpack `EXCLUDED` duration columns coerce to `Value::Duration` before
+/// `ON CONFLICT DO UPDATE` expressions evaluate, so `ts + EXCLUDED.dur` and
+/// `dur + EXCLUDED.dur` produce typed results instead of `NULL`.
+#[test]
+fn excluded_duration_coerces_before_conflict_expressions() {
+    use nodedb_types::columnar::{ColumnDef, ColumnType};
+    use nodedb_types::{NdbDateTime, NdbDuration};
+
+    let declared = [
+        DeclaredColumn::from_column_def(&ColumnDef::nullable("ts", ColumnType::Timestamp))
+            .expect("ts"),
+        DeclaredColumn::from_column_def(&ColumnDef::nullable("dur", ColumnType::Duration))
+            .expect("dur"),
+    ];
+    let ts0 = NdbDateTime::parse("2024-01-01T02:00:00").expect("ts0");
+    let existing_row = Value::Object(HashMap::from([
+        ("ts".to_string(), Value::NaiveDateTime(ts0)),
+        (
+            "dur".to_string(),
+            Value::Duration(NdbDuration::from_micros(30 * 60 * 1_000_000)),
+        ),
+    ]));
+    let existing = zerompk::to_msgpack_vec(&existing_row).expect("encode existing");
+    // Incoming row in plain msgpack, as SQL `kv_entry_value` writes it:
+    // `dur` is interval text until coerced against `declared`.
+    let incoming_row = Value::Object(HashMap::from([(
+        "dur".to_string(),
+        Value::String("00:45:00".into()),
+    )]));
+    let incoming = nodedb_types::value_to_msgpack(&incoming_row).expect("encode incoming");
+    let updates = vec![
+        (
+            "ts".to_string(),
+            UpdateValue::Expr(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column("ts".to_string())),
+                op: nodedb_query::BinaryOp::Add,
+                right: Box::new(SqlExpr::ExcludedColumn("dur".to_string())),
+            }),
+        ),
+        (
+            "dur".to_string(),
+            UpdateValue::Expr(SqlExpr::BinaryOp {
+                left: Box::new(SqlExpr::Column("dur".to_string())),
+                op: nodedb_query::BinaryOp::Add,
+                right: Box::new(SqlExpr::ExcludedColumn("dur".to_string())),
+            }),
+        ),
+    ];
+
+    let merged = merge_kv_conflict_body(
+        Some(&existing),
+        &incoming,
+        &updates,
+        &declared,
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("merge");
+    let (decoded, _) = nodedb_query::msgpack_scan::kv_body_to_row(&merged).expect("decode merged");
+    assert_eq!(
+        decoded.get("ts"),
+        Some(&Value::NaiveDateTime(
+            NdbDateTime::parse("2024-01-01T02:45:00").expect("ts1")
+        ))
+    );
+    assert_eq!(
+        decoded.get("dur"),
+        Some(&Value::Duration(NdbDuration::from_micros(
+            75 * 60 * 1_000_000
+        )))
+    );
+}

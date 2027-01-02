@@ -10,11 +10,12 @@ use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
 use nodedb_physical::physical_plan::*;
 
-use super::body::convert_body_to_single_plan;
+use super::body::{SetOpReader, convert_body, convert_body_to_single_plan};
 use super::convert::{ConvertContext, convert_one};
 pub(super) use super::set_ops_projection::lower_subquery_projection;
 use super::set_ops_projection::lower_subquery_sort_keys;
 use super::value::{sql_value_to_nodedb_value, sql_value_to_string};
+use crate::control::planner::row_keys::merged_join_sides;
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 use nodedb_types::Value;
 
@@ -183,7 +184,7 @@ fn convert_set_op_statement(
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<Vec<PhysicalTask>> {
-    let plan = convert_body_to_single_plan(body, tenant_id, ctx)?;
+    let plan = convert_body(body, SetOpReader::Client, tenant_id, ctx)?;
     Ok(vec![PhysicalTask {
         tenant_id,
         // Coordinator-local: the resolver runs it where the statement runs.
@@ -244,6 +245,8 @@ pub(super) fn convert_cte(
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<Vec<PhysicalTask>> {
+    let runnable = definitions_by_output_name(definitions, tenant_id, ctx)?;
+    let definitions = runnable.as_deref().unwrap_or(definitions);
     // Inline CTE definitions: replace scans on CTE names with the
     // CTE's actual subquery plan. A definition can read the ones before it,
     // so the last one inlines first: each body brought in can still name an
@@ -253,6 +256,29 @@ pub(super) fn convert_cte(
         resolved = nodedb_sql::planner::cte::inline_cte(&resolved, name, cte_plan);
     }
     convert_one(&resolved, tenant_id, ctx)
+}
+
+/// `definitions` with each star of one join side emitted under bare column
+/// names. `None` when no definition selects such a star.
+fn definitions_by_output_name(
+    definitions: &[(String, SqlPlan)],
+    tenant_id: TenantId,
+    ctx: &ConvertContext,
+) -> crate::Result<Option<Vec<(String, SqlPlan)>>> {
+    if !definitions
+        .iter()
+        .any(|(_, body)| nodedb_sql::planner::select::side_star_body(body).is_some())
+    {
+        return Ok(None);
+    }
+    let stored = super::body::stored_catalog(ctx);
+    let catalog: &dyn nodedb_sql::catalog::SqlCatalog = match &stored {
+        Some(catalog) => catalog,
+        None => &super::output_schema::NoCollectionCatalog,
+    };
+    super::output_schema::cte_types::runnable_definitions(catalog, definitions, ctx.database_id)
+        .map(Some)
+        .map_err(|error| crate::control::planner::plan_error_map::map_plan_error(error, tenant_id))
 }
 
 /// Lower `SqlPlan::Subquery` — relational post-processing over a subquery body
@@ -280,8 +306,12 @@ pub(super) fn convert_subquery(
         limit,
     } = args;
 
+    let named = nodedb_sql::planner::select::named_rows_body(input);
     // The body is ONE relation, already gathered when sharded.
-    let mut child = convert_body_to_single_plan(input, tenant_id, ctx)?;
+    let mut child = match named {
+        Some(body) => convert_body_to_single_plan(body, tenant_id, ctx)?,
+        None => convert_body(input, SetOpReader::Operation, tenant_id, ctx)?,
+    };
     // A text body takes the LIMIT when the tail only cuts rows.
     super::scan::bound_text_body(
         &mut child,
@@ -301,7 +331,15 @@ pub(super) fn convert_subquery(
     // every key is NULL is a no-op that silently answers an ordered query in
     // the body's own order. The body can sit under the `Exchange{Gather}`
     // wrapper, so the detection looks through it.
-    let merged_doc_body = is_merged_doc_body(&child);
+    //
+    // The body of a named relation ends those prefixes. Its rows take their
+    // bare names first, and the tail reads the bare names.
+    let input_rows = if named.is_some() && merged_join_sides(&child).is_some() {
+        SideRows::Derived
+    } else {
+        SideRows::Plain
+    };
+    let merged_doc_body = input_rows == SideRows::Plain && is_merged_doc_body(&child);
     let sort_keys = set_tail_sort_keys(&child, sort_keys);
 
     Ok(vec![PhysicalTask {
@@ -312,6 +350,7 @@ pub(super) fn convert_subquery(
         database_id: ctx.database_id,
         plan: PhysicalPlan::Query(QueryOp::PostProcess {
             input: Box::new(child),
+            input_rows,
             // A filter over merged rows reads each field by its qualified key.
             filters: if merged_doc_body {
                 super::filter::serialize_join_post_filters(filters)?
@@ -370,10 +409,18 @@ fn is_merged_doc_body(plan: &PhysicalPlan) -> bool {
             | QueryOp::LateralTopK { .. }
             | QueryOp::LateralLoop { .. },
         ) => true,
-        // A tail that keeps every field passes its input's row keys through.
+        // A tail that keeps every field, or every field of a side (`t.*`),
+        // passes its input's row keys through.
+        PhysicalPlan::Query(QueryOp::PostProcess {
+            input_rows: SideRows::Derived,
+            ..
+        }) => false,
         PhysicalPlan::Query(QueryOp::PostProcess {
             input, projection, ..
-        }) => projection.is_empty() && is_merged_doc_body(input),
+        }) => {
+            (projection.is_empty() || projection.iter().any(|name| name.ends_with(".*")))
+                && is_merged_doc_body(input)
+        }
         PhysicalPlan::Query(
             QueryOp::ProviderScan { .. }
             | QueryOp::SetOp { .. }

@@ -46,7 +46,22 @@ fn a_nested_star_evaluates_its_items_in_a_tail() {
             panic!("{engine:?}: expected a tail, got {plan:?}");
         };
         assert!(evaluates(projection, "b"), "{engine:?}: {plan:?}");
-        assert!(matches!(projection[0], Projection::Star), "{plan:?}");
+        // A star over a closed schema is listed column by column.
+        let listed: Vec<&str> = projection
+            .iter()
+            .filter_map(|item| match item {
+                Projection::Column(name) | Projection::Computed { alias: name, .. } => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let expected: &[&str] = match engine {
+            EngineType::DocumentSchemaless => &["b"],
+            EngineType::Timeseries => &["ts", "v", "b"],
+            _ => &["id", "v", "b"],
+        };
+        assert_eq!(listed, expected, "{engine:?}: {plan:?}");
         assert!(read_list(input).is_empty(), "{engine:?}: {plan:?}");
     }
 }
@@ -60,24 +75,33 @@ fn a_statement_star_keeps_its_items_for_the_control_plane() {
     }
 }
 
-/// A set operation evaluates each branch's items over that branch's rows.
+/// A set operation evaluates each branch's items over that branch's rows. A
+/// renamed column beside the star is one of them, so it has a value.
 #[test]
 fn a_set_operation_branch_keeps_its_items() {
     for engine in WHOLE_ROW_ENGINES {
         let plan = body(
-            "SELECT b FROM (SELECT *, v + 1 AS b FROM t UNION ALL \
-             SELECT *, v + 2 AS b FROM t) d",
+            "SELECT b FROM (SELECT *, v AS w, v + 1 AS b FROM t UNION ALL \
+             SELECT *, v AS w, v + 2 AS b FROM t) d",
             engine,
         );
-        let SqlPlan::Union { inputs, .. } = &plan else {
+        // Over closed schemas a tail names the rows of the operation.
+        let operation = match &plan {
+            SqlPlan::Subquery { input, .. } if engine != EngineType::DocumentSchemaless => input,
+            other => other,
+        };
+        let SqlPlan::Union { inputs, .. } = operation else {
             panic!("{engine:?}: expected a union, got {plan:?}");
         };
-        assert!(
-            inputs
-                .iter()
-                .all(|branch| holds_cp_entry(read_list(branch))),
-            "{engine:?}: {plan:?}"
-        );
+        for branch in inputs {
+            let later = |name: &str| {
+                read_list(branch).iter().any(
+                    |item| matches!(item, Projection::CpComputed { alias, .. } if alias == name),
+                )
+            };
+            assert!(later("b"), "{engine:?}: {plan:?}");
+            assert!(later("w"), "{engine:?}: {plan:?}");
+        }
     }
 }
 

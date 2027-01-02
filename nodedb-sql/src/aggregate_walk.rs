@@ -219,7 +219,9 @@ impl Visitor for AggregateExtractor<'_> {
                     // the argument as written.
                     if arg_text.is_none() {
                         arg_text = Some(match args.first() {
-                            Some(SqlExpr::Column { name, .. }) => name.clone(),
+                            Some(SqlExpr::Column { table, name }) => {
+                                crate::planner::qualified_name(table.as_deref(), name)
+                            }
                             _ => "*".to_string(),
                         });
                     }

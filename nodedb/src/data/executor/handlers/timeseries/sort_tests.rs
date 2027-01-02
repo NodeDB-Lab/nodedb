@@ -1,4 +1,6 @@
 use super::*;
+use crate::util::rmpv_value::value_to_rmpv;
+use nodedb_query::expr::{BinaryOp, SqlExpr};
 
 fn sort_rows(
     rows: &mut [rmpv::Value],
@@ -145,7 +147,7 @@ fn integers_and_floats_compare_numerically() {
     .expect("sort");
     let vs: Vec<nodedb_types::Value> = rows
         .iter()
-        .map(|r| as_number(field_of(r, "v").unwrap()).unwrap())
+        .map(|r| cell_value(field_of(r, "v").unwrap()))
         .collect();
     assert_eq!(
         vs,
@@ -209,4 +211,38 @@ fn no_sort_keys_is_a_no_op() {
     ];
     sort_rows(&mut rows, &[], &nodedb_crs::CrsContext::builtin_only()).expect("sort");
     assert_eq!(ints("ts", &rows), vec![2, 1]);
+}
+
+/// A computed duration key orders by its length, not by its text: two hours
+/// come before ten.
+#[test]
+fn a_computed_duration_orders_by_length() {
+    let at = |hours: i64| {
+        value_to_rmpv(&Value::NaiveDateTime(
+            nodedb_types::NdbDateTime::from_micros(hours * 3_600_000_000),
+        ))
+    };
+    let mut rows = vec![
+        row(&[("h", rmpv::Value::from(10)), ("ts", at(10))]),
+        row(&[("h", rmpv::Value::from(2)), ("ts", at(2))]),
+        row(&[("h", rmpv::Value::from(100)), ("ts", at(100))]),
+    ];
+    let since_epoch = SortKeySpec {
+        expr: SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::Column("ts".into())),
+            op: BinaryOp::Sub,
+            right: Box::new(SqlExpr::Literal(Value::NaiveDateTime(
+                nodedb_types::NdbDateTime::from_micros(0),
+            ))),
+        },
+        ascending: true,
+        nulls_first: false,
+    };
+    sort_rows(
+        &mut rows,
+        &[since_epoch],
+        &nodedb_crs::CrsContext::builtin_only(),
+    )
+    .expect("sort");
+    assert_eq!(ints("h", &rows), vec![2, 10, 100]);
 }

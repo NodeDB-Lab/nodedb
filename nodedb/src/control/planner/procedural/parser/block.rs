@@ -13,7 +13,9 @@ use super::utils::*;
 ///
 /// Input: raw SQL text starting with `BEGIN` and ending with `END`.
 pub fn parse_block(input: &str) -> Result<ProceduralBlock, ProceduralError> {
-    let tokens = super::super::tokenizer::tokenize(input)?;
+    // Every reader of the block meets one spelling of a string constant.
+    let input = nodedb_types::escape_string::plain_escape_strings(input);
+    let tokens = super::super::tokenizer::tokenize(&input)?;
     let mut pos = 0;
 
     skip_token(&tokens, &mut pos, &Token::Begin)?;

@@ -27,17 +27,27 @@ impl SqlCatalog for TwoSideCatalog {
         name: &str,
     ) -> Result<Option<nodedb_sql::types::CollectionInfo>, nodedb_sql::catalog::SqlCatalogError>
     {
-        let columns = match name {
-            "events" => vec![
-                column("ts", SqlDataType::Timestamp),
-                column("id", SqlDataType::Int64),
-            ],
-            "hosts" => vec![column("id", SqlDataType::String)],
+        let (engine, columns) = match name {
+            "events" => (
+                EngineType::DocumentStrict,
+                vec![
+                    column("ts", SqlDataType::Timestamp),
+                    column("id", SqlDataType::Int64),
+                ],
+            ),
+            "hosts" => (
+                EngineType::DocumentStrict,
+                vec![column("id", SqlDataType::String)],
+            ),
+            "loose" => (
+                EngineType::DocumentSchemaless,
+                vec![column("id", SqlDataType::String)],
+            ),
             _ => return Ok(None),
         };
         Ok(Some(nodedb_sql::types::CollectionInfo {
             name: name.to_string(),
-            engine: EngineType::DocumentStrict,
+            engine,
             columns,
             primary_key: None,
             has_auto_tier: false,
@@ -46,9 +56,7 @@ impl SqlCatalog for TwoSideCatalog {
             primary: nodedb_types::PrimaryEngine::Document,
             vector_primary: None,
             partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
-            open_schema: nodedb_sql::types::CollectionInfo::open_schema_for(
-                EngineType::DocumentStrict,
-            ),
+            open_schema: nodedb_sql::types::CollectionInfo::open_schema_for(engine),
             text_indexes: None,
             vector_indexes: None,
         }))
@@ -156,4 +164,31 @@ fn a_derived_side_takes_its_body_types() {
     assert_eq!(types.get("d.ts"), Some(&DdlColType::Timestamp));
     assert_eq!(types.get("d.event_id"), Some(&DdlColType::Int8));
     assert_eq!(types.get("h.id"), Some(&DdlColType::Text));
+}
+
+/// Joining an open schemaless side with a closed declared side preserves both
+/// sides: the schemaless side stays open and the declared side stays closed in
+/// declared column order.
+#[test]
+fn join_star_sides_preserves_closed_side_beside_open_schemaless_side() {
+    let sides = join_star_sides(
+        &scan("loose", Some("t")),
+        &scan("events", Some("e")),
+        JoinType::Inner,
+        &TwoSideCatalog,
+        nodedb_types::DatabaseId::DEFAULT,
+    )
+    .expect("sides derive")
+    .expect("both sides resolved");
+    assert_eq!(sides.len(), 2);
+    assert!(!sides[0].closed);
+    assert_eq!(sides[0].qualifier.as_deref(), Some("t"));
+    assert!(sides[1].closed);
+    assert_eq!(sides[1].qualifier.as_deref(), Some("e"));
+    let event_cols: Vec<&str> = sides[1]
+        .columns
+        .iter()
+        .map(|c| c.lookup_key.as_str())
+        .collect();
+    assert_eq!(event_cols, ["e.ts", "e.id"]);
 }

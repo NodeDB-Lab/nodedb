@@ -105,10 +105,25 @@ pub(in crate::control::planner::sql_plan_convert) fn qualified_column_name(
 
 /// True when `target_alias` appears more than once as an emitted row key
 /// across `proj` (e.g. `a AS x, b AS x`, or `x, a AS x`).
+///
+/// Over one relation, the source of a colliding rename counts too. That
+/// rename reads the stored key, so a second rename must not write over it
+/// (`n AS id, m AS n` beside `id`).
 pub(in crate::control::planner::sql_plan_convert) fn collides_output_alias(
     proj: &[Projection],
     target_alias: &str,
     qualified: bool,
+) -> bool {
+    collides_through_sources(proj, target_alias, qualified, proj.len())
+}
+
+/// [`collides_output_alias`], following at most `steps` renames. The bound
+/// ends a cycle of renames (`a AS b, b AS a`).
+fn collides_through_sources(
+    proj: &[Projection],
+    target_alias: &str,
+    qualified: bool,
+    steps: usize,
 ) -> bool {
     let matches = proj
         .iter()
@@ -122,7 +137,23 @@ pub(in crate::control::planner::sql_plan_convert) fn collides_output_alias(
             Projection::Star | Projection::QualifiedStar(_) => false,
         })
         .count();
-    matches > 1
+    if matches > 1 {
+        return true;
+    }
+    if qualified || steps == 0 {
+        return false;
+    }
+    proj.iter().any(|item| match item {
+        Projection::Computed {
+            expr: SqlExpr::Column { name, .. },
+            alias,
+        } => {
+            name == target_alias
+                && alias != target_alias
+                && collides_through_sources(proj, alias, qualified, steps - 1)
+        }
+        _ => false,
+    })
 }
 
 /// A pass-through join projection for one row key.

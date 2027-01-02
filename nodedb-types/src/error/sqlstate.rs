@@ -75,6 +75,9 @@ pub const DATETIME_FIELD_OVERFLOW: &str = "22008";
 /// raised at runtime instead of evaluating to `NULL`)
 pub const DIVISION_BY_ZERO: &str = "22012";
 
+/// `22014` — `invalid_argument_for_ntile_function` (`ntile(n)` with `n <= 0`)
+pub const INVALID_ARGUMENT_FOR_NTILE_FUNCTION: &str = "22014";
+
 /// `2201E` — `invalid_argument_for_logarithm` (`ln` or `log` of zero or a
 /// negative number)
 pub const INVALID_ARGUMENT_FOR_LOGARITHM: &str = "2201E";
@@ -481,6 +484,7 @@ mod tests {
             INVALID_DATETIME_FORMAT,
             DATETIME_FIELD_OVERFLOW,
             DIVISION_BY_ZERO,
+            INVALID_ARGUMENT_FOR_NTILE_FUNCTION,
             INVALID_ARGUMENT_FOR_LOGARITHM,
             INVALID_ARGUMENT_FOR_POWER_FUNCTION,
             INVALID_LIMIT_VALUE,

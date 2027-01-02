@@ -25,8 +25,8 @@ fn binding(target: &str) -> MaterializedSumBinding {
     }
 }
 
-fn row(account: &str, amount: i64) -> serde_json::Value {
-    serde_json::json!({"account_id": account, "amount": amount})
+fn row(account: &str, amount: i64) -> nodedb_types::Value {
+    nodedb_types::Value::from(serde_json::json!({"account_id": account, "amount": amount}))
 }
 
 /// The resolution the resolve pass produces for `target`: every entry names

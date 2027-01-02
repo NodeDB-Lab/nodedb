@@ -136,6 +136,68 @@ impl KvHashTable {
         Ok(next_cursor)
     }
 
+    /// Visit one page of a walk whose table can change between its pages.
+    ///
+    /// A key that stays in the table for the whole walk is visited at least
+    /// once. A key written or removed between two pages can be visited or
+    /// not. Slots move on a delete and on a rehash, so the walk steps over
+    /// home buckets, the slot a key's hash names, and not over slots.
+    ///
+    /// The cursor counts through the buckets with its bits reversed. When the
+    /// table doubles, a bucket splits into two that both come after the
+    /// cursor, or both before it. During a rehash each step reads the bucket
+    /// of the old table and the ones it splits into.
+    ///
+    /// A bucket is never cut, so a page can hold more than `count` rows. `0`
+    /// starts the walk, and the returned `0` ends it. An `Err` from `f` stops
+    /// the walk and comes back unchanged.
+    pub fn visit_page<E, F>(
+        &self,
+        cursor: u64,
+        count: usize,
+        now_ms: u64,
+        match_pattern: Option<&str>,
+        mut f: F,
+    ) -> Result<u64, E>
+    where
+        F: FnMut(&[u8], &[u8], Surrogate) -> Result<bool, E>,
+    {
+        let mut kept = 0usize;
+        let mut cursor = cursor;
+        loop {
+            let mut offer = |entry: &KvEntry| -> Result<(), E> {
+                if !entry.is_expired(now_ms)
+                    && matches_pattern(&entry.key, match_pattern)
+                    && f(&entry.key, self.read_value(entry), entry.surrogate)?
+                {
+                    kept += 1;
+                }
+                Ok(())
+            };
+            let primary = self.primary_slots();
+            match self.rehash_slots() {
+                None => {
+                    visit_bucket(primary, cursor, &mut offer)?;
+                    cursor = next_bucket(cursor, primary.len());
+                }
+                Some(source) => {
+                    visit_bucket(source, cursor, &mut offer)?;
+                    let split = (source.len() as u64 - 1) ^ (primary.len() as u64 - 1);
+                    loop {
+                        visit_bucket(primary, cursor, &mut offer)?;
+                        cursor = next_bucket(cursor, primary.len());
+                        if cursor & split == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if cursor == 0 || kept >= count {
+                return Ok(cursor);
+            }
+        }
+    }
+
     /// Access a slot by unified index (primary first, then rehash source).
     fn slot_at(&self, idx: usize) -> Option<&KvEntry> {
         let cap = self.capacity();
@@ -145,6 +207,41 @@ impl KvHashTable {
             self.rehash_slot(idx - cap)
         }
     }
+}
+
+/// Pass each entry of the home bucket `cursor` names in `slots` to `f`.
+///
+/// The entries of one bucket sit side by side at or after its slot, since the
+/// Robin Hood order keeps an entry nearer its home before one further away.
+fn visit_bucket<E>(
+    slots: &[Option<KvEntry>],
+    cursor: u64,
+    f: &mut impl FnMut(&KvEntry) -> Result<(), E>,
+) -> Result<(), E> {
+    let mask = slots.len() - 1;
+    let home = cursor as usize & mask;
+    for distance in 0..slots.len() {
+        let Some(entry) = &slots[(home + distance) & mask] else {
+            break;
+        };
+        let entry_home = entry.hash as usize & mask;
+        if entry_home == home {
+            f(entry)?;
+        } else if (home + distance).wrapping_sub(entry_home) & mask < distance {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The cursor after `cursor` over a table of `capacity` buckets: its bucket
+/// bits, read in reverse, plus one. `0` after the last bucket.
+fn next_bucket(cursor: u64, capacity: usize) -> u64 {
+    let outside = !(capacity as u64 - 1);
+    (cursor | outside)
+        .reverse_bits()
+        .wrapping_add(1)
+        .reverse_bits()
 }
 
 /// Public entry point for pattern matching (used by engine.rs index scan path).

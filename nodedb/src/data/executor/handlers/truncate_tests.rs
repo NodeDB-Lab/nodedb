@@ -107,7 +107,7 @@ fn truncate_closes_every_current_version_of_a_bitemporal_collection() {
     }
     let current_x = core
         .sparse
-        .versioned_index_lookup_as_of(database_id, TID, LEDGER, "kind", "s:x", None)
+        .versioned_index_lookup_as_of(database_id, TID, LEDGER, "kind", "s:x\x01", None)
         .expect("index lookup");
     assert!(current_x.is_empty(), "the index tombstones every value");
 

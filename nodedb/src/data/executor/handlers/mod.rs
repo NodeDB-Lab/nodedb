@@ -64,6 +64,7 @@ pub(super) mod partial_refusal;
 pub mod point;
 pub(super) mod provider_scan;
 pub(super) mod provider_scan_compute;
+mod provider_scan_project;
 pub mod purge;
 pub mod query_collection_size;
 pub mod query_storage_bytes;

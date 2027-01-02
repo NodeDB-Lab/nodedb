@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! The write rule for a declared numeric column of a schemaless document or
+//! The write rule for a declared scalar column of a schemaless document or
 //! KV collection.
 //!
 //! A value meets [`coerce_declared_value`], the rule the strict and columnar
@@ -139,6 +139,7 @@ pub(crate) fn coerce_declared_body(
         return Ok(body);
     }
     let mut replaced: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut upgrade_to_native = false;
     for column in declared {
         let Some((start, end)) = nodedb_query::msgpack_scan::extract_field(&body, 0, &column.name)
         else {
@@ -147,6 +148,10 @@ pub(crate) fn coerce_declared_body(
         let Some(field) = body.get(start..end) else {
             continue;
         };
+        // Text in a text column is stored as it is.
+        if column.column_type == ColumnType::String && is_msgpack_text(field) {
+            continue;
+        }
         let value =
             nodedb_types::value_from_msgpack(field).map_err(|e| crate::Error::Serialization {
                 format: "msgpack".into(),
@@ -156,12 +161,27 @@ pub(crate) fn coerce_declared_body(
         if stores_as(&value, &coerced) {
             continue;
         }
+        if !nodedb_types::plain_msgpack_keeps_type(&coerced) {
+            upgrade_to_native = true;
+            break;
+        }
         let encoded =
             nodedb_types::value_to_msgpack(&coerced).map_err(|e| crate::Error::Serialization {
                 format: "msgpack".into(),
                 detail: format!("column '{}': {e}", column.name),
             })?;
         replaced.push((column.name.as_str(), encoded));
+    }
+    if upgrade_to_native {
+        let mut doc = crate::data::executor::doc_format::decode_document_value(&body)?;
+        if let Value::Object(fields) = &mut doc {
+            coerce_declared_row(fields, declared)?;
+            return zerompk::to_msgpack_vec(&doc).map_err(|e| crate::Error::Serialization {
+                format: "msgpack".into(),
+                detail: format!("coerced native body: {e}"),
+            });
+        }
+        return Ok(body);
     }
     if replaced.is_empty() {
         return Ok(body);
@@ -173,25 +193,10 @@ pub(crate) fn coerce_declared_body(
     Ok(nodedb_query::msgpack_scan::merge_fields(&body, &pairs))
 }
 
-/// Re-type every declared field of a decoded document, in place.
-pub(crate) fn coerce_declared_doc(
-    doc: &mut serde_json::Value,
-    declared: &[DeclaredColumn],
-) -> crate::Result<()> {
-    if declared.is_empty() {
-        return Ok(());
-    }
-    let Some(object) = doc.as_object_mut() else {
-        return Ok(());
-    };
-    for column in declared {
-        let Some(slot) = object.get_mut(&column.name) else {
-            continue;
-        };
-        let coerced = coerce_declared(&Value::from(slot.clone()), column)?;
-        *slot = serde_json::Value::from(coerced);
-    }
-    Ok(())
+/// Whether `field` is a MessagePack string: `fixstr`, `str8`, `str16` or
+/// `str32`.
+fn is_msgpack_text(field: &[u8]) -> bool {
+    matches!(field.first(), Some(0xa0..=0xbf | 0xd9..=0xdb))
 }
 
 /// Re-type every declared field of a decoded row, in place.

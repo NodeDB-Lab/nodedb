@@ -63,8 +63,10 @@ fn drop_key_marks(text: &str, mark: &str) -> String {
     while let Some(at) = rest.find(mark) {
         out.push_str(&rest[..at]);
         let after = &rest[at + mark.len()..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        match after[digits..].strip_prefix(':') {
+        // The key of a relation's column has a tag before its position.
+        let number = after.strip_prefix('r').unwrap_or(after);
+        let digits = number.bytes().take_while(u8::is_ascii_digit).count();
+        match number[digits..].strip_prefix(':') {
             Some(tail) if digits > 0 => rest = tail,
             Some(_) | None => {
                 out.push_str(mark);

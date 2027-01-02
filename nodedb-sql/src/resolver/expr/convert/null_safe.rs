@@ -203,6 +203,7 @@ fn declared_type(data_type: &SqlDataType) -> Option<&'static str> {
         SqlDataType::Vector(_) => "vector",
         SqlDataType::Geometry => "geometry",
         SqlDataType::Json => "json",
+        SqlDataType::Duration => "interval",
     })
 }
 
@@ -220,6 +221,9 @@ fn cast_type(cast: &CastType) -> Option<&'static str> {
         CastType::Timestamp => "timestamp without time zone",
         CastType::Timestamptz => "timestamp with time zone",
         CastType::Duration => "interval",
+        CastType::Json => "json",
+        CastType::Jsonb => "jsonb",
+        CastType::Date => "date",
     })
 }
 

@@ -6,10 +6,11 @@
 use nodedb_physical::physical_plan::{DocumentOp, ResolvedSumTarget};
 
 use super::lookup::{
-    PeriodLockScope, lookup_period_surrogate, period_key_text, refuse_closed_targets,
+    PeriodLockScope, body_period_key, lookup_period_surrogate, period_key_text_value,
+    refuse_closed_targets,
 };
-use crate::control::planner::materialized_sum::recon::recon_point_row;
-use crate::control::planner::materialized_sum::{ResolvedTargets, join_value_from_body};
+use crate::control::planner::materialized_sum::recon::recon_point_row_value;
+use crate::control::planner::materialized_sum::{ResolvedTargets, SourceCoercer};
 use crate::control::security::catalog::PeriodLockDef;
 
 /// The period value a single-row gated write carries, or `None` when the
@@ -18,8 +19,9 @@ use crate::control::security::catalog::PeriodLockDef;
 /// which resolves through [`resolve_batch_period_values`] instead.
 ///
 /// A body-carrying write (`PointPut`/`PointInsert`/`Upsert`) reads the value
-/// off its submitted body. `PointDelete` carries no body, so its value comes
-/// off the row it is about to remove.
+/// off its submitted body after generated-column materialization and declared
+/// type coercion. `PointDelete` carries no body, so its value comes off the
+/// row it is about to remove.
 pub(super) async fn singular_period_value(
     scope: &PeriodLockScope<'_>,
     op: &DocumentOp,
@@ -29,7 +31,16 @@ pub(super) async fn singular_period_value(
     match op {
         DocumentOp::PointPut { value, .. }
         | DocumentOp::PointInsert { value, .. }
-        | DocumentOp::Upsert { value, .. } => Ok(join_value_from_body(value, &def.period_column)),
+        | DocumentOp::Upsert { value, .. } => {
+            let coercer = SourceCoercer::for_collection(
+                scope.state,
+                scope.tenant_id,
+                scope.database_id,
+                collection,
+            )?;
+            let crs = crate::control::crs_context::crs_context_for(scope.state);
+            body_period_key(&coercer, value, &def.period_column, &crs)
+        }
         DocumentOp::PointDelete {
             document_id,
             surrogate,
@@ -39,7 +50,7 @@ pub(super) async fn singular_period_value(
             let Some(surrogate) = surrogate else {
                 return Ok(None);
             };
-            let row = recon_point_row(
+            let row = recon_point_row_value(
                 scope.state,
                 scope.tenant_id,
                 scope.database_id,
@@ -51,7 +62,7 @@ pub(super) async fn singular_period_value(
             .await?;
             Ok(row
                 .as_ref()
-                .and_then(|row| period_key_text(row, &def.period_column)))
+                .and_then(|row| period_key_text_value(row, &def.period_column)))
         }
         // `period_lock_gated_collection` only routes these eight variants
         // here, and the caller handles `BatchInsert`, `PointUpdate`,
@@ -94,9 +105,12 @@ pub(super) async fn resolve_batch_period_values(
     bodies: &[&[u8]],
     def: &PeriodLockDef,
 ) -> crate::Result<Vec<ResolvedSumTarget>> {
+    let coercer =
+        SourceCoercer::for_collection(scope.state, scope.tenant_id, scope.database_id, collection)?;
+    let crs = crate::control::crs_context::crs_context_for(scope.state);
     let mut resolved = ResolvedTargets::new();
     for body in bodies {
-        let Some(period_key) = join_value_from_body(body, &def.period_column) else {
+        let Some(period_key) = body_period_key(&coercer, body, &def.period_column, &crs)? else {
             continue;
         };
         resolved

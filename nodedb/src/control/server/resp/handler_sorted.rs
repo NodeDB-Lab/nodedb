@@ -15,6 +15,7 @@ use nodedb_types::QualifiedCollection;
 use super::codec::RespValue;
 use super::command::RespCommand;
 use super::handler::{dispatch_kv, dispatch_kv_write};
+use super::key_normalize::{normalize_resp_key, normalize_resp_key_str, normalize_resp_keys};
 use super::payload::{payload_field_i64, payload_json};
 use super::redaction::resp_redaction;
 use super::session::RespSession;
@@ -87,6 +88,10 @@ pub(super) async fn handle_zadd(
             Ok(member) => member,
             Err(reply) => return reply,
         };
+        let member = match normalize_resp_key_str(state, session, &member) {
+            Ok(member) => member,
+            Err(e) => return RespValue::from_error(&e),
+        };
         members.push((score, member));
         i += 2;
     }
@@ -152,7 +157,10 @@ pub(super) async fn handle_zrem(
         return RespValue::err("ERR wrong number of arguments for 'zrem' command");
     }
 
-    let keys: Vec<Vec<u8>> = cmd.args.clone();
+    let keys = match normalize_resp_keys(state, session, &cmd.args) {
+        Ok(keys) => keys,
+        Err(e) => return RespValue::from_error(&e),
+    };
     let plan = PhysicalPlan::Kv(KvOp::Delete {
         collection: QualifiedCollection::new(
             crate::types::DatabaseId::DEFAULT,
@@ -182,13 +190,17 @@ pub(super) async fn handle_zrank(
     session: &RespSession,
     state: &SharedState,
 ) -> RespValue {
-    let Some(member) = cmd.arg(0) else {
+    let Some(raw_member) = cmd.arg(0) else {
         return RespValue::err("ERR wrong number of arguments for 'zrank' command");
+    };
+    let primary_key = match normalize_resp_key(state, session, raw_member) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
     };
 
     let plan = PhysicalPlan::Kv(KvOp::SortedIndexRank {
         index_name: session.collection.clone(),
-        primary_key: member.to_vec(),
+        primary_key,
         system_time: nodedb_types::SystemTimeScope::Current,
     });
 
@@ -323,8 +335,12 @@ pub(super) async fn handle_zscore(
     session: &RespSession,
     state: &SharedState,
 ) -> RespValue {
-    let Some(member) = cmd.arg(0) else {
+    let Some(raw_member) = cmd.arg(0) else {
         return RespValue::err("ERR wrong number of arguments for 'zscore' command");
+    };
+    let primary_key = match normalize_resp_key(state, session, raw_member) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
     };
 
     // Resolved once for this command, before the dispatch whose value it covers.
@@ -335,7 +351,7 @@ pub(super) async fn handle_zscore(
 
     let plan = PhysicalPlan::Kv(KvOp::SortedIndexScore {
         index_name: session.collection.clone(),
-        primary_key: member.to_vec(),
+        primary_key,
         system_time: nodedb_types::SystemTimeScope::Current,
     });
 

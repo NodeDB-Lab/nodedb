@@ -96,9 +96,10 @@ impl CoreLoop {
                 continue;
             };
             entries.extend(balanced::entries_for(
+                collection,
                 &def,
                 &RowImages::Delete { old_doc: &doc },
-            ));
+            )?);
         }
         Ok(entries)
     }
@@ -124,36 +125,38 @@ impl CoreLoop {
                 continue;
             };
             entries.extend(balanced::entries_for(
+                collection,
                 &def,
                 &RowImages::Update {
                     old_doc: &old_doc,
                     new_doc: &new_doc,
                 },
-            ));
+            )?);
         }
         Ok(entries)
     }
 
     /// The entries a statement's UPDATEs contribute, from image pairs the
-    /// caller already holds as decoded documents.
-    pub(in crate::data::executor) fn balanced_entries_for_json_updates(
+    /// caller already holds as typed documents.
+    pub(in crate::data::executor) fn balanced_entries_for_updates(
         &self,
         database_id: u64,
         tid: u64,
         collection: &str,
-        images: &[(&serde_json::Value, &serde_json::Value)],
-    ) -> Vec<BalancedEntry> {
+        images: &[(&nodedb_types::Value, &nodedb_types::Value)],
+    ) -> crate::Result<Vec<BalancedEntry>> {
         let Some(def) = self.balanced_def(database_id, tid, collection) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut entries = Vec::new();
         for (old_doc, new_doc) in images {
             entries.extend(balanced::entries_for(
+                collection,
                 &def,
                 &RowImages::Update { old_doc, new_doc },
-            ));
+            )?);
         }
-        entries
+        Ok(entries)
     }
 
     /// Decode a stored body in the collection's own storage mode.
@@ -166,13 +169,13 @@ impl CoreLoop {
         tid: u64,
         collection: &str,
         stored: &[u8],
-    ) -> crate::Result<Option<serde_json::Value>> {
+    ) -> crate::Result<Option<nodedb_types::Value>> {
         // The judged config decodes in the core's current storage mode.
         let Some(config) =
             self.judged_doc_config_of(DatabaseId::new(database_id), TenantId::new(tid), collection)
         else {
             return Ok(None);
         };
-        self.decode_stored_document(config, stored).map(Some)
+        self.decode_stored_value(config, stored).map(Some)
     }
 }

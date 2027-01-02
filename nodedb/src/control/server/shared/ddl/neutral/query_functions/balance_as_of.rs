@@ -16,8 +16,8 @@ use crate::types::{DatabaseId, TraceId};
 use super::super::super::result::{DdlError, DdlResult};
 use super::super::read_gate::CollectionReadGate;
 use super::helpers::{
-    err, parse_timestamp_secs, refuse_error_status, scan_rows, single_result, value_text,
-    value_to_decimal,
+    canonicalize_key_for_collection, err, parse_timestamp_secs, refuse_error_status, scan_rows,
+    single_result, value_text, value_to_decimal,
 };
 
 pub async fn balance_as_of(
@@ -41,6 +41,13 @@ pub async fn balance_as_of(
     let gate = CollectionReadGate::open(state, identity, database_id, &collection)?;
     gate.require_document_engine(&collection, "BALANCE_AS_OF")?;
     gate.refuse_if_field_redacted(&collection, &column, "the as-of balance")?;
+
+    let catalog = state.credentials.catalog();
+    let coll = catalog
+        .get_collection(database_id, tenant_id.as_u64(), &collection)
+        .map_err(|e| DdlError::from_error(&e))?
+        .ok_or_else(|| err("42P01", &format!("collection '{collection}' not found")))?;
+    let key = canonicalize_key_for_collection(&coll, None, &key);
 
     // Read current balance from the target document.
     let vshard = nodedb_types::CollectionKey::from_bare(database_id, &collection).vshard();
@@ -99,12 +106,6 @@ pub async fn balance_as_of(
     };
 
     // Find materialized sum definitions to know the source collection and value_expr.
-    let catalog = state.credentials.catalog();
-    let coll = catalog
-        .get_collection(database_id, tenant_id.as_u64(), &collection)
-        .map_err(|e| DdlError::from_error(&e))?
-        .ok_or_else(|| err("42P01", &format!("collection '{collection}' not found")))?;
-
     let Some(mat_def) = coll
         .materialized_sums
         .iter()

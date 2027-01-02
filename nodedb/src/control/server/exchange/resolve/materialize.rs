@@ -173,6 +173,8 @@ pub(super) async fn materialize_providers(
             right_rls_filters,
             left_scan_filters,
             right_scan_filters,
+            left_rows,
+            right_rows,
         }) => {
             let left_input = match left_input {
                 Some(p) => Some(Box::new(
@@ -218,6 +220,8 @@ pub(super) async fn materialize_providers(
                 right_rls_filters,
                 left_scan_filters,
                 right_scan_filters,
+                left_rows,
+                right_rows,
             }))
         }
 
@@ -317,6 +321,7 @@ pub(super) async fn materialize_providers(
         // providers nested in the subquery body are filled before resolution.
         PhysicalPlan::Query(QueryOp::PostProcess {
             input,
+            input_rows,
             filters,
             projection,
             computed_columns,
@@ -330,6 +335,7 @@ pub(super) async fn materialize_providers(
                 Box::pin(materialize_providers(state, identity, database_id, *input)).await?;
             Ok(PhysicalPlan::Query(QueryOp::PostProcess {
                 input: Box::new(input),
+                input_rows,
                 filters,
                 projection,
                 computed_columns,

@@ -73,20 +73,6 @@ pub(super) fn decode_document(bytes: &[u8]) -> crate::Result<serde_json::Value> 
     sonic_rs::from_slice(bytes).map_err(|e| decode_err("json", e))
 }
 
-/// Render a document body as client JSON.
-///
-/// A native object (`[7, {...}]`) renders through
-/// `crate::util::wire_json::value_to_wire_json`, the renderer every typed
-/// value takes to a client: a Decimal is a JSON string of its exact digits and
-/// scale, an instant its ISO 8601 text. A plain map or JSON body renders as [`decode_document`]
-/// reads it. A native body that does not decode is an error.
-pub(super) fn render_document_json(bytes: &[u8]) -> crate::Result<serde_json::Value> {
-    match super::response_codec::render_native_body_json(bytes)? {
-        Some(json) => Ok(json),
-        None => decode_document(bytes),
-    }
-}
-
 /// Decode a stored row that may be schemaless (MessagePack/JSON) or a strict
 /// collection's Binary Tuple, dispatching on whether a schema was given.
 /// `context` names the caller in the error message.

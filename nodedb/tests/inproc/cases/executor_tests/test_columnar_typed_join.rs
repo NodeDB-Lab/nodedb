@@ -183,6 +183,8 @@ fn hash_join(left: Box<PhysicalPlan>, right: Box<PhysicalPlan>, key: &str) -> Ph
         right_rls_filters: Vec::new(),
         left_scan_filters: Vec::new(),
         right_scan_filters: Vec::new(),
+        left_rows: Default::default(),
+        right_rows: Default::default(),
     })
 }
 

@@ -117,6 +117,11 @@ pub enum SqlError {
     #[error("{detail}")]
     WindowingError { detail: String },
 
+    /// `ntile(n)` called with `n <= 0`. PostgreSQL rejects the same input with
+    /// SQLSTATE `22014` (`invalid_argument_for_ntile_function`).
+    #[error("{detail}")]
+    InvalidNtileArgument { detail: String },
+
     /// A clause takes a value of a type it cannot use, such as a WHERE whose
     /// value is no boolean. PostgreSQL rejects the same input with SQLSTATE
     /// `42804` (`datatype_mismatch`).
@@ -212,6 +217,15 @@ pub enum SqlError {
     /// same text.
     #[error("invalid input syntax for type {type_name}: \"{text}\"")]
     InvalidDatetimeFormat {
+        type_name: &'static str,
+        text: String,
+    },
+
+    /// A typed date or timestamp literal has an out-of-range calendar field,
+    /// such as `DATE '2024-02-30'`. Rendered as SQLSTATE `22008`
+    /// (`datetime_field_overflow`).
+    #[error("date/time field value out of range for type {type_name}: \"{text}\"")]
+    DatetimeFieldOverflow {
         type_name: &'static str,
         text: String,
     },

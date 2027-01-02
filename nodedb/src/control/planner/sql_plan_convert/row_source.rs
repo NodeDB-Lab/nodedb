@@ -8,7 +8,9 @@ use nodedb_types::SystemTimeScope;
 
 use crate::bridge::envelope::PhysicalPlan;
 use crate::types::TenantId;
-use nodedb_physical::physical_plan::{DocumentOp, DocumentPageSource, QuerySource, RowSource};
+use nodedb_physical::physical_plan::{
+    DocumentOp, DocumentPageSource, QuerySource, RowSource, SideRows,
+};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
 use super::body::convert_body_to_single_plan;
@@ -128,6 +130,12 @@ pub(super) fn lower_row_source(
     Ok(RowSource::Query(QuerySource {
         plan: Box::new(convert_body_to_single_plan(source, tenant_id, ctx)?),
         column_map: super::aggregate::serialize_column_map(&output_map)?,
+        // A mapped row is read by the output keys of the SELECT itself.
+        rows: if maps.output.is_empty() {
+            SideRows::Derived
+        } else {
+            SideRows::Plain
+        },
     }))
 }
 

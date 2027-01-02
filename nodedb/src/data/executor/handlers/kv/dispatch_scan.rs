@@ -31,6 +31,7 @@ impl CoreLoop {
             surrogate_ceiling,
             system_time,
             sync_envelopes,
+            include_cursor,
         } = op
         else {
             return self.response_error(
@@ -57,6 +58,7 @@ impl CoreLoop {
                 surrogate_ceiling: *surrogate_ceiling,
                 system_time: *system_time,
                 sync_envelopes: *sync_envelopes,
+                include_cursor: *include_cursor,
             },
         )
     }

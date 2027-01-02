@@ -49,6 +49,7 @@ fn kv_clone_rewrite_clamps_system_time_and_rejects_all_versions() {
         surrogate_ceiling: None,
         system_time: SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: false,
     });
     let PhysicalPlan::Kv(KvOp::Scan { system_time, .. }) = (match rewrite_kv(
         &scan_current,
@@ -80,6 +81,7 @@ fn kv_clone_rewrite_clamps_system_time_and_rejects_all_versions() {
         surrogate_ceiling: None,
         system_time: SystemTimeScope::AsOf(500),
         sync_envelopes: false,
+        include_cursor: false,
     });
     let PhysicalPlan::Kv(KvOp::Scan { system_time, .. }) = (match rewrite_kv(
         &scan_earlier,
@@ -111,6 +113,7 @@ fn kv_clone_rewrite_clamps_system_time_and_rejects_all_versions() {
         surrogate_ceiling: None,
         system_time: SystemTimeScope::AllVersions,
         sync_envelopes: false,
+        include_cursor: false,
     });
     assert!(matches!(
         rewrite_kv(

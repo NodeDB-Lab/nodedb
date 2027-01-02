@@ -22,7 +22,8 @@
 
 use nodedb_sql::types::{
     CtePlan, DocumentIndexLookupPlan, LateralLoopPlan, LateralOnSubquery, LateralTopKPlan,
-    Projection, SqlPlan, TimeseriesScanPlan, VectorPrimaryDeletePlan, VectorPrimaryUpdatePlan,
+    Projection, RangeScanPlan, SqlPlan, TimeseriesScanPlan, VectorPrimaryDeletePlan,
+    VectorPrimaryUpdatePlan,
 };
 
 use super::rekey::{RowKeys, is_lateral_hash_inner, is_merged_body, rekey_lateral_inner};
@@ -118,7 +119,13 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
             alias,
             projection,
             ..
-        } => stored_read(collection, alias.as_deref(), projection, definitions),
+        }
+        | SqlPlan::RangeScan(RangeScanPlan {
+            collection,
+            alias,
+            projection,
+            ..
+        }) => stored_read(collection, alias.as_deref(), projection, definitions),
         SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection,
             projection,
@@ -284,8 +291,7 @@ fn walk_children(plan: &mut SqlPlan, definitions: &[Definition]) -> Children {
         }
         // The other plans read no input whose rows carry an output under
         // another key.
-        SqlPlan::RangeScan(_)
-        | SqlPlan::SpatialScan { .. }
+        SqlPlan::SpatialScan { .. }
         | SqlPlan::VectorSearch { .. }
         | SqlPlan::MultiVectorSearch { .. }
         | SqlPlan::SparseSearch { .. }
@@ -392,6 +398,9 @@ fn side_of(plan: &mut SqlPlan, definitions: &[Definition], lateral_inner: bool) 
     }
     | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan {
         collection, alias, ..
+    })
+    | SqlPlan::RangeScan(RangeScanPlan {
+        collection, alias, ..
     }) = plan
     {
         Some(alias.clone().unwrap_or_else(|| collection.clone()))
@@ -421,7 +430,8 @@ fn lateral_outer(
 fn read_projection_mut(plan: &mut SqlPlan) -> &mut [Projection] {
     if let SqlPlan::Scan { projection, .. }
     | SqlPlan::PointGet { projection, .. }
-    | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan { projection, .. }) = plan
+    | SqlPlan::DocumentIndexLookup(DocumentIndexLookupPlan { projection, .. })
+    | SqlPlan::RangeScan(RangeScanPlan { projection, .. }) = plan
     {
         projection
     } else {

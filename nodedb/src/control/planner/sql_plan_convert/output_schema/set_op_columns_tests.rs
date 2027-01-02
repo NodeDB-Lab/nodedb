@@ -98,7 +98,9 @@ fn keys(columns: &[&str]) -> Vec<String> {
 }
 
 fn columns_of(branch: &SqlPlan) -> Vec<String> {
-    set_op_branch_columns(branch, &Catalog, DB).expect("branch columns")
+    set_op_branch(branch, &Catalog, DB)
+        .expect("branch columns")
+        .columns
 }
 
 #[test]
@@ -138,8 +140,9 @@ fn a_strict_star_of_another_arity_is_refused() {
 fn a_schemaless_star_declares_no_positions() {
     assert!(columns_of(&star("loose")).is_empty());
     assert!(
-        set_op_branch_columns(&star("strict"), &NoCollectionCatalog, DB)
+        set_op_branch(&star("strict"), &NoCollectionCatalog, DB)
             .expect("branch columns")
+            .columns
             .is_empty()
     );
 }

@@ -143,14 +143,14 @@ fn empty_entries_ok() {
 }
 
 #[test]
-fn extract_entry_from_json() {
-    let doc = serde_json::json!({
+fn read_entry_from_typed_float_amount() {
+    let doc = nodedb_types::Value::from(serde_json::json!({
         "journal_id": "j-001",
         "entry_type": "DEBIT",
         "amount": 100.50,
         "account_id": "cash"
-    });
-    let entry = extract_entry(&test_def(), &doc).unwrap();
+    }));
+    let entry = read_entry(&test_def(), &doc).unwrap().unwrap();
     assert_eq!(entry.group_key, "j-001");
     assert_eq!(entry.entry_type, "DEBIT");
     // f64 conversion: 100.50 → Decimal
@@ -158,34 +158,104 @@ fn extract_entry_from_json() {
 }
 
 #[test]
-fn extract_entry_string_amount() {
-    let doc = serde_json::json!({
+fn read_entry_string_amount() {
+    let doc = nodedb_types::Value::from(serde_json::json!({
         "journal_id": "j-002",
         "entry_type": "CREDIT",
         "amount": "250.75"
-    });
-    let entry = extract_entry(&test_def(), &doc).unwrap();
+    }));
+    let entry = read_entry(&test_def(), &doc).unwrap().unwrap();
     assert_eq!(entry.amount, d("250.75"));
 }
 
 #[test]
-fn extract_entry_missing_field() {
-    let doc = serde_json::json!({"journal_id": "j-001"});
-    assert!(extract_entry(&test_def(), &doc).is_none());
+fn read_entry_missing_field() {
+    let doc = nodedb_types::Value::from(serde_json::json!({"journal_id": "j-001"}));
+    assert!(read_entry(&test_def(), &doc).unwrap().is_none());
 }
 
-fn leg(entry_type: &str, amount: &str) -> serde_json::Value {
-    serde_json::json!({
+fn leg(entry_type: &str, amount: &str) -> nodedb_types::Value {
+    nodedb_types::Value::from(serde_json::json!({
         "journal_id": "j-001",
         "entry_type": entry_type,
         "amount": amount,
-    })
+    }))
+}
+
+#[test]
+fn read_entry_handles_integer_uuid_and_decimal() {
+    use std::collections::HashMap;
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let int_row = nodedb_types::Value::Object(HashMap::from([
+        ("journal_id".into(), nodedb_types::Value::Integer(101)),
+        (
+            "entry_type".into(),
+            nodedb_types::Value::String("DEBIT".into()),
+        ),
+        (
+            "amount".into(),
+            nodedb_types::Value::Decimal(d("123456789012345678.95")),
+        ),
+    ]));
+    let e_int = read_entry(&test_def(), &int_row)
+        .expect("readable")
+        .expect("integer group key");
+    assert_eq!(e_int.group_key, "101");
+    assert_eq!(e_int.amount, d("123456789012345678.95"));
+
+    let uuid_row = nodedb_types::Value::Object(HashMap::from([
+        ("journal_id".into(), nodedb_types::Value::Uuid(uuid.into())),
+        (
+            "entry_type".into(),
+            nodedb_types::Value::String("CREDIT".into()),
+        ),
+        ("amount".into(), nodedb_types::Value::Decimal(d("50.25"))),
+    ]));
+    let e_uuid = read_entry(&test_def(), &uuid_row)
+        .expect("readable")
+        .expect("uuid group key");
+    assert_eq!(e_uuid.group_key, uuid);
+    assert_eq!(e_uuid.amount, d("50.25"));
+
+    // DECIMAL, TIMESTAMP, TIMESTAMPTZ, DURATION, and BYTEA group keys use
+    // `index_value_text`, so none fail open and `10.00` matches `10`.
+    let ts = nodedb_types::NdbDateTime::parse("2024-01-01T02:00:00").expect("ts");
+    let tstz = nodedb_types::NdbDateTime::parse("2024-01-01T02:00:00Z").expect("tstz");
+    let dur = nodedb_types::NdbDuration::from_micros(3_600_000_000);
+    for (key_val, expected_key) in [
+        (nodedb_types::Value::Decimal(d("10.00")), "10"),
+        (nodedb_types::Value::Decimal(d("10.50")), "10.5"),
+        (
+            nodedb_types::Value::NaiveDateTime(ts),
+            "2024-01-01T02:00:00.000000Z",
+        ),
+        (
+            nodedb_types::Value::DateTime(tstz),
+            "2024-01-01T02:00:00.000000Z",
+        ),
+        (nodedb_types::Value::Duration(dur), "01:00:00"),
+        (nodedb_types::Value::Bytes(vec![0xde, 0xad]), "3q0"),
+    ] {
+        let row = nodedb_types::Value::Object(HashMap::from([
+            ("journal_id".into(), key_val.clone()),
+            (
+                "entry_type".into(),
+                nodedb_types::Value::String("DEBIT".into()),
+            ),
+            ("amount".into(), nodedb_types::Value::Decimal(d("25.00"))),
+        ]));
+        let entry = read_entry(&test_def(), &row)
+            .expect("readable")
+            .unwrap_or_else(|| panic!("group key {key_val:?} must not fail open"));
+        assert_eq!(entry.group_key, expected_key, "{key_val:?}");
+    }
 }
 
 #[test]
 fn insert_contributes_positive() {
     let doc = leg("DEBIT", "100.00");
-    let entries = entries_for(&test_def(), &RowImages::Insert { new_doc: &doc });
+    let entries =
+        entries_for("ledger", &test_def(), &RowImages::Insert { new_doc: &doc }).expect("readable");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].amount, d("100.00"));
 }
@@ -193,7 +263,8 @@ fn insert_contributes_positive() {
 #[test]
 fn delete_contributes_negative() {
     let doc = leg("DEBIT", "100.00");
-    let entries = entries_for(&test_def(), &RowImages::Delete { old_doc: &doc });
+    let entries =
+        entries_for("ledger", &test_def(), &RowImages::Delete { old_doc: &doc }).expect("readable");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].amount, d("-100.00"));
 }
@@ -203,12 +274,14 @@ fn update_contributes_both_legs() {
     let old_doc = leg("DEBIT", "100.00");
     let new_doc = leg("DEBIT", "140.00");
     let entries = entries_for(
+        "ledger",
         &test_def(),
         &RowImages::Update {
             old_doc: &old_doc,
             new_doc: &new_doc,
         },
-    );
+    )
+    .expect("readable");
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].amount, d("-100.00"));
     assert_eq!(entries[1].amount, d("140.00"));
@@ -220,7 +293,12 @@ fn update_contributes_both_legs() {
 #[test]
 fn deleting_one_leg_is_refused() {
     let debit = leg("DEBIT", "100.00");
-    let entries = entries_for(&test_def(), &RowImages::Delete { old_doc: &debit });
+    let entries = entries_for(
+        "ledger",
+        &test_def(),
+        &RowImages::Delete { old_doc: &debit },
+    )
+    .expect("readable");
     assert!(check_balanced("ledger", &test_def(), &entries).is_err());
 }
 
@@ -230,8 +308,11 @@ fn deleting_both_legs_is_allowed() {
     let debit = leg("DEBIT", "100.00");
     let credit = leg("CREDIT", "100.00");
     let def = test_def();
-    let mut entries = entries_for(&def, &RowImages::Delete { old_doc: &debit });
-    entries.extend(entries_for(&def, &RowImages::Delete { old_doc: &credit }));
+    let mut entries =
+        entries_for("ledger", &def, &RowImages::Delete { old_doc: &debit }).expect("readable");
+    entries.extend(
+        entries_for("ledger", &def, &RowImages::Delete { old_doc: &credit }).expect("readable"),
+    );
     assert!(check_balanced("ledger", &def, &entries).is_ok());
 }
 
@@ -243,12 +324,14 @@ fn update_that_unbalances_is_refused() {
     let new_doc = leg("DEBIT", "140.00");
     let def = test_def();
     let entries = entries_for(
+        "ledger",
         &def,
         &RowImages::Update {
             old_doc: &old_doc,
             new_doc: &new_doc,
         },
-    );
+    )
+    .expect("readable");
     assert!(check_balanced("ledger", &def, &entries).is_err());
 }
 
@@ -259,12 +342,14 @@ fn update_that_preserves_amount_is_allowed() {
     let new_doc = leg("DEBIT", "100.00");
     let def = test_def();
     let entries = entries_for(
+        "ledger",
         &def,
         &RowImages::Update {
             old_doc: &old_doc,
             new_doc: &new_doc,
         },
-    );
+    )
+    .expect("readable");
     assert!(check_balanced("ledger", &def, &entries).is_ok());
 }
 
@@ -280,4 +365,43 @@ fn a_group_sum_out_of_range_is_refused() {
             .expect_err("the sum is out of range");
         assert!(matches!(error, crate::Error::NumericValueOutOfRange { .. }));
     }
+}
+
+/// An entry type is compared by its text, so the number `1` is the debit `1`.
+/// A leg whose amount is no number has no weight, and the write is refused.
+/// A stored row like that can still be removed.
+#[test]
+fn a_leg_the_definition_cannot_read_is_refused() {
+    let def = BalancedDef {
+        debit_value: "1".into(),
+        credit_value: "2".into(),
+        ..test_def()
+    };
+    let row = |amount: serde_json::Value| {
+        nodedb_types::Value::from(serde_json::json!({
+            "journal_id": "j",
+            "entry_type": 1,
+            "amount": amount,
+        }))
+    };
+    let readable = row(serde_json::json!(50));
+    let entries =
+        entries_for("ledger", &def, &RowImages::Insert { new_doc: &readable }).expect("readable");
+    assert!(check_balanced("ledger", &def, &entries).is_err());
+
+    let unreadable = row(serde_json::json!("fifty"));
+    assert!(matches!(
+        entries_for("ledger", &def, &RowImages::Insert { new_doc: &unreadable }),
+        Err(crate::Error::BalanceViolation { detail, .. })
+            if detail == "column 'amount' of a debit or credit row holds fifty, which is no number"
+    ));
+    let removed = entries_for(
+        "ledger",
+        &def,
+        &RowImages::Delete {
+            old_doc: &unreadable,
+        },
+    )
+    .expect("a stored row can be removed");
+    assert!(removed.is_empty());
 }

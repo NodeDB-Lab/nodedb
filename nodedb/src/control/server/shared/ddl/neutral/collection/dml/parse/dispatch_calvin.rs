@@ -83,12 +83,17 @@ async fn route(
         several_writes,
     } = statement;
     let read_vshards = read_vshards_of(reads).map_err(|error| DdlError::from_error(&error))?;
-    // A statement with settlement reads commits through Calvin on any vShard
-    // count: the direct route checks no read.
+    let cross_shard_period_lock =
+        crate::control::planner::period_lock::has_cross_shard_period_lock(state, tasks)
+            .map_err(|error| DdlError::from_error(&error))?;
+    // A statement with settlement reads or a cross-shard period lock commits
+    // through Calvin on any vShard count: the direct route checks no foreign
+    // shard read.
     let through_calvin =
         !crate::control::server::shared::statement_exec::writes_unmaterialized_clone(state, tasks)
             && (several_writes
                 || !reads.is_empty()
+                || cross_shard_period_lock
                 || matches!(
                     classify_dispatch(tasks, &read_vshards),
                     DispatchClass::MultiShard { .. }

@@ -31,6 +31,39 @@ pub(super) fn conditional_function_type(
     None
 }
 
+/// The type of a call whose evaluator returns one kind of value, or NULL.
+/// `None` for any other function.
+pub(super) fn fixed_function_type(
+    name: &str,
+    args: &[SqlExpr],
+    types: ColumnTypes<'_>,
+) -> Option<DdlColType> {
+    // The instant functions return the kind of instant they are given.
+    let instant = |position: usize| {
+        args.get(position)
+            .map(|arg| infer_computed_expr_type_scoped(arg, types))
+            .filter(|ty| matches!(ty, DdlColType::Timestamp | DdlColType::Timestamptz))
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "pg_json_concat" => Some(DdlColType::Jsonb),
+        "pg_json_contains"
+        | "pg_json_contained_by"
+        | "pg_json_has_key"
+        | "pg_json_has_all_keys"
+        | "pg_json_has_any_key"
+        | "json_contains"
+        | "json_exists"
+        | "doc_exists"
+        | "array_contains" => Some(DdlColType::Bool),
+        "length" | "char_length" | "character_length" | "array_length" | "cardinality"
+        | "json_length" | "json_len" | "extract" | "date_part" => Some(DdlColType::Int8),
+        "pg_date_diff" => Some(DdlColType::Int4),
+        "date_trunc" | "datetrunc" => instant(1),
+        "date_add" | "datetime_add" | "date_sub" | "datetime_sub" => instant(0),
+        _ => None,
+    }
+}
+
 /// The widened wire type shared by every non-NULL expression in `exprs`, or
 /// `DdlColType::Text` when none is known or any pair cannot widen safely.
 pub(super) fn common_expr_type<'a>(
@@ -53,7 +86,7 @@ pub(super) fn common_expr_type<'a>(
 
 /// Safely widen two wire types when pgwire text and binary encoders accept
 /// both runtime cell representations under the widened type.
-fn widen_ddl_type(a: DdlColType, b: DdlColType) -> Option<DdlColType> {
+pub(super) fn widen_ddl_type(a: DdlColType, b: DdlColType) -> Option<DdlColType> {
     use DdlColType::{Float4, Float8, Int2, Int4, Int8, Numeric, Timestamp, Timestamptz};
     if a == b {
         return Some(a);

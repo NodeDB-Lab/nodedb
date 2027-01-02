@@ -235,11 +235,156 @@ fn legacy_migration_preserves_text_looks_like_number_or_prefix() {
     for raw in ["123", "007", "true", "s:foo"] {
         let key = format!("0:1:c:f:{raw}:00000001\x0000000000000000000001");
         let rewritten =
-            rewrite_legacy_index_key(&key, &|_, _, _, _, _| LegacyIndexScalarKind::Text)
+            rewrite_legacy_index_key(&key, false, &|entry| Value::String(entry.value.to_string()))
                 .expect("rewritten");
         assert_eq!(
             rewritten,
-            format!("0:1:c:f:s:{raw}:00000001\x0000000000000000000001")
+            format!("0:1:c:f:s:{raw}\x01:00000001\x0000000000000000000001")
         );
+    }
+}
+
+/// The texts `versioned_index_range_bounded` visits, by value.
+fn texts_in(
+    engine: &SparseEngine,
+    texts: &[&str],
+    lower: Option<(&str, bool)>,
+    upper: Option<(&str, bool)>,
+    ascending: bool,
+) -> Vec<String> {
+    let encode = |bound: Option<(&str, bool)>| bound.map(|(v, inc)| (encode_text(v), inc));
+    let (lower, upper) = (encode(lower), encode(upper));
+    let mut seen = Vec::new();
+    engine
+        .versioned_index_range_bounded(
+            VersionedIndexBounded {
+                database_id: 0,
+                tenant: 0,
+                coll: "c",
+                field: "s",
+                lower: lower.as_ref().map(|(v, inc)| (v.as_str(), *inc)),
+                upper: upper.as_ref().map(|(v, inc)| (v.as_str(), *inc)),
+                ascending,
+                sys_cutoff: None,
+            },
+            |k| {
+                seen.push(texts[k.surrogate().as_u32() as usize].to_string());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .expect("range");
+    seen
+}
+
+/// A text that starts another one keeps its place in the order and in a
+/// range, whatever character follows it.
+#[test]
+fn text_ranges_hold_a_value_that_starts_the_bound() {
+    let (_dir, engine) = test_engine();
+    let texts = ["a1", "a", "b", "a b", "aa", "a-1", "", "a:", "a!"];
+    for (at, text) in texts.iter().enumerate() {
+        engine
+            .versioned_index_put(VersionedIndexEntry {
+                database_id: 0,
+                tenant: 0,
+                coll: "c",
+                field: "s",
+                value: &encode_text(text),
+                doc_id: &StorageKey::for_surrogate(nodedb_types::Surrogate::new(at as u32)),
+                sys_from: 1,
+            })
+            .expect("put");
+    }
+    let mut sorted: Vec<&str> = texts.to_vec();
+    sorted.sort_unstable();
+    assert_eq!(texts_in(&engine, &texts, None, None, true), sorted);
+    let reversed: Vec<&str> = sorted.iter().rev().copied().collect();
+    assert_eq!(texts_in(&engine, &texts, None, None, false), reversed);
+    for bound in texts {
+        for inclusive in [false, true] {
+            let below: Vec<&str> = sorted
+                .iter()
+                .copied()
+                .filter(|t| *t < bound || (inclusive && *t == bound))
+                .collect();
+            let above: Vec<&str> = sorted
+                .iter()
+                .copied()
+                .filter(|t| *t > bound || (inclusive && *t == bound))
+                .collect();
+            assert_eq!(
+                texts_in(&engine, &texts, None, Some((bound, inclusive)), true),
+                below,
+                "up to {bound:?}, inclusive {inclusive}"
+            );
+            assert_eq!(
+                texts_in(&engine, &texts, Some((bound, inclusive)), None, true),
+                above,
+                "from {bound:?}, inclusive {inclusive}"
+            );
+        }
+    }
+}
+
+/// A store of format 2 filed a number under its nearest `f64` with a distance,
+/// a decimal as text, and a text with no end mark. Each entry moves to the key
+/// a lookup of the current format asks for, once.
+#[test]
+fn a_store_of_format_2_moves_to_the_current_keys() {
+    let (_dir, engine) = test_engine();
+    let decimal: Value = Value::Decimal("1.10".parse().expect("decimal"));
+    let rows = [
+        ("s:a", Value::String("a".into())),
+        ("s:a b", Value::String("a b".into())),
+        ("s:n:7", Value::String("n:7".into())),
+        ("s:1.10", decimal),
+        ("b:1", Value::Bool(true)),
+        ("n:c0140000000000008000", Value::Integer(5)),
+        ("n:c0040000000000008000", Value::Float(2.5)),
+        ("n:3fffffffffffffff8000", Value::Integer(-2)),
+        ("n:c3400000000000008001", Value::Integer((1 << 53) + 1)),
+        ("n:c3e00000000000007fff", Value::Integer(i64::MAX)),
+    ];
+    let key_of = |at: usize| StorageKey::for_surrogate(nodedb_types::Surrogate::new(at as u32));
+    for (at, (old, _)) in rows.iter().enumerate() {
+        engine
+            .versioned_index_put(VersionedIndexEntry {
+                database_id: 0,
+                tenant: 0,
+                coll: "c",
+                field: "f",
+                value: old,
+                doc_id: &key_of(at),
+                sys_from: 1,
+            })
+            .expect("put");
+    }
+    let txn = engine.db.begin_write().expect("txn");
+    txn.open_table(INDEXES_VERSIONED)
+        .expect("table")
+        .insert(INDEX_FORMAT_VERSION_KEY, b"2".as_slice())
+        .expect("version");
+    txn.commit().expect("commit");
+
+    let typed = |entry: LegacyIndexEntry<'_>| {
+        let stored = &rows[entry.doc_id.surrogate().as_u32() as usize].1;
+        match stored {
+            Value::Bool(_) => Value::Bool(entry.value == "true"),
+            Value::Integer(_) => Value::Integer(entry.value.parse().expect("integer")),
+            Value::Float(_) => Value::Float(entry.value.parse().expect("float")),
+            Value::Decimal(_) => Value::Decimal(entry.value.parse().expect("decimal")),
+            _ => Value::String(entry.value.to_string()),
+        }
+    };
+    engine.migrate_indexes_in_place(typed).expect("migrate");
+    assert!(!engine.index_format_needs_rebuild().expect("version"));
+    // A second start leaves the keys alone.
+    engine.migrate_indexes_in_place(typed).expect("again");
+    for (at, (old, value)) in rows.iter().enumerate() {
+        let key = encode_index_value(value).expect("key");
+        let found = engine
+            .versioned_index_lookup_as_of(0, 0, "c", "f", &key, None)
+            .expect("lookup");
+        assert_eq!(found, [key_of(at)], "{old}");
     }
 }

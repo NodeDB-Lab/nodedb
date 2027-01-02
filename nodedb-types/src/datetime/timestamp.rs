@@ -133,6 +133,36 @@ impl NdbDateTime {
         )
     }
 
+    /// Format as PostgreSQL `timestamp without time zone` text:
+    /// `"2024-03-15 10:30:00"`, or `"2024-03-15 10:30:00.123456"` with
+    /// trailing fractional zeros trimmed.
+    pub fn to_pg_timestamp(&self) -> String {
+        let c = self.components();
+        let mut out = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            c.year, c.month, c.day, c.hour, c.minute, c.second
+        );
+        if c.microsecond != 0 {
+            let mut frac = c.microsecond;
+            let mut width = 6usize;
+            while frac.is_multiple_of(10) {
+                frac /= 10;
+                width -= 1;
+            }
+            use std::fmt::Write as _;
+            let _ = write!(out, ".{frac:0width$}");
+        }
+        out
+    }
+
+    /// Format as PostgreSQL `timestamp with time zone` text in UTC:
+    /// `"2024-03-15 10:30:00+00"`, or `"2024-03-15 10:30:00.123456+00"`.
+    pub fn to_pg_timestamptz(&self) -> String {
+        let mut out = self.to_pg_timestamp();
+        out.push_str("+00");
+        out
+    }
+
     /// Parse from ISO 8601 text.
     ///
     /// Accepts `"2024-03-15T10:30:00Z"`, `"2024-03-15 10:30:00"`,
@@ -364,25 +394,87 @@ fn is_valid_civil(year: i32, month: u32, day: u32, hour: u32, minute: u32, secon
         && second <= 59
 }
 
-/// Parse `YYYY-MM-DD` into its three validated components.
-fn parse_civil_date(s: &str) -> Option<(i32, u32, u32)> {
+/// Failure classifying a strict civil-date parse (`YYYY-MM-DD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateParseError {
+    /// Text does not match `YYYY-MM-DD` (SQLSTATE `22007`).
+    InvalidFormat,
+    /// Syntax is `YYYY-MM-DD`, but month, day, or year is out of calendar range
+    /// (SQLSTATE `22008`).
+    FieldOverflow,
+}
+
+impl NdbDateTime {
+    /// Validate a SQL `DATE` literal (`YYYY-MM-DD`, or a date-time whose date
+    /// part is extracted), distinguishing syntax errors (`22007`) from
+    /// out-of-range calendar fields such as `2024-02-30` (`22008`).
+    ///
+    /// `YYYY/MM/DD` and `YYYYMMDD` spell the same date, as in PostgreSQL.
+    pub fn parse_date_strict(s: &str) -> Result<(i32, u32, u32), DateParseError> {
+        let dashed = dashed_date(s.trim());
+        let trimmed = dashed.as_ref();
+        let date_part = match trimmed.split_once('T').or_else(|| trimmed.split_once(' ')) {
+            Some((date, _)) => {
+                let parsed = parse_civil_date_strict(date)?;
+                // Verify the time/offset tail parses too.
+                if Self::parse(trimmed).is_none() {
+                    return Err(DateParseError::InvalidFormat);
+                }
+                return Ok(parsed);
+            }
+            None => trimmed,
+        };
+        let (year, month, day) = parse_civil_date_strict(date_part)?;
+        if Self::from_civil(year, month, day, 0, 0, 0, 0).is_none() {
+            return Err(DateParseError::FieldOverflow);
+        }
+        Ok((year, month, day))
+    }
+}
+
+/// `text` with its leading `YYYY/MM/DD` or `YYYYMMDD` date written as
+/// `YYYY-MM-DD`. Any other text is unchanged.
+fn dashed_date(text: &str) -> std::borrow::Cow<'_, str> {
+    let end = text.find(['T', ' ']).unwrap_or(text.len());
+    let (date, rest) = text.split_at(end);
+    if date.contains('/') && !date.contains('-') {
+        return format!("{}{rest}", date.replace('/', "-")).into();
+    }
+    if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("{}-{}-{}{rest}", &date[..4], &date[4..6], &date[6..]).into();
+    }
+    text.into()
+}
+
+/// Parse `YYYY-MM-DD` strictly, separating format errors from calendar-range
+/// overflows.
+fn parse_civil_date_strict(s: &str) -> Result<(i32, u32, u32), DateParseError> {
     let mut parts = s.split('-');
     let (Some(year_str), Some(month_str), Some(day_str), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return None;
+        return Err(DateParseError::InvalidFormat);
     };
     let is_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     if !is_digits(year_str) || !is_digits(month_str) || !is_digits(day_str) {
-        return None;
+        return Err(DateParseError::InvalidFormat);
     }
-    let year: i32 = year_str.parse().ok()?;
-    let month: u32 = month_str.parse().ok()?;
-    let day: u32 = day_str.parse().ok()?;
+    let year: i32 = year_str
+        .parse()
+        .map_err(|_| DateParseError::FieldOverflow)?;
+    let month: u32 = month_str
+        .parse()
+        .map_err(|_| DateParseError::FieldOverflow)?;
+    let day: u32 = day_str.parse().map_err(|_| DateParseError::FieldOverflow)?;
     if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
-        return None;
+        return Err(DateParseError::FieldOverflow);
     }
-    Some((year, month, day))
+    Ok((year, month, day))
+}
+
+/// Parse `YYYY-MM-DD` into its three validated components.
+fn parse_civil_date(s: &str) -> Option<(i32, u32, u32)> {
+    parse_civil_date_strict(s).ok()
 }
 
 impl std::fmt::Display for NdbDateTime {

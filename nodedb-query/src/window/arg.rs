@@ -84,7 +84,7 @@ pub(super) fn ntile_count(spec: &WindowFuncSpec) -> Result<Option<usize>, EvalEr
         Some(_) => Err(EvalError::ArgumentValue {
             function: "ntile",
             position: 1,
-            reason: "argument of ntile must be greater than zero".into(),
+            reason: "must be greater than zero".into(),
         }),
     }
 }

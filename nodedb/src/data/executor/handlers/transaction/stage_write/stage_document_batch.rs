@@ -28,8 +28,8 @@ use super::context::StageCtx;
 use crate::bridge::envelope::{ErrorCode, Response, Status};
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::doc_format;
-use crate::data::executor::enforcement::materialized_sum::delta::json_to_decimal;
-use crate::data::executor::handlers::document::read::decode::decode_scanned_document;
+use crate::data::executor::enforcement::materialized_sum::delta::value_to_decimal;
+use crate::data::executor::row_shape::sparse_body_to_native_value;
 use crate::data::executor::sparse_body_format::SparseBodyFormat;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::{TenantId, TxnId};
@@ -246,10 +246,10 @@ impl CoreLoop {
         };
 
         let storage_key = StorageKey::for_surrogate(params.surrogate);
-        let mut target_doc = decode_scanned_document(&current, format.as_format_ref())?;
+        let mut target_doc = sparse_body_to_native_value(&current, format.as_format_ref())?;
         let current_balance = target_doc
             .get(params.column)
-            .and_then(json_to_decimal)
+            .and_then(value_to_decimal)
             .unwrap_or(Decimal::ZERO);
         let balance = crate::query::checked_decimal_add(
             current_balance,
@@ -257,7 +257,7 @@ impl CoreLoop {
             &format!("{}.{}", params.collection, params.column),
         )
         .map_err(ErrorCode::from)?;
-        let Some(object) = target_doc.as_object_mut() else {
+        let nodedb_types::Value::Object(object) = &mut target_doc else {
             return Err(crate::Error::Storage {
                 engine: "materialized_sum".into(),
                 detail: format!(
@@ -267,13 +267,15 @@ impl CoreLoop {
             }
             .into());
         };
-        // A balance is stored as text: `f64` loses digits past 15.
+        // Stored as a typed Decimal so schemaless targets keep both the
+        // balance and every untouched typed column exact on disk.
         object.insert(
             params.column.to_string(),
-            serde_json::Value::String(balance.to_string()),
+            nodedb_types::Value::Decimal(balance),
         );
 
-        let submitted = doc_format::encode_to_msgpack(&target_doc);
+        let submitted =
+            doc_format::encode_typed_resolved_body(&target_doc).map_err(ErrorCode::from)?;
         let identity =
             RowIdentity::of_stored_row(&submitted, params.declared_primary_key, storage_key);
         let valid = self.stage_resolve_valid(&read_ctx, ValidTimeChange::default())?;

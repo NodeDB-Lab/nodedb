@@ -106,7 +106,7 @@ fn old_strict_image_after_add_keeps_raw_bytes_and_default_equality_index() {
         );
         assert_eq!(
             core.sparse
-                .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:ready", None)
+                .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:ready\x01", None)
                 .unwrap(),
             vec![row().storage_key]
         );
@@ -165,13 +165,13 @@ fn dropped_columns_leave_read_projections_and_indexes_but_remain_in_accepted_ima
     );
     assert!(
         core.sparse
-            .versioned_index_lookup_as_of(0, TID, COLL, "obsolete", "s:before", None)
+            .versioned_index_lookup_as_of(0, TID, COLL, "obsolete", "s:before\x01", None)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
         core.sparse
-            .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:ready", None)
+            .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:ready\x01", None)
             .unwrap(),
         vec![row().storage_key]
     );
@@ -203,19 +203,19 @@ fn historical_strict_image_uses_current_defaults_without_replacing_newer_current
     txn.commit().unwrap();
     assert_eq!(
         core.sparse
-            .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:ready", Some(10))
+            .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:ready\x01", Some(10))
             .unwrap(),
         vec![row().storage_key]
     );
     assert!(
         core.sparse
-            .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:ready", None)
+            .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:ready\x01", None)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
         core.sparse
-            .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:newer", None)
+            .versioned_index_lookup_as_of(0, TID, COLL, "status", "s:newer\x01", None)
             .unwrap(),
         vec![row().storage_key]
     );

@@ -125,7 +125,8 @@ pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -
             SqlValue::Timestamptz(_) => DdlColType::Timestamptz,
             SqlValue::Decimal(_) => DdlColType::Numeric,
             SqlValue::Uuid(_) => DdlColType::Uuid,
-            // String / Null / Bytes / Array: no certain non-TEXT wire type —
+            SqlValue::Bytes(_) => DdlColType::Bytea,
+            // String / Null / Array: no certain non-TEXT wire type —
             // stay Text.
             _ => DdlColType::Text,
         },
@@ -152,8 +153,16 @@ pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -
                     arithmetic_type(lt, rt)
                 }
             }
-            // `||` is string concatenation.
-            BinaryOp::Concat => DdlColType::Text,
+            // `||` joins two byte strings to bytea. A byte string beside text
+            // is text.
+            BinaryOp::Concat => {
+                let lt = infer_computed_expr_type_scoped(left, types);
+                let rt = infer_computed_expr_type_scoped(right, types);
+                match (lt, rt) {
+                    (DdlColType::Bytea, DdlColType::Bytea) => DdlColType::Bytea,
+                    _ => DdlColType::Text,
+                }
+            }
         },
         SqlExpr::UnaryOp { op, expr } => match op {
             UnaryOp::Not => DdlColType::Bool,
@@ -198,6 +207,9 @@ pub fn infer_computed_expr_type_scoped(expr: &SqlExpr, types: ColumnTypes<'_>) -
         SqlExpr::Function { name, args, .. } => {
             super::output_schema_types_widen::conditional_function_type(name, args, types)
                 .or_else(|| math_function_type(name, args, types))
+                .or_else(|| {
+                    super::output_schema_types_widen::fixed_function_type(name, args, types)
+                })
                 .unwrap_or(DdlColType::Text)
         }
         // Subqueries, wildcards and array literals stay Text.
@@ -255,6 +267,16 @@ fn is_duration_expr(expr: &SqlExpr) -> bool {
                 Some(nodedb_query::CastType::Duration)
             ) || to_type.eq_ignore_ascii_case("INTERVAL")
         }
+        SqlExpr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr,
+        } => is_duration_expr(expr),
+        SqlExpr::BinaryOp { left, op, right } => match op {
+            BinaryOp::Add | BinaryOp::Sub => is_duration_expr(left) && is_duration_expr(right),
+            BinaryOp::Mul => is_duration_expr(left) || is_duration_expr(right),
+            BinaryOp::Div => is_duration_expr(left),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -380,7 +402,14 @@ pub fn cast_type(to_type: &str) -> DdlColType {
         Some(CastType::Uuid) => DdlColType::Uuid,
         Some(CastType::Timestamp) => DdlColType::Timestamp,
         Some(CastType::Timestamptz) => DdlColType::Timestamptz,
-        Some(CastType::String | CastType::Duration) | None => DdlColType::Text,
+        Some(
+            CastType::String
+            | CastType::Duration
+            | CastType::Json
+            | CastType::Jsonb
+            | CastType::Date,
+        )
+        | None => DdlColType::Text,
     }
 }
 
@@ -420,7 +449,17 @@ pub fn infer_aggregate_type(
 
 /// Like [`infer_aggregate_type`], honoring [`ColumnTypes`] qualifier policy.
 pub fn infer_aggregate_type_scoped(agg: &AggregateExpr, types: ColumnTypes<'_>) -> DdlColType {
-    match agg.function.as_str() {
+    aggregate_call_type(&agg.function, &agg.args, types)
+}
+
+/// The type of the aggregate `function` over `args`, called over a group or
+/// over a window.
+pub(super) fn aggregate_call_type(
+    function: &str,
+    args: &[SqlExpr],
+    types: ColumnTypes<'_>,
+) -> DdlColType {
+    match function {
         // A HyperLogLog estimate finalizes to a rounded integer.
         "count" | "approx_count_distinct" => DdlColType::Int8,
         // A t-digest quantile, an interpolated percentile, and every
@@ -430,11 +469,10 @@ pub fn infer_aggregate_type_scoped(agg: &AggregateExpr, types: ColumnTypes<'_>) 
         // The space-saving top-k finalizes to an array of
         // `{item, count, error}` objects.
         "approx_topk" => DdlColType::Json,
-        "min" | "max" => agg.args.first().map_or(DdlColType::Text, |arg| {
+        "min" | "max" => args.first().map_or(DdlColType::Text, |arg| {
             infer_computed_expr_type_scoped(arg, types)
         }),
-        "sum" => match agg
-            .args
+        "sum" => match args
             .first()
             .map(|arg| infer_computed_expr_type_scoped(arg, types))
         {
@@ -446,8 +484,7 @@ pub fn infer_aggregate_type_scoped(agg: &AggregateExpr, types: ColumnTypes<'_>) 
         // PostgreSQL's `avg` is float8 over a float and numeric over an
         // integer or a numeric. The run-time AVG is a float when a float
         // cell is fed, else a numeric. `avg_distinct` is the same.
-        "avg" | "avg_distinct" => match agg
-            .args
+        "avg" | "avg_distinct" => match args
             .first()
             .and_then(|arg| numeric_class(infer_computed_expr_type_scoped(arg, types)))
         {

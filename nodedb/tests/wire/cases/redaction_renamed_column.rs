@@ -12,7 +12,7 @@ const PASSWORD: &str = "redact-rename-secret-1";
 const SSN: &str = "123-45-6789";
 
 /// Statements that return `ssn` under another name, over `{c}`.
-const RENAMED: [&str; 10] = [
+const RENAMED: [&str; 19] = [
     "SELECT ssn AS s FROM {c}",
     "SELECT ssn AS s FROM {c} ORDER BY name",
     "SELECT ssn AS a, ssn AS b FROM {c}",
@@ -23,10 +23,29 @@ const RENAMED: [&str; 10] = [
     "SELECT u.s, b.name FROM (SELECT name, ssn AS s FROM {c}) u JOIN {c} b ON u.name = b.name",
     "SELECT name, (SELECT ssn AS s FROM {c} LIMIT 1) AS q FROM {c}",
     "SELECT name FROM {c} UNION ALL SELECT ssn AS s FROM {c}",
+    "SELECT * FROM (SELECT *, ssn AS m FROM {c}) d",
+    "SELECT d.m, d.name FROM (SELECT *, ssn AS m FROM {c}) d",
+    "SELECT x.m FROM (SELECT * FROM (SELECT *, ssn AS m FROM {c}) d) x",
+    "SELECT d.* FROM (SELECT b.name AS w, t.* FROM {c} t JOIN {c} b ON t.name = b.name) d",
+    "SELECT d.* FROM {c} x LEFT JOIN \
+     (SELECT t.*, b.name AS w FROM {c} t JOIN {c} b ON t.name = b.name) d ON 1 = 1",
+    "WITH d AS (SELECT t.*, b.name AS w FROM {c} t JOIN {c} b ON t.name = b.name) \
+     SELECT d.* FROM {c} x CROSS JOIN d",
+    "SELECT o.* FROM {c} y CROSS JOIN (SELECT d.*, x.name AS v FROM {c} x CROSS JOIN \
+     (SELECT t.*, b.name AS w FROM {c} t JOIN {c} b ON t.name = b.name) d) o",
+    "SELECT x.*, y.name AS v FROM (SELECT * FROM {c} t JOIN {c} b ON t.name = b.name) x \
+     CROSS JOIN {c} y",
+    "SELECT x.* FROM {c} y, LATERAL (SELECT * FROM {c} t JOIN {c} b ON t.name = b.name) x",
 ];
 
+/// A star over a self-join under two more relations. A tail that lists the
+/// renamed column is refused, and rows that hold undeclared fields are masked.
+const NESTED_STAR: &str = "SELECT x.*, y.name AS v FROM (SELECT q.*, 1 AS z FROM \
+     (SELECT * FROM {c} t JOIN {c} b ON t.name = b.name) q) x CROSS JOIN {c} y";
+
 /// Statements that aggregate `ssn` under another name, over `{c}`.
-const AGGREGATED: [&str; 5] = [
+const AGGREGATED: [&str; 6] = [
+    "SELECT max(d.m) FROM (SELECT *, ssn AS m FROM {c}) d",
     "SELECT max(s) FROM (SELECT ssn AS s FROM {c}) z",
     "SELECT count(DISTINCT s) FROM (SELECT ssn AS s FROM {c}) z",
     "SELECT name, max(s) AS m FROM (SELECT name, ssn AS s FROM {c}) z GROUP BY name",
@@ -84,6 +103,20 @@ async fn assert_masked_under_every_name(ddl: &str, collection: &str, insert: &st
             cells.iter().any(|cell| cell == "***"),
             "{sql}: the mask is missing: {cells:?}"
         );
+    }
+
+    let sql = NESTED_STAR.replace("{c}", collection);
+    match client.simple_query(&sql).await {
+        Ok(_) => {
+            let cells: Vec<String> = text_of(&client, &sql).await.concat();
+            assert!(!cells.iter().any(|cell| cell == SSN), "{sql}: {cells:?}");
+            assert!(cells.iter().any(|cell| cell == "***"), "{sql}: {cells:?}");
+        }
+        Err(error) => assert_eq!(
+            error.code().map(|code| code.code()),
+            Some("42501"),
+            "{sql}: {error:?}"
+        ),
     }
 
     // The rule covers one column. A rename of another column stays readable.
@@ -152,6 +185,12 @@ engine_test!(
     "INSERT INTO rn_doc (id, name, ssn) VALUES ('1', 'ali', '123-45-6789')"
 );
 engine_test!(
+    a_collection_with_no_declared_column_masks_a_renamed_column,
+    "rn_open",
+    "CREATE COLLECTION rn_open",
+    "INSERT INTO rn_open (id, name, ssn) VALUES ('1', 'ali', '123-45-6789')"
+);
+engine_test!(
     columnar_masks_a_renamed_column,
     "rn_col",
     "CREATE COLLECTION rn_col (id TEXT PRIMARY KEY, name TEXT, ssn TEXT) \
@@ -206,4 +245,57 @@ async fn a_renamed_column_masks_only_its_own_side_of_a_join() {
     let sql = "SELECT u.ssn AS s, b.s AS t FROM rn_u u JOIN rn_b b ON u.id = b.id";
     assert_eq!(text_of(&client, sql).await, [["***", "open"]], "{sql}");
     handle.abort();
+}
+
+/// A star over a derived join of two relations that share the ruled name masks
+/// the ruled relation's column, and a second outer join does not reveal a
+/// renamed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_derived_join_star_masks_the_ruled_side() {
+    for (ddl, open) in [
+        (" (id TEXT PRIMARY KEY, g TEXT, ssn TEXT)", false),
+        ("", true),
+    ] {
+        let srv = TestServer::start().await;
+        let with = if open {
+            ""
+        } else {
+            " WITH (engine='document_strict')"
+        };
+        for sql in [
+            format!("CREATE COLLECTION dj_t{ddl}{with}"),
+            format!("CREATE COLLECTION dj_r{ddl}{with}"),
+            format!("INSERT INTO dj_t (id, g, ssn) VALUES ('1', 'x', '{SSN}')"),
+            "INSERT INTO dj_r (id, g, ssn) VALUES ('7', 'x', 'open')".to_string(),
+            format!("CREATE USER dj_reader PASSWORD '{PASSWORD}'"),
+            "GRANT ROLE readwrite TO dj_reader".to_string(),
+            "CREATE REDACTION POLICY dj_mask ON dj_t FOR ROLE readwrite (ssn MASK '***')"
+                .to_string(),
+        ] {
+            srv.exec(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let (client, handle) = srv
+            .connect_as("dj_reader", PASSWORD)
+            .await
+            .unwrap_or_else(|e| panic!("connect as dj_reader: {e}"));
+
+        let sql = "SELECT * FROM (SELECT * FROM dj_t t JOIN dj_r r ON r.g = t.g) q";
+        let cells = text_of(&client, sql).await.concat();
+        assert!(!cells.iter().any(|cell| cell == SSN), "{sql}: {cells:?}");
+        assert!(cells.iter().any(|cell| cell == "***"), "{sql}: {cells:?}");
+        assert!(cells.iter().any(|cell| cell == "open"), "{sql}: {cells:?}");
+
+        for join in ["JOIN", "LEFT JOIN"] {
+            let sql = format!(
+                "SELECT o.* FROM (SELECT * FROM (SELECT id AS k, ssn AS m FROM dj_t) d \
+                 {join} dj_r u ON 1 = 1) o {join} dj_r z ON 1 = 1"
+            );
+            let cells = text_of(&client, &sql).await.concat();
+            assert!(!cells.iter().any(|cell| cell == SSN), "{sql}: {cells:?}");
+            assert!(cells.iter().any(|cell| cell == "***"), "{sql}: {cells:?}");
+        }
+        handle.abort();
+    }
 }

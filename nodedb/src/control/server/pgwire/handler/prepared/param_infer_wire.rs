@@ -32,6 +32,7 @@ pub(super) fn inferred_param_type(inferred: &nodedb_sql::InferredParamType) -> O
         )),
         SqlDataType::Decimal(_)
         | SqlDataType::Uuid
+        | SqlDataType::Duration
         | SqlDataType::Vector(_)
         | SqlDataType::Geometry
         | SqlDataType::Json

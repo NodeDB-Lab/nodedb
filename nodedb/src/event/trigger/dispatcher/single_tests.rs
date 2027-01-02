@@ -45,6 +45,30 @@ fn a_document_image_that_is_not_a_map_is_an_error() {
     assert!(super::row_fields(None, "a").expect("no image").is_none());
 }
 
+#[test]
+fn row_fields_keeps_decimal_timestamp_and_uuid_types() {
+    use std::collections::HashMap;
+
+    use nodedb_types::{NdbDateTime, Value};
+
+    let ts = NdbDateTime::parse("2024-01-01 02:00:00").expect("valid timestamp");
+    let dec: rust_decimal::Decimal = "123456789012345678.95".parse().expect("valid decimal");
+    let uuid = "550e8400-e29b-41d4-a716-446655440000".to_string();
+    let row = HashMap::from([
+        ("id".to_string(), Value::String("r1".into())),
+        ("d".to_string(), Value::Decimal(dec)),
+        ("ts".to_string(), Value::NaiveDateTime(ts)),
+        ("u".to_string(), Value::Uuid(uuid.clone())),
+    ]);
+    let body = nodedb_types::value_to_document_body(&Value::Object(row)).expect("encode body");
+    let fields = super::row_fields(Some(&body), "r1")
+        .expect("decode typed event payload")
+        .expect("row fields");
+    assert_eq!(fields.get("d"), Some(&Value::Decimal(dec)));
+    assert_eq!(fields.get("ts"), Some(&Value::NaiveDateTime(ts)));
+    assert_eq!(fields.get("u"), Some(&Value::Uuid(uuid)));
+}
+
 #[tokio::test]
 async fn deferred_source_fires_async_and_deferred_modes_without_sync() {
     use crate::control::security::catalog::trigger_types::{

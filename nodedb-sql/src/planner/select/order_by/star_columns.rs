@@ -87,6 +87,47 @@ impl<'a> StarColumns<'a> {
         expansion
     }
 
+    /// Qualify a bare column reference with the relation that owns it, so a
+    /// SELECT alias of the same name never shadows the stored column.
+    ///
+    /// Returns `None` when the FROM clause is empty or no relation uniquely
+    /// owns the column.
+    pub(in crate::planner::select) fn qualify_column(
+        &mut self,
+        ident: &ast::Ident,
+    ) -> Result<Option<ast::Expr>> {
+        if self.from.is_empty() {
+            return Ok(None);
+        }
+        let scope = match self.scope.take() {
+            Some(scope) => scope,
+            None => {
+                TableScope::resolve_from(self.catalog, self.functions, self.temporal, self.from)?
+            }
+        };
+        let name = crate::parser::normalize::normalize_ident(ident);
+        let qualified = if let Some(table) = scope.single_table() {
+            if table.info.open_schema || scope.declared_column(None, &name).is_some() {
+                Some(column_expr(table.ref_name(), &name))
+            } else {
+                None
+            }
+        } else {
+            match scope.resolve_bare(&name) {
+                Ok(crate::resolver::columns::BareColumn::Relation(table)) => {
+                    Some(column_expr(table.ref_name(), &name))
+                }
+                Ok(
+                    crate::resolver::columns::BareColumn::Output
+                    | crate::resolver::columns::BareColumn::Outer,
+                )
+                | Err(_) => None,
+            }
+        };
+        self.scope = Some(scope);
+        Ok(qualified)
+    }
+
     /// The columns the star `item` expands into over the relations of
     /// `scope`.
     fn expand_in(&self, scope: &TableScope, item: &ast::SelectItem) -> Result<StarExpansion> {

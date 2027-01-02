@@ -131,14 +131,15 @@ fn read_json_value(c: &mut Cursor<'_>) -> zerompk::Result<serde_json::Value> {
             read_json_map(c, l)
         }
 
-        // fixext8: instants render as ISO 8601, other types as null
+        // fixext8: instants render as ISO 8601, durations as PG interval text, other types as null
         0xD7 => {
             let (ext_type, payload) = c.take_fixext8()?;
             Ok(match instant_from_ext(ext_type, payload) {
                 Some((_, micros)) => {
                     serde_json::Value::String(NdbDateTime::from_micros(micros).to_iso8601())
                 }
-                None => serde_json::Value::Null,
+                None => scalar_ext_json_text(ext_type, payload)
+                    .map_or(serde_json::Value::Null, serde_json::Value::String),
             })
         }
 

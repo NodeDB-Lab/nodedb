@@ -162,6 +162,9 @@ fn unquote_string(raw: &str) -> Cow<'_, str> {
     let Some(rest) = raw.strip_prefix(['E', 'e']) else {
         return unquote(raw, '\'');
     };
+    if let Cow::Owned(plain) = nodedb_types::escape_string::plain_escape_strings(raw) {
+        return Cow::Owned(unquote(&plain, '\'').into_owned());
+    }
     let inner = rest
         .strip_prefix('\'')
         .map(|r| r.strip_suffix('\'').unwrap_or(r))

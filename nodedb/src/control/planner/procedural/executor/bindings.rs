@@ -314,7 +314,7 @@ impl SqlBindingScanner<'_> {
                 .min_by(|(left, _), (right, _)| left.cmp(right))
                 .map(|(_, value)| value)
         })?;
-        Some((value.to_sql_literal(), field_end))
+        Some((binding_sql_literal(value), field_end))
     }
 
     fn standalone_replacement(&self, token: &str) -> Option<String> {
@@ -332,6 +332,16 @@ impl SqlBindingScanner<'_> {
         };
         Some(Value::String(value.clone()).to_sql_literal())
     }
+}
+
+/// Format a bound trigger or procedure `Value` as a typed SQL literal when
+/// its plain form would read back as untyped text (`TIMESTAMP`, `TIMESTAMPTZ`,
+/// `UUID`, `BYTEA`, `DURATION`, whole `DECIMAL`).
+pub(crate) fn binding_sql_literal(value: &Value) -> String {
+    nodedb_sql::params::ParamValue::typed_from_value(value)
+        .as_ref()
+        .and_then(nodedb_sql::params_typed::typed_param_sql_literal)
+        .unwrap_or_else(|| value.to_sql_literal())
 }
 
 /// Append a binding's `replacement` text to `output`. A negative value is

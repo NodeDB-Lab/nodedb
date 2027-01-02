@@ -26,7 +26,8 @@ use rust_decimal::Decimal;
 use nodedb_physical::physical_plan::{MaterializedSumBinding, UpdateValue};
 
 use super::materialized_sum_delta::{
-    binding_amount, binding_join_value, checked_decimal_add, checked_decimal_sub,
+    binding_amount, binding_amount_value, binding_join_value, binding_join_value_typed,
+    checked_decimal_add, checked_decimal_sub,
 };
 
 /// One signed contribution a write makes to one target row's running total.
@@ -269,6 +270,154 @@ fn single(
         return Ok(None);
     };
     let amount = binding_amount(binding, doc, crs)?;
+    Ok(Some(BindingDelta {
+        join_value,
+        delta: match sign {
+            Sign::Plus => amount,
+            Sign::Minus => -amount,
+        },
+    }))
+}
+
+/// Typed counterpart of [`binding_image_deltas`] over `nodedb_types::Value`
+/// row images, preserving `Decimal`, `NaiveDateTime`, and `DateTime` tags
+/// during expression evaluation.
+pub fn binding_image_deltas_value(
+    binding: &MaterializedSumBinding,
+    old: Option<&nodedb_types::Value>,
+    new: Option<&nodedb_types::Value>,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Vec<BindingDelta>> {
+    match (old, new) {
+        (None, None) => Ok(Vec::new()),
+        (None, Some(new_doc)) => Ok(single_value(binding, new_doc, Sign::Plus, crs)?
+            .into_iter()
+            .collect()),
+        (Some(old_doc), None) => Ok(single_value(binding, old_doc, Sign::Minus, crs)?
+            .into_iter()
+            .collect()),
+        (Some(old_doc), Some(new_doc)) => {
+            let old_target = binding_join_value_typed(binding, old_doc);
+            let new_target = binding_join_value_typed(binding, new_doc);
+            match (old_target, new_target) {
+                (Some(old_target), Some(new_target)) if old_target == new_target => {
+                    let delta = checked_decimal_sub(
+                        binding_amount_value(binding, new_doc, crs)?,
+                        binding_amount_value(binding, old_doc, crs)?,
+                        &binding.target_collection,
+                    )?;
+                    Ok(vec![BindingDelta {
+                        join_value: new_target,
+                        delta,
+                    }])
+                }
+                (Some(old_target), Some(new_target)) => Ok(vec![
+                    BindingDelta {
+                        join_value: old_target,
+                        delta: -binding_amount_value(binding, old_doc, crs)?,
+                    },
+                    BindingDelta {
+                        join_value: new_target,
+                        delta: binding_amount_value(binding, new_doc, crs)?,
+                    },
+                ]),
+                (Some(old_target), None) => Ok(vec![BindingDelta {
+                    join_value: old_target,
+                    delta: -binding_amount_value(binding, old_doc, crs)?,
+                }]),
+                (None, Some(new_target)) => Ok(vec![BindingDelta {
+                    join_value: new_target,
+                    delta: binding_amount_value(binding, new_doc, crs)?,
+                }]),
+                (None, None) => Ok(Vec::new()),
+            }
+        }
+    }
+}
+
+/// Typed counterpart of [`apply_update_assignments`] over a `nodedb_types::Value`
+/// pre-image.
+pub fn apply_update_assignments_value(
+    doc: &nodedb_types::Value,
+    updates: &[(String, UpdateValue)],
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<nodedb_types::Value> {
+    assign_value(doc, updates, None, crs)
+}
+
+/// Typed counterpart of [`apply_conflict_assignments`] over typed
+/// `nodedb_types::Value` stored and submitted rows.
+pub fn apply_conflict_assignments_value(
+    stored: &nodedb_types::Value,
+    submitted: &nodedb_types::Value,
+    updates: &[(String, UpdateValue)],
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<nodedb_types::Value> {
+    if updates.is_empty() {
+        return Ok(overlay_value(stored, submitted));
+    }
+    assign_value(stored, updates, Some(submitted), crs)
+}
+
+fn assign_value(
+    doc: &nodedb_types::Value,
+    updates: &[(String, UpdateValue)],
+    excluded: Option<&nodedb_types::Value>,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<nodedb_types::Value> {
+    if updates.is_empty() {
+        return Ok(doc.clone());
+    }
+    let mut post = doc.clone();
+    let nodedb_types::Value::Object(object) = &mut post else {
+        return Ok(post);
+    };
+    for (field, value) in updates {
+        match value {
+            UpdateValue::Literal(bytes) => {
+                if let Ok(decoded) = nodedb_types::value_from_msgpack(bytes) {
+                    object.insert(field.clone(), decoded);
+                }
+            }
+            UpdateValue::Expr(expr) => {
+                let evaluated = match excluded {
+                    Some(row) => expr.eval_with_excluded(doc, row, crs),
+                    None => expr.eval(doc, crs),
+                }
+                .map_err(crate::Error::from)?;
+                object.insert(field.clone(), evaluated);
+            }
+        }
+    }
+    Ok(post)
+}
+
+fn overlay_value(
+    stored: &nodedb_types::Value,
+    submitted: &nodedb_types::Value,
+) -> nodedb_types::Value {
+    match (stored, submitted) {
+        (nodedb_types::Value::Object(base), nodedb_types::Value::Object(incoming)) => {
+            let mut merged = base.clone();
+            for (field, value) in incoming {
+                merged.insert(field.clone(), value.clone());
+            }
+            nodedb_types::Value::Object(merged)
+        }
+        _ => submitted.clone(),
+    }
+}
+
+fn single_value(
+    binding: &MaterializedSumBinding,
+    doc: &nodedb_types::Value,
+    sign: Sign,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Option<BindingDelta>> {
+    let Some(join_value) = binding_join_value_typed(binding, doc) else {
+        return Ok(None);
+    };
+    let amount = binding_amount_value(binding, doc, crs)?;
     Ok(Some(BindingDelta {
         join_value,
         delta: match sign {

@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use nodedb::engine::sparse::btree_versioned::display_encoded;
 use nodedb::types::TenantId;
 
 use crate::common::cluster_harness::{TestCluster, TestClusterNode, wait_for, wait_for_async};
@@ -91,7 +92,7 @@ async fn live_index_values(node: &TestClusterNode) -> BTreeSet<String> {
                 .unwrap_or_else(|| panic!("index key {key:?} has no doc id"));
             let live = tag.first() == Some(&0x00);
             let slot = newest
-                .entry((field.to_owned(), value.to_owned(), doc_id.to_owned()))
+                .entry((field.to_owned(), display_encoded(value), doc_id.to_owned()))
                 .or_insert((sys, live));
             if sys >= slot.0 {
                 *slot = (sys, live);
@@ -159,7 +160,7 @@ async fn create_and_drop_index_reach_every_replica() {
     // Every insert wrote its top-level `email` entry, so every row is held.
     let first: BTreeSet<String> = ROWS
         .iter()
-        .map(|(_, email, _)| format!("s:{email}"))
+        .map(|(_, email, _)| (*email).to_owned())
         .collect();
     every_node_serves(&cluster, &first, "after the inserts").await;
 
@@ -195,17 +196,14 @@ async fn create_and_drop_index_reach_every_replica() {
     let second: BTreeSet<String> = ROWS
         .iter()
         .filter(|(_, _, status)| *status == "active")
-        .map(|(id, _, _)| format!("s:{}", second_email(id)))
+        .map(|(id, _, _)| second_email(id))
         .collect();
     every_node_serves(&cluster, &second, "after the second CREATE INDEX").await;
 
     // The partial owner leaves, and the full top-level entries are written
     // again in their own shape.
     exec(&cluster, &format!("DROP INDEX {INDEX}")).await;
-    let all_second: BTreeSet<String> = ROWS
-        .iter()
-        .map(|(id, _, _)| format!("s:{}", second_email(id)))
-        .collect();
+    let all_second: BTreeSet<String> = ROWS.iter().map(|(id, _, _)| second_email(id)).collect();
     every_node_serves(&cluster, &all_second, "after the second DROP INDEX").await;
 
     cluster.shutdown().await;

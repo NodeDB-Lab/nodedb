@@ -33,7 +33,8 @@ pub(in crate::data::executor) struct VectorSearchHit {
 #[derive(Serialize, Clone)]
 pub(in crate::data::executor) struct DocumentRow {
     pub id: String,
-    pub data: serde_json::Value,
+    /// The row object. Each column keeps its stored type.
+    pub data: nodedb_types::Value,
 }
 
 impl zerompk::ToMessagePack for DocumentRow {
@@ -42,7 +43,7 @@ impl zerompk::ToMessagePack for DocumentRow {
         writer.write_string("id")?;
         writer.write_string(&self.id)?;
         writer.write_string("data")?;
-        nodedb_types::json_msgpack::JsonValue(self.data.clone()).write(writer)
+        self.data.write(writer)
     }
 }
 

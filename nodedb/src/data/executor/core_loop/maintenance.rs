@@ -12,8 +12,9 @@ pub(in crate::data::executor) struct SecondaryIndexInputs<'a> {
     pub database_id: u64,
     pub tid: u64,
     pub collection: &'a str,
-    pub old_doc: Option<&'a serde_json::Value>,
-    pub new_doc: &'a serde_json::Value,
+    /// The rows, each field in its stored type.
+    pub old_doc: Option<&'a nodedb_types::Value>,
+    pub new_doc: &'a nodedb_types::Value,
     pub doc_id: &'a StorageKey,
     /// The system-time ordinal of the row version this write appends. Every
     /// index entry the write adds or tombstones carries it.
@@ -258,7 +259,7 @@ impl CoreLoop {
         database_id: u64,
         tid: u64,
         collection: &str,
-        doc: &serde_json::Value,
+        doc: &nodedb_types::Value,
     ) -> Vec<(String, String)> {
         let crs = self.crs_context();
         let mut out = Vec::new();
@@ -289,12 +290,12 @@ fn maybe_lowercase(v: &str, case_insensitive: bool) -> String {
 /// case-insensitive folding the forward write path uses, so the SET diff in
 /// `apply_secondary_indexes_in_txn` compares like-for-like.
 fn index_values_for(
-    doc: &serde_json::Value,
+    doc: &nodedb_types::Value,
     index_path: &crate::engine::document::store::IndexPath,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> std::collections::HashSet<String> {
     if let Some(ref p) = index_path.predicate
-        && !p.evaluate_json(doc, crs)
+        && !p.evaluate(doc, crs)
     {
         return std::collections::HashSet::new();
     }

@@ -27,6 +27,7 @@ use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::normalize_ident;
 use crate::planner::agg_naming::aggregate_output_key;
+use crate::planner::ast_helpers::{single_table_qualifiers, strip_table_qualifiers};
 use crate::resolver::columns::TableScope;
 use crate::types::{AggregateExpr, SqlExpr};
 
@@ -275,6 +276,13 @@ fn register_aggregate(
     name: BindName,
     scope: &TableScope,
 ) -> Result<String> {
+    // A plan over one table names its aggregates without the table's
+    // qualifier. The call here reads the query as written, so it drops the
+    // qualifier too, or `avg(o.n)` misses the `avg(n)` the plan computes.
+    let unqualified = scope
+        .single_table()
+        .map(|table| strip_table_qualifiers(expr, &single_table_qualifiers(table)));
+    let expr = unqualified.as_ref().unwrap_or(expr);
     // The alias is replaced below for a newly registered aggregate, so the
     // placeholder is never observable.
     let mut extracted = extract_aggregates(expr, "", functions, scope)?;

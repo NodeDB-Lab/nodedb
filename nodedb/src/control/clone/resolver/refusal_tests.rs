@@ -56,6 +56,8 @@ fn collector_finds_right_side_join_and_nested_collections() {
         right_rls_filters: Vec::new(),
         left_scan_filters: Vec::new(),
         right_scan_filters: Vec::new(),
+        left_rows: Default::default(),
+        right_rows: Default::default(),
     });
     assert_eq!(
         collect_plan_collections(&hash_join),

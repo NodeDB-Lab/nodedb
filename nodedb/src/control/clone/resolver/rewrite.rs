@@ -215,6 +215,7 @@ async fn rewrite_query(
         }
         QueryOp::PostProcess {
             input,
+            input_rows,
             filters,
             projection,
             computed_columns,
@@ -228,6 +229,7 @@ async fn rewrite_query(
             Ok(rewrap(rewritten, |child| {
                 PhysicalPlan::Query(QueryOp::PostProcess {
                     input: child,
+                    input_rows: *input_rows,
                     filters: filters.clone(),
                     projection: projection.clone(),
                     computed_columns: computed_columns.clone(),

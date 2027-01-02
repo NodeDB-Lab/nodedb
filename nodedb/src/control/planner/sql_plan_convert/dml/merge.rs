@@ -13,7 +13,7 @@ use nodedb_physical::physical_plan::document::merge_types::{
 };
 
 use super::super::expr::sql_expr_to_bridge_expr_qualified;
-use super::super::filter::serialize_filters;
+use super::super::filter::serialize_join_post_filters;
 use super::super::value::{assignments_to_update_values_qualified, sql_value_to_msgpack};
 use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
 
@@ -128,7 +128,9 @@ fn convert_clause(clause: &MergePlanClause) -> crate::Result<MergeClauseOp> {
         MergeClauseKind::NotMatchedBySource => MergeClauseKindOp::NotMatchedBySource,
     };
 
-    let extra_predicate = serialize_filters(&clause.extra_predicate)?;
+    // Arm conditions evaluate against the merged row where target fields are
+    // bare and source fields are keyed `<source_alias>.<col>`.
+    let extra_predicate = serialize_join_post_filters(&clause.extra_predicate)?;
 
     let action = convert_action(&clause.action)?;
 
@@ -165,5 +167,96 @@ fn convert_action(action: &MergePlanAction) -> crate::Result<MergeActionOp> {
             })
         }
         MergePlanAction::DoNothing => Ok(MergeActionOp::DoNothing),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::scan_filter::decode_scan_filters;
+    use nodedb_query::expr::{BinaryOp as BridgeBinaryOp, SqlExpr as BridgeSqlExpr};
+    use nodedb_query::scan_filter::FilterOp;
+    use nodedb_sql::types::{BinaryOp, Filter, FilterExpr, SqlValue};
+
+    #[test]
+    fn merge_clause_expr_predicate_keeps_source_qualifier() {
+        let predicate = SqlExpr::BinaryOp {
+            left: Box::new(SqlExpr::Function {
+                name: "coalesce".into(),
+                args: vec![
+                    SqlExpr::Column {
+                        table: None,
+                        name: "n".into(),
+                    },
+                    SqlExpr::Literal(SqlValue::Int(0)),
+                ],
+                distinct: false,
+            }),
+            op: BinaryOp::Lt,
+            right: Box::new(SqlExpr::Function {
+                name: "coalesce".into(),
+                args: vec![
+                    SqlExpr::Column {
+                        table: Some("s".into()),
+                        name: "n".into(),
+                    },
+                    SqlExpr::Literal(SqlValue::Int(0)),
+                ],
+                distinct: false,
+            }),
+        };
+        let clause = MergePlanClause {
+            kind: MergeClauseKind::Matched,
+            extra_predicate: vec![Filter {
+                expr: FilterExpr::Expr(predicate),
+            }],
+            action: MergePlanAction::Delete,
+        };
+        let op = convert_clause(&clause).expect("convert clause");
+        let filters =
+            decode_scan_filters(&op.extra_predicate, "test").expect("decode scan filters");
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0].op, FilterOp::Expr);
+        let Some(BridgeSqlExpr::BinaryOp {
+            left,
+            op: BridgeBinaryOp::Lt,
+            right,
+        }) = filters[0].expr.as_ref()
+        else {
+            panic!("expected binary comparison expr, got {:?}", filters[0].expr);
+        };
+        let BridgeSqlExpr::Function {
+            args: left_args, ..
+        } = left.as_ref()
+        else {
+            panic!("expected left coalesce, got {left:?}");
+        };
+        let BridgeSqlExpr::Function {
+            args: right_args, ..
+        } = right.as_ref()
+        else {
+            panic!("expected right coalesce, got {right:?}");
+        };
+        assert_eq!(left_args[0], BridgeSqlExpr::Column("n".into()));
+        assert_eq!(right_args[0], BridgeSqlExpr::Column("s.n".into()));
+    }
+
+    #[test]
+    fn merge_not_matched_is_not_null_keeps_source_qualifier() {
+        let clause = MergePlanClause {
+            kind: MergeClauseKind::NotMatched,
+            extra_predicate: vec![Filter {
+                expr: FilterExpr::IsNotNull {
+                    field: "s.n".into(),
+                },
+            }],
+            action: MergePlanAction::DoNothing,
+        };
+        let op = convert_clause(&clause).expect("convert clause");
+        let filters =
+            decode_scan_filters(&op.extra_predicate, "test").expect("decode scan filters");
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0].op, FilterOp::IsNotNull);
+        assert_eq!(filters[0].field, "s.n");
     }
 }

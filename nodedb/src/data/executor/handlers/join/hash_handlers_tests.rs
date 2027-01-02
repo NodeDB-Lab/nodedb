@@ -51,6 +51,7 @@ fn a_join_side_takes_no_bitmap_from_a_kv_sub_plan() {
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
             sync_envelopes: false,
+            include_cursor: false,
         });
     assert!(!super::join_side_takes_bitmap(&sub_plan));
 }

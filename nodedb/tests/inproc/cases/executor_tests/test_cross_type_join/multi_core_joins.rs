@@ -91,6 +91,7 @@ fn multi_core_broadcast_inner_join() {
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
             sync_envelopes: false,
+            include_cursor: false,
         }),
     );
 
@@ -153,6 +154,8 @@ fn multi_core_broadcast_inner_join() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 
@@ -261,6 +264,7 @@ fn multi_core_broadcast_left_join() {
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
             sync_envelopes: false,
+            include_cursor: false,
         }),
     );
 
@@ -311,6 +315,8 @@ fn multi_core_broadcast_left_join() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 
@@ -450,6 +456,7 @@ fn multi_core_broadcast_merge_simulation() {
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: false,
     });
     let payload0 = send_ok(
         &mut core0.core,
@@ -515,6 +522,8 @@ fn multi_core_broadcast_merge_simulation() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         })
     };
 

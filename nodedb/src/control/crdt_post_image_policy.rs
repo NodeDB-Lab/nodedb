@@ -131,15 +131,8 @@ impl<'a> ExternalCrdtPostImagePolicy<'a> {
                 transition_checks: &coll.transition_checks,
             };
             if !rules.is_empty() {
-                check_update_transitions(
-                    bare,
-                    rules,
-                    &serde_json::Value::from(previous.clone()),
-                    &serde_json::Value::from(document.clone()),
-                    &self.auth.roles,
-                    &crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
+                check_update_transitions(bare, rules, previous, document, &self.auth.roles, &crs)
+                    .map_err(crate::Error::DataPlane)?;
             }
         }
         Ok(())

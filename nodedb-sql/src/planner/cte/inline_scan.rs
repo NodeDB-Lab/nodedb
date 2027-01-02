@@ -36,8 +36,16 @@ impl ScanRef<'_> {
     /// No filter, sort, limit, offset, distinct, window, or computed entry —
     /// the outer reference adds nothing the body's output schema doesn't
     /// already answer.
-    fn is_unconstrained(&self) -> bool {
-        self.filters.is_empty()
+    /// A column read over a star of merged rows is an exception: those rows
+    /// key it `relation.column`, and no catalog lists the undeclared fields of
+    /// a schemaless relation. A tail over the rows finds it by its bare name.
+    fn is_unconstrained(&self, body: &SqlPlan) -> bool {
+        let names_column = self
+            .projection
+            .iter()
+            .any(|item| matches!(item, Projection::Column(_)));
+        !(names_column && crate::planner::select::emits_merged_star(body))
+            && self.filters.is_empty()
             && self.sort_keys.is_empty()
             && self.limit.is_none()
             && !self.distinct
@@ -47,12 +55,12 @@ impl ScanRef<'_> {
     }
 }
 
-/// Whether [`super::inline::inline_cte`] replaces `plan` with the body of
-/// `cte_name` unchanged.
+/// Whether [`super::inline::inline_cte`] replaces `plan` with `body`, the
+/// body of `cte_name`, unchanged.
 ///
 /// That is an unconstrained `Scan` of `cte_name`. Its columns then read the
 /// body's own rows, so each one resolves through the body's output schema.
-pub fn reads_cte_body_unchanged(plan: &SqlPlan, cte_name: &str) -> bool {
+pub fn reads_cte_body_unchanged(plan: &SqlPlan, cte_name: &str, body: &SqlPlan) -> bool {
     match plan {
         SqlPlan::Scan {
             collection,
@@ -74,14 +82,34 @@ pub fn reads_cte_body_unchanged(plan: &SqlPlan, cte_name: &str) -> bool {
             window_functions,
             has_computed: has_computed_projection(projection),
         }
-        .is_unconstrained(),
+        .is_unconstrained(body),
         _ => false,
+    }
+}
+
+/// `body` as a tail around its relation reads it. A body that can emit the
+/// rows of a join states that the name of the relation ends their qualifiers.
+pub(super) fn body_of_named_relation(body: SqlPlan) -> SqlPlan {
+    match body {
+        SqlPlan::Join { .. }
+        | SqlPlan::LateralTopK(_)
+        | SqlPlan::LateralLoop(_)
+        | SqlPlan::Union { .. }
+        | SqlPlan::Intersect { .. }
+        | SqlPlan::Except { .. }
+        | SqlPlan::Subquery { .. }
+        | SqlPlan::Cte(_) => crate::planner::select::named_rows(body),
+        body => body,
     }
 }
 
 /// Wrap `input` in a `Subquery` post-processor carrying the outer
 /// constraints that `input` has no slot for.
+///
+/// `input` is the body of a named relation, and the outer query reads its
+/// columns without the qualifiers of a join inside it.
 fn wrap_in_subquery(input: SqlPlan, filters: Vec<Filter>, outer: ScanRef<'_>) -> SqlPlan {
+    let input = body_of_named_relation(input);
     SqlPlan::Subquery {
         input: Box::new(input),
         filters,
@@ -99,7 +127,7 @@ fn wrap_in_subquery(input: SqlPlan, filters: Vec<Filter>, outer: ScanRef<'_>) ->
 /// can carry them.
 pub(super) fn inline_cte_scan_ref(outer: ScanRef<'_>, cte_plan: &SqlPlan) -> SqlPlan {
     // A column-only projection resolves by the body's output schema.
-    if outer.is_unconstrained() {
+    if outer.is_unconstrained(cte_plan) {
         return cte_plan.clone();
     }
 
@@ -207,7 +235,12 @@ fn merge_into_vector_search_body(outer: ScanRef<'_>, cte_plan: &SqlPlan) -> Opti
         ..
     } = &mut leaf
     {
-        if !outer.projection.is_empty() {
+        if !outer.projection.is_empty()
+            && !outer
+                .projection
+                .iter()
+                .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
+        {
             body_projection.clone_from(outer.projection);
         }
         if let Some(outer_limit) = outer.limit {

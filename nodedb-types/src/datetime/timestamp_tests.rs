@@ -20,6 +20,11 @@ fn datetime_now_roundtrip() {
 fn datetime_epoch() {
     let dt = NdbDateTime::from_micros(0);
     assert_eq!(dt.to_iso8601(), "1970-01-01T00:00:00.000000Z");
+    assert_eq!(dt.to_pg_timestamp(), "1970-01-01 00:00:00");
+    assert_eq!(dt.to_pg_timestamptz(), "1970-01-01 00:00:00+00");
+    let frac = NdbDateTime::parse("2024-01-01T05:06:07.123000Z").unwrap();
+    assert_eq!(frac.to_pg_timestamp(), "2024-01-01 05:06:07.123");
+    assert_eq!(frac.to_pg_timestamptz(), "2024-01-01 05:06:07.123+00");
 }
 
 #[test]

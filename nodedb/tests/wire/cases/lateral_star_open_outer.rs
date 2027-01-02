@@ -285,3 +285,41 @@ async fn an_insert_from_a_lateral_star_stores_no_unselected_column() {
         "stored columns: {columns:?}"
     );
 }
+
+/// A CTE over the star of a LATERAL join keeps each column when a join reads
+/// it, once or twice.
+#[tokio::test]
+async fn a_join_reads_every_column_of_a_cte_over_a_lateral_star() {
+    let server = TestServer::start().await;
+    for sql in [
+        "CREATE COLLECTION cl_t (id INT PRIMARY KEY, g TEXT)",
+        "CREATE COLLECTION cl_r (rid INT PRIMARY KEY, rg TEXT, name TEXT)",
+        "INSERT INTO cl_t (id, g) VALUES (1, 'x')",
+        "INSERT INTO cl_r (rid, rg, name) VALUES (10, 'x', 'Ex')",
+    ] {
+        server.exec(sql).await.expect(sql);
+    }
+    let with = "WITH q AS (SELECT * FROM cl_t t, \
+                LATERAL (SELECT r.name FROM cl_r r WHERE r.rg = t.g) l)";
+    for (read, expected) in [
+        (
+            "SELECT a.name, a.id FROM q a CROSS JOIN cl_r r",
+            vec!["Ex", "1"],
+        ),
+        (
+            "SELECT a.name, b.id FROM q a JOIN q b ON a.id = b.id",
+            vec!["Ex", "1"],
+        ),
+        (
+            "SELECT q.*, r.rid AS z FROM q CROSS JOIN cl_r r",
+            vec!["1", "x", "Ex", "10"],
+        ),
+    ] {
+        let sql = format!("{with} {read}");
+        assert_eq!(
+            server.query_rows(&sql).await.expect(&sql),
+            vec![expected],
+            "{sql}"
+        );
+    }
+}

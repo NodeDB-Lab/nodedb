@@ -6,7 +6,7 @@ use nodedb_types::Surrogate;
 
 use super::engine::KvEngine;
 use super::engine_helpers::{
-    decode_document, expiry_key, extract_all_field_values_from_msgpack, table_key,
+    decode_document_value, expiry_key, extract_all_field_values_from_msgpack, table_key,
 };
 use super::entry::NO_EXPIRY;
 use super::write_expiry::KvWriteExpiry;
@@ -271,8 +271,9 @@ impl KvEngine {
             }
 
             if has_sorted {
-                let new_document = decode_document(&new_value_bytes);
-                self.sorted_indexes.on_put(tkey, key, new_document.as_ref());
+                let new_document = decode_document_value(&new_value_bytes);
+                self.sorted_indexes
+                    .on_put_value(tkey, key, new_document.as_ref());
             }
         }
 

@@ -27,17 +27,45 @@ pub(super) struct PeriodLockScope<'a> {
 }
 
 /// The period key a stored row holds in `period_column`, as the text the
-/// reference row is bound under. A text and an integer hold a key, the same
-/// rule the Data Plane's lock check reads the row by. `None` for a row with no
-/// period.
-pub(super) fn period_key_text(row: &serde_json::Value, period_column: &str) -> Option<String> {
+/// reference row is bound under, aligned with `nodedb_types::value_to_pk_string`
+/// for every scalar type that a period lock accepts (while keeping floats,
+/// booleans, and nulls excluded). `None` for a row with no period.
+pub(super) fn period_key_text_value(
+    row: &nodedb_types::Value,
+    period_column: &str,
+) -> Option<String> {
     match row.get(period_column)? {
-        serde_json::Value::String(text) => Some(text.clone()),
-        serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => {
-            Some(number.to_string())
+        nodedb_types::Value::String(text)
+        | nodedb_types::Value::Uuid(text)
+        | nodedb_types::Value::Ulid(text)
+        | nodedb_types::Value::Regex(text) => Some(text.clone()),
+        nodedb_types::Value::Integer(number) => Some(number.to_string()),
+        nodedb_types::Value::Decimal(d) => Some(nodedb_types::canonical_decimal_key_text(*d)),
+        nodedb_types::Value::DateTime(dt) | nodedb_types::Value::NaiveDateTime(dt) => {
+            Some(dt.to_iso8601())
         }
+        nodedb_types::Value::Duration(d) => Some(d.to_string()),
+        nodedb_types::Value::Bytes(bytes) => Some(format!("\\x{}", hex::encode(bytes))),
         _ => None,
     }
+}
+
+/// Extract the period key from a submitted MessagePack body after evaluating
+/// generated columns and coercing declared types under `coercer`, matching the
+/// row the Data Plane installs and checks.
+pub(super) fn body_period_key(
+    coercer: &crate::control::planner::materialized_sum::SourceCoercer,
+    body: &[u8],
+    period_column: &str,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Option<String>> {
+    let Ok(mut doc) = crate::data::executor::response_codec::decode_row_body(body) else {
+        return Ok(
+            crate::control::planner::materialized_sum::join_value_from_body(body, period_column),
+        );
+    };
+    coercer.coerce_row(&mut doc, crs)?;
+    Ok(period_key_text_value(&doc, period_column))
 }
 
 /// Resolve one period value to its reference row's surrogate, `None` when no
@@ -64,6 +92,14 @@ pub(super) async fn lookup_period_surrogate(
     .await
 }
 
+/// Extract the text status value from a decoded period-lock reference row.
+pub(super) fn reference_status<'a>(
+    row: &'a nodedb_types::Value,
+    status_column: &str,
+) -> Option<&'a str> {
+    row.get(status_column).and_then(nodedb_types::Value::as_str)
+}
+
 /// Refuse the gated write when the reference row, read through the open
 /// transaction's staging overlay, is not in an allowed status.
 ///
@@ -78,7 +114,7 @@ pub(super) async fn refuse_a_row_an_earlier_statement_locked(
     surrogate: Surrogate,
 ) -> crate::Result<()> {
     let ref_collection = nodedb_types::QualifiedCollection::new(scope.database_id, &def.ref_table);
-    let Some(row) = crate::control::planner::materialized_sum::recon::recon_point_row(
+    let Some(row) = crate::control::planner::materialized_sum::recon::recon_point_row_value(
         scope.state,
         scope.tenant_id,
         scope.database_id,
@@ -91,10 +127,7 @@ pub(super) async fn refuse_a_row_an_earlier_statement_locked(
     else {
         return Ok(());
     };
-    let Some(status) = row
-        .get(def.status_column.as_str())
-        .and_then(|value| value.as_str())
-    else {
+    let Some(status) = reference_status(&row, def.status_column.as_str()) else {
         return Ok(());
     };
     if def

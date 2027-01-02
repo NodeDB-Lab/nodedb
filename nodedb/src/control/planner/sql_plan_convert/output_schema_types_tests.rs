@@ -220,6 +220,15 @@ fn computed_string_function_and_concat_are_text() {
         right: Box::new(column("label")),
     };
     assert_eq!(infer_computed_expr_type(&concat, &t), DdlColType::Text);
+    let bytea_concat = SqlExpr::BinaryOp {
+        left: Box::new(SqlExpr::Literal(SqlValue::Bytes(vec![0xde, 0xad]))),
+        op: BinaryOp::Concat,
+        right: Box::new(SqlExpr::Literal(SqlValue::Bytes(vec![0x01]))),
+    };
+    assert_eq!(
+        infer_computed_expr_type(&bytea_concat, &t),
+        DdlColType::Bytea
+    );
 }
 
 #[test]

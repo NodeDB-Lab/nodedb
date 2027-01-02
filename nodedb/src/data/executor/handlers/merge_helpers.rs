@@ -3,14 +3,14 @@
 //! Pure helper functions for MERGE statement execution (arm selection, action application).
 
 use crate::bridge::scan_filter::decode_scan_filters;
-use crate::data::executor::doc_format;
 use nodedb_physical::physical_plan::UpdateValue;
 use nodedb_physical::physical_plan::document::merge_types::{
     MergeClauseKind as MergeClauseKindOp, MergeClauseOp,
 };
+use nodedb_types::Value;
 
 /// Find the first clause of the given kind whose extra_predicate is satisfied
-/// against `context_doc`.
+/// against `context`.
 ///
 /// A MERGE clause's `AND <condition>` extra predicate is WHERE-shaped, so a
 /// division/modulo-by-zero inside it fails the whole statement — the same
@@ -19,10 +19,9 @@ use nodedb_physical::physical_plan::document::merge_types::{
 pub(in crate::data::executor) fn find_arm<'a>(
     clauses: &'a [MergeClauseOp],
     kind: MergeClauseKindOp,
-    context_doc: &serde_json::Value,
+    context: &Value,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<Option<&'a MergeClauseOp>> {
-    let context_bytes = doc_format::encode_to_msgpack(context_doc);
     for c in clauses {
         if c.kind != kind {
             continue;
@@ -35,7 +34,7 @@ pub(in crate::data::executor) fn find_arm<'a>(
         let filters = decode_scan_filters(&c.extra_predicate, "MERGE clause predicate")?;
         let mut all_match = true;
         for f in &filters {
-            if !f.matches_binary(&context_bytes, crs)? {
+            if !f.matches_value(context, crs)? {
                 all_match = false;
                 break;
             }
@@ -59,37 +58,24 @@ pub(in crate::data::executor) fn find_arm<'a>(
 pub(in crate::data::executor) fn build_insert_doc(
     columns: &[String],
     values: &[UpdateValue],
-    source_doc: &serde_json::Value,
+    source_doc: &Value,
     source_alias: &str,
     crs: &nodedb_crs::CrsContext<'_>,
-) -> crate::Result<nodedb_types::Value> {
+) -> crate::Result<Value> {
     if columns.is_empty() {
-        return Ok(match nodedb_types::Value::from(source_doc.clone()) {
-            object @ nodedb_types::Value::Object(_) => object,
-            _ => nodedb_types::Value::Object(Default::default()),
+        return Ok(match source_doc {
+            Value::Object(_) => source_doc.clone(),
+            _ => Value::Object(Default::default()),
         });
     }
     // There is no target row for an insert, so the merged document is the
     // qualified source alone (target side is an empty object).
-    let merged = build_merged(
-        &serde_json::Value::Object(Default::default()),
-        source_doc,
-        source_alias,
-    );
-    let merged_ndb: nodedb_types::Value = merged.into();
+    let merged = build_merged(&Value::Object(Default::default()), source_doc, source_alias);
     let mut new_doc = std::collections::HashMap::with_capacity(columns.len());
     for (col, val) in columns.iter().zip(values.iter()) {
-        new_doc.insert(col.clone(), resolve_update_value(val, &merged_ndb, crs)?);
+        new_doc.insert(col.clone(), resolve_update_value(val, &merged, crs)?);
     }
-    Ok(nodedb_types::Value::Object(new_doc))
-}
-
-/// The target row an UPDATE arm rewrites: its typed value, which the
-/// post-image starts from, and its JSON, which expressions evaluate against.
-#[derive(Clone, Copy)]
-pub(in crate::data::executor) struct MergeTarget<'a> {
-    pub typed: &'a nodedb_types::Value,
-    pub doc: &'a serde_json::Value,
+    Ok(Value::Object(new_doc))
 }
 
 /// Build the typed post-update document a MATCHED / NOT-MATCHED-BY-SOURCE
@@ -101,21 +87,20 @@ pub(in crate::data::executor) struct MergeTarget<'a> {
 /// orchestrated resolve/apply passes.
 pub(in crate::data::executor) fn build_update_doc(
     target_collection: &str,
-    target: MergeTarget<'_>,
-    source_doc: &serde_json::Value,
+    target: &Value,
+    source_doc: &Value,
     source_alias: &str,
     updates: &[(String, UpdateValue)],
     declared_primary_key: Option<&str>,
     crs: &nodedb_crs::CrsContext<'_>,
-) -> crate::Result<nodedb_types::Value> {
-    let merged = build_merged(target.doc, source_doc, source_alias);
-    let merged_ndb: nodedb_types::Value = merged.into();
-    let mut updated = target.typed.clone();
-    if let nodedb_types::Value::Object(obj) = &mut updated {
+) -> crate::Result<Value> {
+    let merged = build_merged(target, source_doc, source_alias);
+    let mut updated = target.clone();
+    if let Value::Object(obj) = &mut updated {
         for (field, update_val) in updates {
             obj.insert(
                 field.clone(),
-                resolve_update_value(update_val, &merged_ndb, crs)?,
+                resolve_update_value(update_val, &merged, crs)?,
             );
         }
     }
@@ -142,11 +127,11 @@ pub(in crate::data::executor) fn check_declared_pk_not_null(
 /// [`check_declared_pk_not_null`] over a typed document.
 fn check_declared_pk_not_null_typed(
     collection: &str,
-    doc: &nodedb_types::Value,
+    doc: &Value,
     declared_primary_key: Option<&str>,
 ) -> crate::Result<()> {
     if let Some(pk) = declared_primary_key
-        && matches!(doc.get(pk), None | Some(nodedb_types::Value::Null))
+        && matches!(doc.get(pk), None | Some(Value::Null))
     {
         return Err(pk_null(collection, pk));
     }
@@ -170,28 +155,29 @@ fn pk_null(collection: &str, pk: &str) -> crate::Error {
 /// written in its place.
 fn resolve_update_value(
     val: &UpdateValue,
-    merged_ndb: &nodedb_types::Value,
+    merged: &Value,
     crs: &nodedb_crs::CrsContext<'_>,
-) -> crate::Result<nodedb_types::Value> {
+) -> crate::Result<Value> {
     Ok(match val {
         UpdateValue::Literal(bytes) => {
             nodedb_types::value_from_msgpack(bytes).map_err(|e| crate::Error::Codec {
                 detail: format!("MERGE assignment literal: {e}"),
             })?
         }
-        UpdateValue::Expr(expr) => expr.eval(merged_ndb, crs)?,
+        UpdateValue::Expr(expr) => expr.eval(merged, crs)?,
     })
 }
 
 /// Build merged document: target fields at top level, source fields as
-/// `"alias.field"` qualified entries.
+/// `"alias.field"` qualified entries. Every field keeps its stored type, so
+/// an expression over a decimal or an instant computes on that type.
 pub(in crate::data::executor) fn build_merged(
-    target: &serde_json::Value,
-    source: &serde_json::Value,
+    target: &Value,
+    source: &Value,
     source_alias: &str,
-) -> serde_json::Value {
+) -> Value {
     let mut merged = target.clone();
-    if let (Some(m), Some(src)) = (merged.as_object_mut(), source.as_object()) {
+    if let (Value::Object(m), Value::Object(src)) = (&mut merged, source) {
         for (k, v) in src {
             m.insert(format!("{source_alias}.{k}"), v.clone());
         }

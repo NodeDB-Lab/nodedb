@@ -15,6 +15,7 @@ pub(crate) mod plan_error_map;
 pub mod procedural;
 pub mod redaction_refusal;
 pub mod rls_injection;
+pub mod row_keys;
 pub mod sql_plan_convert;
 pub mod system_cut;
 pub mod wasm;

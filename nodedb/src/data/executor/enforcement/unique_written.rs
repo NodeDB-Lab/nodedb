@@ -62,7 +62,7 @@ impl CoreLoop {
                 .iter()
                 .map(|key| {
                     self.current_row_body_in_txn(txn, database_id, tid, collection, key)?
-                        .map(|body| self.decode_stored_document(config, &body))
+                        .map(|body| self.decode_stored_value(config, &body))
                         .transpose()
                 })
                 .collect::<crate::Result<Vec<_>>>()?;

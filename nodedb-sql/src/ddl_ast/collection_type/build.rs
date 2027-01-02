@@ -75,6 +75,7 @@ pub fn build_collection_type(
         }
         Some("columnar") => {
             reject_reserved_columns(columns)?;
+            reject_unsupported_columnar_array_columns(columns)?;
             Ok((nodedb_types::CollectionType::columnar(), columns.to_vec()))
         }
         Some("timeseries") => {
@@ -215,6 +216,40 @@ fn validate_collection_options(
     Ok(())
 }
 
+/// Reject `<T>[]` and `<T> ARRAY` column declarations on columnar collections,
+/// where typed SQL arrays are not supported and would otherwise downgrade to text.
+fn reject_unsupported_columnar_array_columns(columns: &[(String, String)]) -> Result<(), SqlError> {
+    for (name, type_str) in columns {
+        let (bare, _, _, _) = super::type_str::parse_column_type_str_full(type_str);
+        if declares_array_of(type_str, &bare) {
+            return Err(SqlError::FeatureNotSupported {
+                detail: format!(
+                    "column '{name}': array column type '{type_str}' is not supported on columnar collections"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether `type_str` declares an array of its first type word `bare`.
+fn declares_array_of(type_str: &str, bare: &str) -> bool {
+    let next = type_str
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let after_typmod = bare.contains('(')
+        && type_str
+            .split_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('['));
+    bare.ends_with(']')
+        || next.starts_with('[')
+        || next == "ARRAY"
+        || next.starts_with("ARRAY[")
+        || after_typmod
+}
+
 /// Reject duplicate column names in a `CREATE COLLECTION` / `CREATE TABLE`
 /// column list regardless of engine. Unquoted names are already folded by the
 /// parser, so exact comparison distinguishes `"A"` from `a`.
@@ -314,6 +349,25 @@ mod tests {
             build_collection_type(Some("columnar"), &input_cols, &[], false, false).unwrap();
         assert!(matches!(ct, nodedb_types::CollectionType::Columnar(_)));
         assert_eq!(schema_cols, input_cols);
+    }
+
+    #[test]
+    fn columnar_rejects_sql_array_column_types() {
+        for spelling in [
+            "TEXT[]",
+            "TEXT []",
+            "TEXT ARRAY",
+            "int array[3]",
+            "DECIMAL(10, 2)[]",
+        ] {
+            let array_cols = cols(&[("id", "INT PRIMARY KEY"), ("l", spelling)]);
+            let err = build_collection_type(Some("columnar"), &array_cols, &[], false, false)
+                .expect_err(spelling);
+            assert!(
+                matches!(err, SqlError::FeatureNotSupported { ref detail } if detail.contains(spelling)),
+                "expected FeatureNotSupported for {spelling}, got {err:?}"
+            );
+        }
     }
 
     #[test]

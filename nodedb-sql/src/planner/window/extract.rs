@@ -317,18 +317,55 @@ fn validate_constant_args(name: &str, args: &[SqlExpr]) -> Result<()> {
     };
 
     for &pos in constant_positions {
-        if let Some(arg) = args.get(pos)
-            && !matches!(arg, SqlExpr::Literal(_))
-        {
-            return Err(SqlError::Unsupported {
-                detail: format!(
-                    "argument {} of '{name}() OVER (...)' must be a constant",
-                    pos + 1
-                ),
-            });
+        if let Some(arg) = args.get(pos) {
+            if !is_constant_window_arg(arg) {
+                return Err(SqlError::Unsupported {
+                    detail: format!(
+                        "argument {} of '{name}() OVER (...)' must be a constant",
+                        pos + 1
+                    ),
+                });
+            }
+            if name == "ntile" && pos == 0 && ntile_arg_non_positive(arg) {
+                return Err(SqlError::InvalidNtileArgument {
+                    detail: "argument of ntile must be greater than zero".into(),
+                });
+            }
         }
     }
     Ok(())
+}
+
+/// True when `expr` is a literal or a negated literal (e.g. `-1`).
+fn is_constant_window_arg(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Literal(_) => true,
+        SqlExpr::UnaryOp {
+            op: crate::types::UnaryOp::Neg,
+            expr,
+        } => matches!(expr.as_ref(), SqlExpr::Literal(_)),
+        _ => false,
+    }
+}
+
+/// True when a constant `ntile` bucket-count argument is numeric and `<= 0`.
+fn ntile_arg_non_positive(expr: &SqlExpr) -> bool {
+    use crate::types::{SqlValue, UnaryOp};
+    match expr {
+        SqlExpr::Literal(SqlValue::Int(n)) => *n <= 0,
+        SqlExpr::Literal(SqlValue::Float(f)) => *f <= 0.0,
+        SqlExpr::Literal(SqlValue::Decimal(d)) => *d <= rust_decimal::Decimal::ZERO,
+        SqlExpr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr,
+        } => match expr.as_ref() {
+            SqlExpr::Literal(SqlValue::Int(n)) => *n >= 0,
+            SqlExpr::Literal(SqlValue::Float(f)) => *f >= 0.0,
+            SqlExpr::Literal(SqlValue::Decimal(d)) => *d >= rust_decimal::Decimal::ZERO,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -565,6 +602,30 @@ mod tests {
             extract_window_functions(&bad_ntile, &reg, &scope),
             Err(SqlError::InvalidTextRepresentation { .. })
         ));
+
+        for sql in [
+            "SELECT ntile(0) OVER () FROM t",
+            "SELECT ntile(-1) OVER () FROM t",
+        ] {
+            let select = select_of(sql);
+            assert!(
+                matches!(
+                    extract_window_functions(&select, &reg, &scope),
+                    Err(SqlError::InvalidNtileArgument { .. })
+                ),
+                "{sql} must fail with InvalidNtileArgument (22014)"
+            );
+        }
+        for sql in [
+            "SELECT ntile(2) OVER () FROM t",
+            "SELECT ntile(NULL) OVER () FROM t",
+        ] {
+            let select = select_of(sql);
+            assert!(
+                extract_window_functions(&select, &reg, &scope).is_ok(),
+                "{sql} must succeed"
+            );
+        }
 
         let coerced_lag = select_of("SELECT lag(id, '1') OVER (ORDER BY id) AS prev FROM t");
         let specs = extract_window_functions(&coerced_lag, &reg, &scope).unwrap();

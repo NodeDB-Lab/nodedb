@@ -42,8 +42,7 @@ pub use value::{
     VersionedScanParams, decode_value, encode_value,
 };
 pub use value_codec::{
-    INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION_VALUE, encode_bool, encode_decimal, encode_f64,
-    encode_i64, encode_json_scalar, encode_str_as_text, encode_text, encode_typed_value,
-    encode_u64,
+    INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION_VALUE, display_encoded, encode_bool,
+    encode_decimal, encode_f64, encode_i64, encode_index_value, encode_text, encode_u64,
 };
 pub use visible::VisibleVersion;

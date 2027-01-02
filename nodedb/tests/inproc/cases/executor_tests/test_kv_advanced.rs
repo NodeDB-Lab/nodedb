@@ -679,6 +679,7 @@ fn kv_index_write_amp_ratio_matches() {
             surrogate_ceiling: None,
             system_time: nodedb_types::SystemTimeScope::Current,
             sync_envelopes: false,
+            include_cursor: false,
         }),
     );
     let json: serde_json::Value = payload_value(&payload);

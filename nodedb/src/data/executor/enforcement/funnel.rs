@@ -97,7 +97,7 @@ pub(in crate::data::executor) fn run_write_enforcement(
     // alone would let a boundary delete one leg of a balanced journal and still
     // pass.
     let balanced_entries = match &balanced_def {
-        Some(def) => balanced::entries_for(def, &images),
+        Some(def) => balanced::entries_for(ctx.collection, def, &images)?,
         None => Vec::new(),
     };
 

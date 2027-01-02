@@ -497,3 +497,103 @@ async fn two_blocks_that_write_into_one_open_period_both_apply() {
     let stored = ids(&server, &entries).await;
     assert_eq!(stored, ["e1", "e2"]);
 }
+
+async fn check_single_collection_writes_across_cores(
+    server: &TestServer,
+    strict: bool,
+    prefix: &str,
+) {
+    let periods = format!("{prefix}_periods");
+    let entries = name_on_other_core(&format!("{prefix}_entries"), &[periods.as_str()]);
+    let src = format!("{prefix}_src");
+    if strict {
+        setup_strict(server, &periods, &entries).await;
+    } else {
+        setup(server, &periods, &entries).await;
+    }
+    let engine = if strict {
+        "document_strict"
+    } else {
+        "document_schemaless"
+    };
+    server
+        .exec(&format!(
+            "CREATE COLLECTION {src} (id TEXT PRIMARY KEY, fiscal_period TEXT, amount INT) \
+             WITH (engine='{engine}')"
+        ))
+        .await
+        .expect("create source collection");
+    seed_period(server, &periods, "2026-01", "OPEN").await;
+    seed_period(server, &periods, "2026-02", "CLOSED").await;
+
+    // Autocommit single-row insert, batch insert, point update, bulk update,
+    // point delete, and bulk delete all succeed when the period is OPEN on the
+    // other core.
+    for sql in [
+        format!("INSERT INTO {entries} (id, fiscal_period, amount) VALUES ('e1', '2026-01', 10)"),
+        format!(
+            "INSERT INTO {entries} (id, fiscal_period, amount) \
+             VALUES ('e2', '2026-01', 20), ('e3', '2026-01', 30)"
+        ),
+        format!("UPDATE {entries} SET amount = 15 WHERE id = 'e1'"),
+        format!("UPDATE {entries} SET amount = amount + 5 WHERE amount >= 20"),
+        format!("DELETE FROM {entries} WHERE id = 'e3'"),
+        format!("DELETE FROM {entries} WHERE amount = 25"),
+        format!("INSERT INTO {src} (id, fiscal_period, amount) VALUES ('m1', '2026-01', 40)"),
+        format!("INSERT INTO {entries} SELECT * FROM {src}"),
+        format!(
+            "MERGE INTO {entries} t USING {src} s ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET amount = 45"
+        ),
+    ] {
+        server
+            .exec(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{prefix}: `{sql}` failed across cores: {e}"));
+    }
+
+    // Single-collection BEGIN .. COMMIT (without a side collection) commits
+    // across cores for an OPEN period and refuses for a CLOSED period.
+    let ok_block = answer_of(
+        server,
+        format!("INSERT INTO {entries} (id, fiscal_period, amount) VALUES ('tx1', '2026-01', 50)"),
+    )
+    .await;
+    assert_eq!(ok_block, Ok(()), "{prefix}: single-table open block");
+
+    let closed_block = answer_of(
+        server,
+        format!("INSERT INTO {entries} (id, fiscal_period, amount) VALUES ('tx2', '2026-02', 60)"),
+    )
+    .await;
+    assert_period_refused(
+        &closed_block,
+        &format!("{prefix}: single-table closed block"),
+    );
+
+    let closed_auto = server
+        .exec(&format!(
+            "INSERT INTO {entries} (id, fiscal_period, amount) VALUES ('e_cl', '2026-02', 70)"
+        ))
+        .await;
+    assert_period_refused(&closed_auto, &format!("{prefix}: autocommit closed insert"));
+
+    assert_eq!(
+        server
+            .query_rows(&format!("SELECT id, amount FROM {entries} ORDER BY id"))
+            .await
+            .expect("select committed cross-core rows"),
+        [["e1", "15"], ["m1", "45"], ["tx1", "50"]]
+    );
+}
+
+/// Two Data Plane cores: plain autocommit writes (point, batch, bulk,
+/// INSERT..SELECT, MERGE) and single-collection `BEGIN .. COMMIT` blocks
+/// against a period-locked collection whose reference table lives on the other
+/// core must admit OPEN periods and refuse CLOSED periods.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn autocommit_and_single_table_block_enforce_period_lock_across_cores() {
+    let server = TestServer::start_multicores(2).await;
+    check_single_collection_writes_across_cores(&server, true, "pl_c2_auto_st").await;
+    check_single_collection_writes_across_cores(&server, false, "pl_c2_auto_sl").await;
+}

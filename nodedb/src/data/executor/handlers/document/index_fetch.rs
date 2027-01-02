@@ -142,7 +142,7 @@ impl CoreLoop {
                     strict_schema: None,
                 },
                 &mut doc_ids,
-                &|body| self.decode_indexed_body(&coll_key, body),
+                &|body| self.decode_indexed_value(&coll_key, body),
             )?;
         }
         Ok(doc_ids)
@@ -317,7 +317,7 @@ impl CoreLoop {
                         strict_schema: strict_schema.as_ref(),
                     },
                     &mut doc_ids,
-                    &|body| self.decode_indexed_body(&config_key, body),
+                    &|body| self.decode_indexed_value(&config_key, body),
                 ) {
                     return self.response_error(task, e);
                 }
@@ -326,7 +326,7 @@ impl CoreLoop {
 
         // Capture candidate surrogates BEFORE residual filtering so a
         // concurrent update to an unindexed column of either a returned or a
-        // filtered-out candidate is detected at commit (#801, #758).
+        // filtered-out candidate is detected at commit.
         let read_surrogates = capture_read_surrogates(task.request.txn_id.is_some(), &doc_ids);
         let identity_column = self.identity_column(database_id, tid, collection);
         // `offset` and `limit` count rows that pass the residual, so the

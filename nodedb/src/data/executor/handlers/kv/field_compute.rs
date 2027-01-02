@@ -133,8 +133,16 @@ pub(in crate::data::executor) fn merge_field_updates(
     }
     coerce_declared_row(&mut doc, declared).map_err(ErrorCode::from)?;
 
-    let new_value = row_to_kv_body(&Value::Object(doc), shape)
-        .map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
+    let row = Value::Object(doc);
+    // Upgrade a plain Map to Native when any field loses its type in plain
+    // msgpack (such as UUID or Duration), matching SQL INSERT's stored shape.
+    let shape = if shape == KvBodyShape::Map && !nodedb_types::plain_msgpack_keeps_type(&row) {
+        KvBodyShape::Native
+    } else {
+        shape
+    };
+    let new_value =
+        row_to_kv_body(&row, shape).map_err(|e| ErrorCode::from(crate::Error::from(e)))?;
 
     Ok(FieldSetComputation {
         new_value,

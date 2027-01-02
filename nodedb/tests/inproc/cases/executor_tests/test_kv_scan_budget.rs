@@ -59,6 +59,7 @@ fn kv_scan(collection: &str, count: usize) -> PhysicalPlan {
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: false,
     })
 }
 

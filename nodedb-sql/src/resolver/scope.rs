@@ -69,21 +69,26 @@ impl ColumnScope<'_> {
         &self,
         table_ref: Option<&str>,
         column: &str,
-    ) -> Option<(crate::types::EngineType, &ColumnInfo)> {
+    ) -> Option<(Option<crate::types::EngineType>, &ColumnInfo)> {
         let Self::Relations(scope) = self else {
             return None;
         };
         let col = column.to_lowercase();
         let table = match table_ref {
             Some(table) => scope.table_by_ref(table)?,
-            None => match scope.resolve_bare(&col).ok()? {
-                BareColumn::Relation(table) => table,
-                BareColumn::Output => return scope.declared_column_with_engine(None, &col),
-                BareColumn::Outer => return None,
-            },
+            None => {
+                if let Some(info) = scope.output_column_type(&col) {
+                    return Some((None, info));
+                }
+                match scope.resolve_bare(&col).ok()? {
+                    BareColumn::Relation(table) => table,
+                    BareColumn::Output => return scope.declared_column_with_engine(None, &col),
+                    BareColumn::Outer => return None,
+                }
+            }
         };
         let info = table.info.columns.iter().find(|c| c.name == col)?;
-        Some((table.info.engine, info))
+        Some((Some(table.info.engine), info))
     }
 
     pub fn declared_column(&self, table_ref: Option<&str>, column: &str) -> Option<&ColumnInfo> {
@@ -119,6 +124,14 @@ impl ColumnScope<'_> {
         match self {
             Self::Unchecked => false,
             Self::Relations(scope) => scope.has_declared_or_output_column(column),
+        }
+    }
+
+    /// Qualifiers to coalesce for a bare reference to a `FULL OUTER JOIN ... USING` column.
+    pub fn using_coalesce_qualifiers(&self, column: &str) -> Option<Vec<String>> {
+        match self {
+            Self::Unchecked => None,
+            Self::Relations(scope) => scope.using_coalesce_qualifiers(column),
         }
     }
 }

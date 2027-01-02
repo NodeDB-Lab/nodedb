@@ -113,6 +113,16 @@ SELECT * FROM users u
 WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
 ```
 
+A collection with no declared columns can hold any field. So a field that no joined relation declares has no known owner when two of them have undeclared fields. An unqualified read of it is refused with SQLSTATE `42702`. Qualify the field. A query over a `SELECT *` of such a join needs the field named in the subquery:
+
+```sql
+-- Refused with 42702: users and orders can both hold a field `total`
+SELECT q.total FROM (SELECT * FROM users u JOIN orders o ON u.id = o.user_id) q;
+
+-- Answers
+SELECT q.total FROM (SELECT o.total AS total FROM users u JOIN orders o ON u.id = o.user_id) q;
+```
+
 ### Window Functions
 
 ```sql
@@ -681,6 +691,8 @@ DROP PROCEDURE transfer_funds;
 -- List
 SHOW PROCEDURES;
 ```
+
+Outside a transaction block, `CALL` runs the body in its own transaction. Inside a block, the body joins the block: its writes commit and roll back with the block. A body that runs `COMMIT` or `ROLLBACK` is refused inside a block with SQLSTATE `25001`. A procedure called from another procedure joins the caller's transaction, so the same rule applies to it: only the outermost body can run `COMMIT` or `ROLLBACK`.
 
 ### User-Defined Functions
 
@@ -1387,6 +1399,24 @@ SHOW TENANTS WITH NAME 'acme';
 SET TENANT = 'acme';
 SET TENANT = DEFAULT;
 ```
+
+### Row key probe
+
+A diagnostic for a query that returns an unexpected `NULL`. It compares the
+columns each step of a plan reads with the columns the step below it writes.
+It also compares the columns of the answer with the columns the last step writes.
+
+| `SET nodedb.row_key_probe` | Effect |
+|---|---|
+| `'off'` | No comparison. The default |
+| `'log'` | One error line in the server log for each mismatch. The query runs |
+| `'refuse'` | The query ends with an internal error that names the step and the column |
+
+- `NODEDB_ROW_KEY_PROBE` takes the same values. It sets the mode for a session that sets none, and for statements that no session runs, such as a trigger body.
+- With `NODEDB_ROW_KEY_PROBE` on, the server also compares the rows of each nested query with the columns its plan states. That reads every key of those rows, so keep it for a diagnosis.
+- A report holds column names and never a value.
+- A read of a collection with undeclared fields gives no report, because its rows can hold any field.
+- The comparison of rows leaves out a nested query whose last step is a join. A join writes no key for a column with no value.
 
 ## Change Tracking
 

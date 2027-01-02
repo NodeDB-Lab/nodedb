@@ -125,7 +125,7 @@ impl CoreLoop {
         {
             return Ok(());
         }
-        let doc = self.decode_stored_document(config, p.current_body)?;
+        let doc = self.decode_stored_value(config, p.current_body)?;
         for (field, value) in self.index_tuples_for_doc(p.database_id, p.tid, p.collection, &doc) {
             self.sparse.versioned_index_tombstone_in_txn(
                 txn,

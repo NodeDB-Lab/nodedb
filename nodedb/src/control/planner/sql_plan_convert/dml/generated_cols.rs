@@ -49,7 +49,7 @@ pub(in crate::control::planner::sql_plan_convert) fn generated_specs_for(
 
 /// Topological evaluation order for `specs` (Kahn's algorithm, ASCII
 /// case-insensitive dependency matching, detects cycles).
-pub(in crate::control::planner::sql_plan_convert) fn generated_eval_order(
+pub(in crate::control::planner) fn generated_eval_order(
     collection: &str,
     specs: &[GeneratedColumnSpec],
 ) -> crate::Result<Vec<usize>> {

@@ -11,7 +11,7 @@
 //! a plain relational scan.
 
 use crate::bridge::envelope::ErrorCode;
-use crate::bridge::expr_eval::ComputedColumn;
+use crate::bridge::expr_eval::{ComputedColumn, SqlExpr};
 use crate::bridge::window_func::{WindowFuncSpec, evaluate_window_functions};
 
 /// Decode a `Vec<T>` from MessagePack, tagging decode failures with which
@@ -25,6 +25,27 @@ fn decode_bytes<'a, T: zerompk::FromMessagePack<'a>>(
             detail: format!("ProviderScan: malformed {kind} bytes: {e}"),
         })
     })
+}
+
+/// The join sides whose star the tail writes under bare column names: the
+/// computed entries `side.* AS *`. They name columns and compute no value.
+pub(super) fn bare_star_sides(computed_bytes: &[u8]) -> crate::Result<Vec<String>> {
+    if computed_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let columns: Vec<ComputedColumn> = decode_bytes(computed_bytes, "computed")?;
+    Ok(columns
+        .iter()
+        .filter_map(bare_star_side)
+        .map(str::to_owned)
+        .collect())
+}
+
+fn bare_star_side(column: &ComputedColumn) -> Option<&str> {
+    match &column.expr {
+        SqlExpr::Column(source) if column.alias == "*" => source.strip_suffix(".*"),
+        _ => None,
+    }
 }
 
 /// Apply window functions then computed columns to `rows`, both optional and
@@ -46,11 +67,12 @@ pub(in crate::data::executor) fn apply_windows_and_computed(
     } else {
         decode_bytes(window_bytes, "window")?
     };
-    let computed_cols: Vec<ComputedColumn> = if computed_bytes.is_empty() {
+    let mut computed_cols: Vec<ComputedColumn> = if computed_bytes.is_empty() {
         Vec::new()
     } else {
         decode_bytes(computed_bytes, "computed")?
     };
+    computed_cols.retain(|column| bare_star_side(column).is_none());
 
     let mut value_rows: Vec<(String, nodedb_types::Value)> = Vec::with_capacity(rows.len());
     for (idx, row) in rows.iter().enumerate() {

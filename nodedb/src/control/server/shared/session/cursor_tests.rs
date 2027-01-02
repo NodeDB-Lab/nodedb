@@ -42,3 +42,49 @@ fn move_cursor_forward_saturates_count_near_usize_max() {
     assert!(remaining.rows.is_empty());
     assert!(exhausted);
 }
+
+fn row_values(shaped: &ShapedRows) -> Vec<&str> {
+    shaped
+        .rows
+        .iter()
+        .map(|row| match row.get("v") {
+            Some(nodedb_types::Value::String(s)) => s.as_str(),
+            _ => "",
+        })
+        .collect()
+}
+
+#[test]
+fn scroll_cursor_fetch_prior_returns_preceding_row() {
+    let store = SessionStore::new();
+    let addr = test_addr(4993);
+    store.ensure_session(addr);
+    store.declare_cursor(addr, "k".to_string(), three_row_result(), true, false);
+
+    let (first_two, _) = store.fetch_cursor(addr, "k", 2).unwrap();
+    assert_eq!(row_values(&first_two), vec!["a", "b"]);
+
+    // Cursor sits on "b"; FETCH PRIOR steps back to "a".
+    let prior = store.fetch_cursor_backward(addr, "k", 1).unwrap();
+    assert_eq!(row_values(&prior), vec!["a"]);
+
+    // FETCH NEXT steps forward from "a" to "b".
+    let (next, _) = store.fetch_cursor(addr, "k", 1).unwrap();
+    assert_eq!(row_values(&next), vec!["b"]);
+
+    // FETCH ALL exhausts remaining ("c") and moves past the last row.
+    let rest = store.fetch_cursor_all(addr, "k").unwrap();
+    assert_eq!(row_values(&rest), vec!["c"]);
+
+    // From past-the-end, FETCH PRIOR returns the last row ("c").
+    let last = store.fetch_cursor_backward(addr, "k", 1).unwrap();
+    assert_eq!(row_values(&last), vec!["c"]);
+
+    // From "c", FETCH BACKWARD 2 returns ["b", "a"].
+    let back_two = store.fetch_cursor_backward(addr, "k", 2).unwrap();
+    assert_eq!(row_values(&back_two), vec!["b", "a"]);
+
+    // From "a", FETCH PRIOR moves before-first and returns no rows.
+    let before_first = store.fetch_cursor_backward(addr, "k", 1).unwrap();
+    assert!(before_first.rows.is_empty());
+}

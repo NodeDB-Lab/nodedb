@@ -90,3 +90,13 @@ fn an_instant_in_ext_form_is_a_typed_fixext8() {
         );
     }
 }
+
+#[test]
+fn duration_writes_postgres_interval_text() {
+    let dur = nodedb_types::NdbDuration::from_hours(2).expect("2 hours");
+    let mut buf = Vec::new();
+    write_msgpack_value(&mut buf, &SqlValue::Duration(dur)).expect("encodes");
+    let mut expected = Vec::new();
+    write_msgpack_str(&mut expected, "02:00:00");
+    assert_eq!(buf, expected);
+}

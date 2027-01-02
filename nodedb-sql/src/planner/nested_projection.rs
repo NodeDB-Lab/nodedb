@@ -11,7 +11,8 @@
 //! scan's rows, and every reader finds the values in the rows.
 
 use crate::types::{
-    CtePlan, DocumentIndexLookupPlan, Projection, SortKey, SqlPlan, TimeseriesScanPlan, WindowSpec,
+    CtePlan, DocumentIndexLookupPlan, Projection, RangeScanPlan, SortKey, SqlPlan,
+    TimeseriesScanPlan, WindowSpec,
 };
 
 /// `plan`, the plan of a nested query, with each Control-Plane item of its
@@ -126,6 +127,7 @@ fn split_read(plan: SqlPlan) -> Read {
             }
         }
         SqlPlan::TimeseriesScan(TimeseriesScanPlan { projection, .. })
+        | SqlPlan::RangeScan(RangeScanPlan { projection, .. })
             if holds_cp_entry(projection) =>
         {
             tail.projection = std::mem::take(projection);
@@ -135,7 +137,7 @@ fn split_read(plan: SqlPlan) -> Read {
     Read::Split { leaf, tail }
 }
 
-fn holds_cp_entry(projection: &[Projection]) -> bool {
+pub(crate) fn holds_cp_entry(projection: &[Projection]) -> bool {
     projection
         .iter()
         .any(|p| matches!(p, Projection::CpComputed { .. }))

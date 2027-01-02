@@ -118,6 +118,16 @@ pub(crate) fn plan_lateral_join(args: LateralJoinArgs<'_>) -> Result<LateralBody
         }
     };
 
+    // The join scans one inner relation per outer row. A second relation of
+    // the subquery has no place in the plan.
+    if written.from.len() > 1 || written.from.iter().any(|item| !item.joins.is_empty()) {
+        return Err(SqlError::Unsupported {
+            detail: "a LATERAL subquery that reads the outer row can read one relation of its \
+                     own. Join the other relations in the outer query"
+                .into(),
+        });
+    }
+
     if written.distinct.is_some() {
         return Err(SqlError::Unsupported {
             detail: "LATERAL subquery with DISTINCT is not supported".into(),

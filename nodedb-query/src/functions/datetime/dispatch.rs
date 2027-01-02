@@ -23,6 +23,7 @@ pub(in crate::functions) fn try_eval(
                 c.year, c.month, c.day
             ))))
         }
+        "pg_date_diff" => Some(date_diff(args)),
         "current_time" | "localtime" => {
             let c = NdbDateTime::now().components();
             Some(Ok(Value::String(format!(
@@ -103,6 +104,16 @@ fn eval_extract(function: &'static str, args: &[Value]) -> Result<Value, EvalErr
         "dow" | "dayofweek" => {
             let days = dt.micros.div_euclid(86_400_000_000);
             (days + 4).rem_euclid(7)
+        }
+        "isodow" => {
+            let days = dt.micros.div_euclid(86_400_000_000);
+            (days + 3).rem_euclid(7) + 1
+        }
+        "quarter" => (c.month as i64 - 1) / 3 + 1,
+        "doy" => {
+            let new_year = NdbDateTime::parse(&format!("{:04}-01-01", c.year));
+            let start = new_year.map_or(dt.micros, |at| at.micros);
+            (dt.micros - start).div_euclid(86_400_000_000) + 1
         }
         _ => {
             return Err(EvalError::ArgumentValue {
@@ -211,6 +222,26 @@ fn eval_decimal(function: &'static str, args: &[Value]) -> Result<Value, EvalErr
             got: other.type_name(),
         }),
     }
+}
+
+/// The days from the second date to the first. NULL when either is NULL.
+fn date_diff(args: &[Value]) -> Result<Value, EvalError> {
+    let midnight = |position: usize| -> Result<Option<i64>, EvalError> {
+        match args.get(position) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => match crate::cast::eval_cast(value, &crate::expr::CastType::Date)? {
+                Value::String(day) => Ok(NdbDateTime::parse(&day).map(|at| at.micros)),
+                _ => Ok(None),
+            },
+        }
+    };
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+    Ok(match (midnight(0)?, midnight(1)?) {
+        (Some(end), Some(start)) => {
+            Value::Integer(end.div_euclid(MICROS_PER_DAY) - start.div_euclid(MICROS_PER_DAY))
+        }
+        _ => Value::Null,
+    })
 }
 
 #[cfg(test)]

@@ -232,3 +232,56 @@ async fn an_fts_search_excludes_the_rows_a_read_policy_denies() {
         "the search surfaced rows the read policy excludes: {rows:?}"
     );
 }
+
+/// A search hit keeps each column's stored type: a DECIMAL orders as a number
+/// and a TIMESTAMP takes arithmetic, also through a subquery and in the score
+/// scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_search_hit_keeps_the_type_of_each_column() {
+    let server = TestServer::start().await;
+    for engine in ["document_strict", "document_schemaless"] {
+        let c = format!("hit_{engine}");
+        for sql in [
+            format!(
+                "CREATE COLLECTION {c} (id INT PRIMARY KEY, ts TIMESTAMP, n DECIMAL(10,2), \
+                 body TEXT) WITH (engine='{engine}')"
+            ),
+            format!("CREATE SEARCH INDEX ON {c} FIELDS body ANALYZER 'english'"),
+            format!(
+                "INSERT INTO {c} (id, ts, n, body) VALUES \
+                 (1, '2024-01-01 02:00:00', 10.50, 'ripe mango'), \
+                 (2, '2024-01-10 04:00:00', 9.00, 'ripe mango')"
+            ),
+        ] {
+            server.exec(&sql).await.expect(&sql);
+        }
+        let hits = format!("FROM {c} WHERE text_match(body, 'mango')");
+        for (sql, expected) in [
+            (
+                format!("SELECT id, n {hits} ORDER BY n"),
+                vec![vec!["2", "9.00"], vec!["1", "10.50"]],
+            ),
+            (
+                format!("SELECT id, ts - TIMESTAMP '2024-01-01 00:00:00' {hits} ORDER BY id"),
+                vec![vec!["1", "02:00:00"], vec!["2", "9 days 04:00:00"]],
+            ),
+            (
+                format!("SELECT q.id, q.n FROM (SELECT id, n {hits}) q ORDER BY q.n"),
+                vec![vec!["2", "9.00"], vec!["1", "10.50"]],
+            ),
+            (
+                format!(
+                    "SELECT q.id FROM (SELECT id, n, bm25_score(body, 'mango') AS s FROM {c}) q \
+                     ORDER BY q.n"
+                ),
+                vec![vec!["2"], vec!["1"]],
+            ),
+        ] {
+            assert_eq!(
+                server.query_rows(&sql).await.expect(&sql),
+                expected,
+                "{engine}: {sql}"
+            );
+        }
+    }
+}

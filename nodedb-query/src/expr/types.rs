@@ -141,13 +141,32 @@ pub struct ComputedColumn {
 /// column.
 pub const COMPUTED_KEY_MARK: char = '\0';
 
+/// What follows [`COMPUTED_KEY_MARK`] in the key of a named relation's column.
+/// It keeps that key apart from the key of a computed entry, which a digit
+/// follows.
+const RELATION_KEY_TAG: char = 'r';
+
+/// The row key of the column `name` at `position` of a named relation, for a
+/// name that two columns of the relation share.
+pub fn relation_row_key(position: usize, name: &str) -> String {
+    format!("{COMPUTED_KEY_MARK}{RELATION_KEY_TAG}{position}:{name}")
+}
+
+/// Whether `key` is a [`relation_row_key`].
+pub fn is_relation_row_key(key: &str) -> bool {
+    key.strip_prefix(COMPUTED_KEY_MARK)
+        .is_some_and(|rest| rest.starts_with(RELATION_KEY_TAG))
+}
+
 impl ComputedColumn {
     /// Whether this column writes under an internal computed key.
     ///
     /// Such a key names one computed entry. A row that already holds a value
-    /// under it holds that entry's value, computed below the reader.
+    /// under it holds that entry's value, computed below the reader. The key
+    /// of a relation's column is no such key: a relation around this one can
+    /// have a column with the same key and another value.
     pub fn writes_internal_key(&self) -> bool {
-        self.alias.starts_with(COMPUTED_KEY_MARK)
+        self.alias.starts_with(COMPUTED_KEY_MARK) && !is_relation_row_key(&self.alias)
     }
 }
 

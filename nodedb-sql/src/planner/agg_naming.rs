@@ -10,7 +10,7 @@
 //! place keeps the planner's HAVING rewrite and the physical spec builder from
 //! drifting into two different names for the same column.
 
-use crate::types::{AggregateExpr, SqlExpr};
+use crate::types::{AggOutputSlot, AggregateExpr, SqlExpr};
 
 /// The accumulator name for an aggregate, accounting for `DISTINCT`.
 pub fn aggregate_function_name(a: &AggregateExpr) -> String {
@@ -34,25 +34,13 @@ pub fn aggregate_function_name(a: &AggregateExpr) -> String {
     }
 }
 
-/// The field name an aggregate accumulates over: the bare column when the
-/// argument is one, and `*` for a wildcard or a computed argument (which the
-/// accumulator receives as an expression rather than a field).
-pub fn aggregate_field_name(a: &AggregateExpr) -> String {
-    a.args
-        .first()
-        .map(|arg| match arg {
-            SqlExpr::Column { name, .. } => name.clone(),
-            _ => "*".to_string(),
-        })
-        .unwrap_or_else(|| "*".to_string())
-}
-
 /// The canonical output-column key an aggregate's value is stored under in a
 /// finalized group row.
 ///
 /// A computed argument is named by its source text and a `FILTER` clause is
 /// appended, so `SUM(a * 2)`, `SUM(b * 3)` and `COUNT(*) FILTER (WHERE ...)`
-/// each land under their own key.
+/// each land under their own key. A column argument keeps its relation
+/// qualifier, so `SUM(x.n)` and `SUM(y.n)` over a join do too.
 pub fn aggregate_output_key(a: &AggregateExpr) -> String {
     let arg = a.arg_text.clone().unwrap_or_else(|| {
         if a.args.len() > 1 {
@@ -62,7 +50,15 @@ pub fn aggregate_output_key(a: &AggregateExpr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         } else {
-            aggregate_field_name(a)
+            a.args.first().map_or_else(
+                || "*".to_string(),
+                |arg| match arg {
+                    SqlExpr::Column { table, name } => {
+                        crate::planner::qualified_name(table.as_deref(), name)
+                    }
+                    _ => "*".to_string(),
+                },
+            )
         }
     });
     let base = nodedb_query::agg_key::canonical_agg_key(&aggregate_function_name(a), &arg);
@@ -74,7 +70,9 @@ pub fn aggregate_output_key(a: &AggregateExpr) -> String {
 
 fn format_agg_arg_expr(expr: &SqlExpr) -> String {
     match expr {
-        SqlExpr::Column { name, .. } => name.to_lowercase(),
+        SqlExpr::Column { table, name } => {
+            crate::planner::qualified_name(table.as_deref(), name).to_lowercase()
+        }
         SqlExpr::Wildcard => "*".to_string(),
         other => format!("{other:?}").to_lowercase(),
     }
@@ -88,27 +86,37 @@ pub fn computed_group_key_name(index: usize) -> String {
     format!("group_{index}")
 }
 
-/// The key a finalized group row carries one GROUP BY key under. A column
-/// key keeps its bare column name; a computed key uses
-/// [`computed_group_key_name`].
-pub fn group_key_row_name(key: &SqlExpr, index: usize) -> String {
-    match key {
-        SqlExpr::Column { name, .. } => name.clone(),
-        SqlExpr::Function { .. }
-        | SqlExpr::BinaryOp { .. }
-        | SqlExpr::UnaryOp { .. }
-        | SqlExpr::Cast { .. }
-        | SqlExpr::IsNull { .. }
-        | SqlExpr::Case { .. }
-        | SqlExpr::InList { .. }
-        | SqlExpr::QuantifiedCompare { .. }
-        | SqlExpr::Between { .. }
-        | SqlExpr::Like { .. }
-        | SqlExpr::ArrayLiteral(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Subquery(_)
-        | SqlExpr::Wildcard => computed_group_key_name(index),
+/// The key a finalized group row carries the GROUP BY key at `index` under.
+///
+/// A column key keeps its bare column name. A computed key uses
+/// [`computed_group_key_name`], and so does a column key whose bare name
+/// another relation's key shares (`GROUP BY x.name, y.name`): one row key
+/// holds one of the two values.
+pub fn group_key_row_name(keys: &[SqlExpr], index: usize) -> String {
+    match keys.get(index) {
+        Some(SqlExpr::Column { table, name })
+            if !shares_bare_name(keys, table.as_deref(), name) =>
+        {
+            name.clone()
+        }
+        _ => computed_group_key_name(index),
     }
+}
+
+/// [`group_key_row_name`] of each key, in key order.
+pub fn group_key_row_names(keys: &[SqlExpr]) -> Vec<String> {
+    (0..keys.len())
+        .map(|index| group_key_row_name(keys, index))
+        .collect()
+}
+
+/// Whether a key of `keys` reads the column `name` of another relation than
+/// `table`.
+fn shares_bare_name(keys: &[SqlExpr], table: Option<&str>, name: &str) -> bool {
+    keys.iter().any(|key| {
+        matches!(key, SqlExpr::Column { table: other, name: named }
+            if named == name && other.as_deref() != table)
+    })
 }
 
 /// The key each GROUP BY key ends under in a final aggregate row, once its
@@ -178,6 +186,31 @@ pub fn group_key_final_names(
         .collect()
 }
 
+/// The key each output column of a final aggregate row is under, in
+/// SELECT-list order. `None` for a plan that records no order.
+pub fn aggregate_row_columns(
+    group_by: &[SqlExpr],
+    group_by_aliases: &[Option<String>],
+    aggregates: &[AggregateExpr],
+    output_order: &[AggOutputSlot],
+) -> Option<Vec<String>> {
+    if output_order.is_empty() {
+        return None;
+    }
+    let row_names = group_key_row_names(group_by);
+    let aliases: Vec<&str> = aggregates.iter().map(|a| a.alias.as_str()).collect();
+    let final_names = group_key_final_names(&row_names, group_by_aliases, &aliases);
+    output_order
+        .iter()
+        .map(|slot| match slot {
+            AggOutputSlot::GroupKey(index) => final_names.get(*index).cloned(),
+            AggOutputSlot::Aggregate(index) => aliases
+                .get(*index)
+                .map(|alias| aggregate_final_name(alias, &row_names, &final_names)),
+        })
+        .collect()
+}
+
 /// Marks the row key of an aggregate whose alias is a GROUP BY key's row
 /// name.
 const SHADOWED_AGGREGATE: &str = "__agg__";
@@ -218,6 +251,7 @@ pub fn aggregate_final_name(alias: &str, row_names: &[String], key_names: &[Stri
 mod final_name_tests {
     use super::{
         aggregate_final_name, aggregate_row_name, aggregate_select_name, group_key_final_names,
+        group_key_row_names,
     };
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -288,5 +322,25 @@ mod final_name_tests {
             ),
             names(&["a", "b"])
         );
+    }
+
+    #[test]
+    fn keys_of_one_name_from_two_relations_get_a_row_key_each() {
+        let column = |table: Option<&str>, name: &str| crate::types::SqlExpr::Column {
+            table: table.map(str::to_string),
+            name: name.to_string(),
+        };
+        let keys = [
+            column(Some("x"), "k"),
+            column(Some("y"), "k"),
+            column(Some("x"), "id"),
+        ];
+        assert_eq!(
+            group_key_row_names(&keys),
+            names(&["group_0", "group_1", "id"])
+        );
+        assert_eq!(group_key_row_names(&[column(None, "k")]), names(&["k"]));
+        let repeated = [column(Some("x"), "k"), column(Some("x"), "k")];
+        assert_eq!(group_key_row_names(&repeated), names(&["k", "k"]));
     }
 }

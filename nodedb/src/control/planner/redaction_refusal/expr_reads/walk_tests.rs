@@ -35,6 +35,7 @@ fn the_walk_refuses_an_array_read_under_a_tail() {
     });
     let tail = PhysicalPlan::Query(QueryOp::PostProcess {
         input: Box::new(slice),
+        input_rows: Default::default(),
         filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),

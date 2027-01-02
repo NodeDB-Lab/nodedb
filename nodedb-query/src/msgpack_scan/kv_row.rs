@@ -24,6 +24,9 @@ pub struct KvRowShape<'a> {
     /// Single non-PK column name when a raw body maps to a declared column
     /// other than `"value"` or `"key"`.
     pub single_value_col: Option<&'a str>,
+    /// The declared columns. A value stored in an older form is presented in
+    /// the type its column declares.
+    pub columns: &'a [nodedb_types::columnar::ColumnDef],
 }
 
 /// Derive a [`KvRowShape`] from a KV collection's declared [`StrictSchema`].
@@ -42,6 +45,7 @@ pub fn kv_row_shape_from_schema(schema: &nodedb_types::columnar::StrictSchema) -
     KvRowShape {
         declared_pk,
         single_value_col,
+        columns: &schema.columns,
     }
 }
 
@@ -98,15 +102,15 @@ pub fn kv_row_msgpack_with_shape(
     shape: KvRowShape<'_>,
 ) -> Result<Vec<u8>, KvBodyError> {
     let declared_pk = shape.declared_pk.filter(|pk| *pk != "key");
-    match classify_body(value) {
+    let row = match classify_body(value) {
         ClassifiedBody::Map => {
             let need_key = crate::msgpack_scan::extract_field(value, 0, "key").is_none();
             let need_pk =
                 declared_pk.filter(|pk| crate::msgpack_scan::extract_field(value, 0, pk).is_none());
             match (need_key, need_pk) {
-                (false, None) => Ok(value.to_vec()),
-                (true, None) => Ok(inject_str_field(value, "key", key)),
-                (false, Some(pk)) => Ok(inject_str_field(value, pk, key)),
+                (false, None) => value.to_vec(),
+                (true, None) => inject_str_field(value, "key", key),
+                (false, Some(pk)) => inject_str_field(value, pk, key),
                 (true, Some(pk)) => {
                     if let Some((count, body_start)) = crate::msgpack_scan::map_header(value, 0) {
                         let mut buf =
@@ -115,10 +119,10 @@ pub fn kv_row_msgpack_with_shape(
                         crate::msgpack_scan::write_kv_str(&mut buf, pk, key);
                         crate::msgpack_scan::write_kv_str(&mut buf, "key", key);
                         buf.extend_from_slice(&value[body_start..]);
-                        Ok(buf)
+                        buf
                     } else {
                         let row = inject_str_field(value, "key", key);
-                        Ok(inject_str_field(&row, pk, key))
+                        inject_str_field(&row, pk, key)
                     }
                 }
             }
@@ -132,8 +136,9 @@ pub fn kv_row_msgpack_with_shape(
                     .entry(pk.to_owned())
                     .or_insert_with(|| nodedb_types::Value::String(key.to_owned()));
             }
-            zerompk::to_msgpack_vec(&nodedb_types::Value::Object(fields))
-                .map_err(KvBodyError::Encode)
+            super::kv_retype::retype_fields(&mut fields, shape.columns);
+            return zerompk::to_msgpack_vec(&nodedb_types::Value::Object(fields))
+                .map_err(KvBodyError::Encode);
         }
         ClassifiedBody::Raw => {
             let value_field = shape.single_value_col.unwrap_or(RAW_BODY_FIELD);
@@ -149,9 +154,10 @@ pub fn kv_row_msgpack_with_shape(
             }
             write_str(&mut buf, value_field);
             write_str(&mut buf, &String::from_utf8_lossy(value));
-            Ok(buf)
+            buf
         }
-    }
+    };
+    super::kv_retype::retype_row(row, shape.columns)
 }
 
 /// Apply `shape` to an already-shaped `{key, value…}` KV row (such as an
@@ -166,6 +172,12 @@ pub fn reshape_kv_row(
     row: &[u8],
     shape: KvRowShape<'_>,
 ) -> Result<Vec<u8>, KvBodyError> {
+    let named = rename_row_fields(key, row, shape)?;
+    super::kv_retype::retype_row(named, shape.columns)
+}
+
+/// `row` with the declared names of its key and value.
+fn rename_row_fields(key: &str, row: &[u8], shape: KvRowShape<'_>) -> Result<Vec<u8>, KvBodyError> {
     let declared_pk = shape.declared_pk.filter(|pk| *pk != "key");
     let single_value_col = shape
         .single_value_col
@@ -208,6 +220,7 @@ pub fn reshape_kv_row(
                     .entry(pk.to_owned())
                     .or_insert_with(|| nodedb_types::Value::String(key.to_owned()));
             }
+            super::kv_retype::retype_fields(&mut fields, shape.columns);
             zerompk::to_msgpack_vec(&nodedb_types::Value::Object(fields))
                 .map_err(KvBodyError::Encode)
         }
@@ -380,6 +393,7 @@ mod tests {
             KvRowShape {
                 declared_pk: Some("k"),
                 single_value_col: Some("v"),
+                columns: &schema.columns,
             }
         );
 
@@ -428,6 +442,7 @@ mod tests {
         let shape = KvRowShape {
             declared_pk: Some("pk"),
             single_value_col: Some("val"),
+            columns: &[],
         };
 
         for body in [

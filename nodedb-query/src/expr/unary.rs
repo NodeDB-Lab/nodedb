@@ -43,6 +43,11 @@ pub fn eval_negate(v: Value) -> Result<Value, EvalError> {
             }
             Ok(Value::Decimal(negated))
         }
+        Value::Duration(d) => d
+            .micros
+            .checked_neg()
+            .map(|micros| Value::Duration(nodedb_types::NdbDuration::from_micros(micros)))
+            .ok_or(EvalError::OutOfRange(OutOfRange::Bigint)),
         other => Ok(match value_to_f64(&other, false) {
             Some(n) => Value::Float(-n),
             None => Value::Null,
@@ -92,6 +97,19 @@ mod tests {
         );
         assert_eq!(eval_negate(Value::Bool(true)), Ok(Value::Bool(false)));
         assert_eq!(eval_negate(Value::Null), Ok(Value::Null));
+    }
+
+    #[test]
+    fn duration_negation_is_exact_and_refuses_the_minimum() {
+        use nodedb_types::NdbDuration;
+        assert_eq!(
+            eval_negate(Value::Duration(NdbDuration::from_micros(3_600_000_000))),
+            Ok(Value::Duration(NdbDuration::from_micros(-3_600_000_000)))
+        );
+        assert_eq!(
+            eval_negate(Value::Duration(NdbDuration::from_micros(i64::MIN))),
+            Err(EvalError::OutOfRange(OutOfRange::Bigint))
+        );
     }
 
     fn not_of(value: Value) -> Value {

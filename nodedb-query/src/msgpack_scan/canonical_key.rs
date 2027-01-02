@@ -25,11 +25,13 @@ use nodedb_types::Value;
 use nodedb_types::decimal_float::{TWO_POW_96, cmp_decimal_float_exact, decimal_to_f64};
 use rust_decimal::Decimal;
 
-/// The canonical representative of `value`. Non-numeric scalars are kept.
+/// The canonical representative of `value`. Non-numeric scalars are kept,
+/// except UUIDs which canonicalize to lowercase hyphenated text.
 pub fn canonical_key_value(value: Value) -> Value {
     match value {
         Value::Float(f) => canonical_float(f),
         Value::Decimal(d) => canonical_decimal(d),
+        Value::Uuid(s) => Value::Uuid(nodedb_types::id_gen::canonical_uuid(&s).unwrap_or(s)),
         Value::Array(items) => Value::Array(items.into_iter().map(canonical_key_value).collect()),
         Value::Set(items) => Value::Set(items.into_iter().map(canonical_key_value).collect()),
         Value::Object(fields) => Value::Object(
@@ -120,5 +122,22 @@ mod tests {
             canonical_key_value(Value::Array(vec![Value::Float(2.0), dec("3.0")])),
             Value::Array(vec![Value::Integer(2), Value::Integer(3)])
         );
+    }
+
+    #[test]
+    fn uuid_spellings_share_one_representative() {
+        let canonical = Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into());
+        for spelling in [
+            "550e8400-e29b-41d4-a716-446655440000",
+            "550E8400-E29B-41D4-A716-446655440000",
+            "550e8400e29b41d4a716446655440000",
+            "{550E8400-E29B-41D4-A716-446655440000}",
+        ] {
+            assert_eq!(
+                canonical_key_value(Value::Uuid(spelling.into())),
+                canonical,
+                "{spelling}"
+            );
+        }
     }
 }

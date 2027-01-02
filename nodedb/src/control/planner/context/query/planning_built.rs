@@ -86,6 +86,7 @@ impl QueryContext {
         let mut tasks = self
             .convert_prefetched(&plans, PlanningPurpose::Execute, database_id, tenant_id)
             .await?;
+        self.probe_statement(&tasks, &output_schema)?;
         let mut version_set = catalog.take_recorded_versions();
         self.apply_task_policy(&mut tasks, sec, tenant_id, &mut version_set)
             .await?;

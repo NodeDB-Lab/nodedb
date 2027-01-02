@@ -10,6 +10,7 @@ mod handler_kv;
 pub mod handler_pubsub;
 mod handler_scan;
 mod handler_sorted;
+mod key_normalize;
 pub mod listener;
 mod payload;
 mod redaction;

@@ -190,6 +190,8 @@ mod tests {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
             left_bitmap: None,
             right_bitmap: None,
         });
@@ -237,6 +239,8 @@ mod tests {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
             left_bitmap: None,
             right_bitmap: None,
         });

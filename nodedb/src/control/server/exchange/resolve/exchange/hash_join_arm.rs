@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use nodedb_physical::physical_plan::{
-    ANTI_NULL_AWARE_CORRELATED_JOIN, PhysicalPlan, QueryOp, SCALAR_LEFT_JOIN,
+    ANTI_NULL_AWARE_CORRELATED_JOIN, PhysicalPlan, QueryOp, SCALAR_LEFT_JOIN, SideRows,
 };
 use nodedb_types::{CollectionKey, QualifiedCollection};
 
@@ -73,6 +73,8 @@ pub(super) struct HashJoinFields {
     pub right_rls_filters: Vec<u8>,
     pub left_scan_filters: Vec<u8>,
     pub right_scan_filters: Vec<u8>,
+    pub left_rows: SideRows,
+    pub right_rows: SideRows,
 }
 
 /// Resolve a `QueryOp::HashJoin` node: resolve `Broadcast` children embedded
@@ -103,6 +105,8 @@ pub(super) async fn resolve_hash_join(
         right_rls_filters,
         mut left_scan_filters,
         right_scan_filters,
+        left_rows,
+        right_rows,
     } = fields;
 
     let grace_eligible = left_bitmap.is_none()
@@ -114,16 +118,25 @@ pub(super) async fn resolve_hash_join(
     let spill = JoinInputSpill {
         grace_eligible,
         allow_spill,
+        rekey_merged: false,
     };
 
     let mut spill_guard = PlanSpillGuard::new(Arc::clone(&state.spill_quota));
 
-    let mut left_input = resolve_join_input(state, ctx, left_input, captures, spill).await?;
+    let left_spill = JoinInputSpill {
+        rekey_merged: left_rows == SideRows::Derived,
+        ..spill
+    };
+    let mut left_input = resolve_join_input(state, ctx, left_input, captures, left_spill).await?;
     if let Some(plan) = left_input.as_deref() {
         spill_guard.collect_from_plan(plan);
     }
 
-    right_input = resolve_join_input(state, ctx, right_input, captures, spill).await?;
+    let right_spill = JoinInputSpill {
+        rekey_merged: right_rows == SideRows::Derived,
+        ..spill
+    };
+    right_input = resolve_join_input(state, ctx, right_input, captures, right_spill).await?;
     if let Some(plan) = right_input.as_deref() {
         spill_guard.collect_from_plan(plan);
     }
@@ -184,6 +197,8 @@ pub(super) async fn resolve_hash_join(
             right_rls_filters,
             left_scan_filters,
             right_scan_filters,
+            left_rows,
+            right_rows,
         })),
         Vec::new(),
     ))

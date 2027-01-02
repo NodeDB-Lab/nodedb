@@ -30,7 +30,6 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::doc_format;
 use crate::data::executor::enforcement::typeguard::GuardScope;
 use crate::data::executor::handlers::transaction::redo_apply::fit_stored_rewrite;
-use crate::data::executor::handlers::typed_post_image::finish_post_image;
 use crate::data::executor::handlers::upsert::{apply_on_conflict_updates, merge_values};
 use crate::data::executor::handlers::write_body;
 use crate::data::executor::strict_format;
@@ -202,32 +201,25 @@ impl CoreLoop {
         // The merged row is a row body: it derives under the install config
         // and its CRS set. A pinned stage's are its proposer's.
         let crs = self.install_crs_context();
-        let merged = if assigns {
+        let mut merged = if assigns {
             apply_on_conflict_updates(existing_val, &new_val, on_conflict_updates, &crs)?
         } else {
             merge_values(existing_val, new_val)
         };
 
-        // Apply typeguards and generated columns to the merged row, as the
-        // durable merge does, judging the assigned and injected fields.
-        // A field the rewrite leaves alone keeps its typed value.
-        let mut merged = match self.install_doc_config(&config_key)? {
-            Some(config) if write_body::rewrites_body(config) => {
-                let baseline = serde_json::Value::from(merged.clone());
-                let mut doc = baseline.clone();
-                write_body::materialize_write_body(
-                    config,
-                    &mut doc,
-                    GuardScope::Assigned(&assigned),
-                    &crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
-                let mut typed = merged;
-                finish_post_image(&mut typed, &baseline, &doc, &[])?;
-                typed
-            }
-            _ => merged,
-        };
+        // Apply typeguards and generated columns directly on the typed merged
+        // row so staged reads match the durable merge.
+        if let Some(config) = self.install_doc_config(&config_key)?
+            && write_body::rewrites_body(config)
+        {
+            crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
+                config,
+                &mut merged,
+                GuardScope::Assigned(&assigned),
+                &crs,
+            )
+            .map_err(crate::Error::DataPlane)?;
+        }
 
         let bitemporal = self.install_is_bitemporal(ctx.database_id, ctx.tid, ctx.collection)?;
         let sys_from = if bitemporal {

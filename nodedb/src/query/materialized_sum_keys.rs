@@ -111,6 +111,55 @@ fn join_key_value(value: Option<&serde_json::Value>) -> Option<String> {
     value.and_then(super::materialized_sum_delta::json_join_key)
 }
 
+/// Typed counterpart of [`binding_join_keys`]: evaluates expression assignments
+/// directly against `nodedb_types::Value` rows so `Decimal` and `Timestamp`
+/// columns keep their types.
+pub fn binding_join_keys_value(
+    binding: &MaterializedSumBinding,
+    updates: &[(String, UpdateValue)],
+    rows: &[nodedb_types::Value],
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> crate::Result<Vec<String>> {
+    let assignment = updates
+        .iter()
+        .find(|(field, _)| *field == binding.join_column)
+        .map(|(_, value)| value);
+
+    let mut keys: Vec<String> = Vec::new();
+    for row in rows {
+        if let Some(value) = row
+            .get(&binding.join_column)
+            .and_then(super::materialized_sum_delta::value_join_key)
+        {
+            keys.push(value);
+        }
+    }
+
+    match assignment {
+        Some(UpdateValue::Literal(bytes)) => {
+            if !rows.is_empty()
+                && let Ok(decoded) = nodedb_types::value_from_msgpack(bytes)
+                && let Some(value) = super::materialized_sum_delta::value_join_key(&decoded)
+            {
+                keys.push(value);
+            }
+        }
+        Some(UpdateValue::Expr(expr)) => {
+            for row in rows {
+                let evaluated = expr.eval(row, crs).map_err(crate::Error::from)?;
+                if let Some(value) = super::materialized_sum_delta::value_join_key(&evaluated) {
+                    keys.push(value);
+                }
+            }
+        }
+        None => {}
+    }
+
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
 #[cfg(test)]
 #[path = "materialized_sum_keys_tests.rs"]
 mod tests;

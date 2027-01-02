@@ -55,3 +55,32 @@ fn a_native_body_counts_as_its_plain_form() {
     let malformed = [0x92, 0x07, 0x81, 0xa1, b'a', 0x92, 0x63, 0x01];
     assert!(facet_value_text(&malformed, "a", &key).is_err());
 }
+
+#[test]
+fn equal_decimal_and_float_values_share_facet_identity() {
+    let key = nodedb_types::StorageKey::for_surrogate(nodedb_types::Surrogate::new(2));
+    let encode = |val: Value| {
+        nodedb_types::value_to_msgpack(&Value::Object([("v".to_string(), val)].into())).unwrap()
+    };
+
+    for zero in [
+        Value::Integer(0),
+        Value::Float(0.0),
+        Value::Float(-0.0),
+        Value::Decimal("0.00".parse().unwrap()),
+        Value::Decimal("-0.00".parse().unwrap()),
+    ] {
+        let mp = encode(zero.clone());
+        let fv = facet_value(&mp, "v", &key).unwrap().unwrap();
+        assert_eq!(fv.identity, "0", "{zero:?}");
+    }
+
+    let dec_scaled = encode(Value::Decimal("1.50".parse().unwrap()));
+    let dec_fv = facet_value(&dec_scaled, "v", &key).unwrap().unwrap();
+    assert_eq!(dec_fv.identity, "1.5");
+    assert_eq!(dec_fv.rendered, "1.50");
+
+    let float_half = encode(Value::Float(1.5));
+    let float_fv = facet_value(&float_half, "v", &key).unwrap().unwrap();
+    assert_eq!(float_fv.identity, "1.5");
+}

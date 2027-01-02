@@ -22,8 +22,9 @@ use crate::planner::select::helpers::{
 };
 use crate::planner::select::limit::apply_limit;
 use crate::planner::select::order_by::{
-    StarColumns, apply_order_by, expand_group_by_all, expand_grouped_stars,
-    resolve_order_positions, resolve_select_positions, try_hybrid_from_projection,
+    StarColumns, apply_order_by, check_distinct_order_by, expand_group_by_all,
+    expand_grouped_stars, resolve_order_positions, resolve_select_positions,
+    try_hybrid_from_projection,
 };
 use crate::planner::select::query_tail::QueryTail;
 use crate::planner::select::relation_leaf::refuse_leaf_over_statement_relation;
@@ -120,6 +121,7 @@ pub(super) fn plan_select_query(
     {
         plan = apply_order_by(&plan, order_by, functions, &select.projection, &scope)?;
     }
+    check_distinct_order_by(select, query_order_by, &scope)?;
     // DISTINCT over groups reads the sorted group rows, and LIMIT then cuts
     // the rows it keeps.
     let grouped_distinct =

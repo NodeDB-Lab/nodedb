@@ -100,6 +100,34 @@ fn aliased_projection_renames_join_columns() {
 }
 
 #[test]
+fn a_side_star_keeps_only_the_fields_of_its_side_under_bare_names() {
+    let left = msgpack_row(&[
+        ("name", serde_json::json!("Alice")),
+        ("dept", serde_json::json!("eng")),
+    ]);
+    let right = msgpack_row(&[("name", serde_json::json!("Bob"))]);
+    let project = |source: &str, output: &str| nodedb_physical::physical_plan::JoinProjection {
+        source: source.into(),
+        output: output.into(),
+    };
+    let projection = [project("b.*", "*"), project("a.dept", "d")];
+
+    let matched = merge_join_docs_binary(&left, Some(&right), "a", "b").unwrap();
+    let row = binary_row_project(&matched, &projection).unwrap();
+    assert_eq!(
+        nodedb_types::json_from_msgpack(&row).unwrap(),
+        serde_json::json!({"name": "Bob", "d": "eng"})
+    );
+
+    let unmatched = merge_join_docs_binary(&left, None, "a", "b").unwrap();
+    let row = binary_row_project(&unmatched, &projection).unwrap();
+    assert_eq!(
+        nodedb_types::json_from_msgpack(&row).unwrap(),
+        serde_json::json!({"d": "eng"})
+    );
+}
+
+#[test]
 fn one_column_answers_every_output_name_that_reads_it() {
     let left = msgpack_row(&[("name", serde_json::json!("Alice"))]);
     let merged = merge_join_docs_binary(&left, None, "a", "b").unwrap();

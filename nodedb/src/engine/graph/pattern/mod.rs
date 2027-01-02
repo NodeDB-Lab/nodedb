@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
+pub mod aggregate_ast;
 pub mod ast;
 #[cfg(test)]
 mod ast_tests;

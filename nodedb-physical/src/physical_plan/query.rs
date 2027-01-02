@@ -147,6 +147,11 @@ pub enum QueryOp {
         /// the converter when the body is a sharded source, so the gather runs
         /// exactly once over the full union before post-processing.
         input: Box<crate::physical_plan::PhysicalPlan>,
+        /// What the rows of `input` are. `Derived` rows take their bare column
+        /// names before any other step reads them. Any other rows keep their
+        /// keys.
+        #[serde(default)]
+        input_rows: super::SideRows,
         /// Serialized `Vec<ScanFilter>` (MessagePack). Empty = no predicate.
         #[serde(default)]
         filters: Vec<u8>,
@@ -324,6 +329,12 @@ pub enum QueryOp {
         right_collection: QualifiedCollection,
         left_alias: Option<String>,
         right_alias: Option<String>,
+        /// What the rows of the left side are.
+        #[serde(default)]
+        left_rows: super::SideRows,
+        /// What the rows of the right side are.
+        #[serde(default)]
+        right_rows: super::SideRows,
         on: Vec<(String, String)>,
         join_type: String,
         limit: usize,

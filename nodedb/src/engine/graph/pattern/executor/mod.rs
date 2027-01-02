@@ -5,6 +5,7 @@
 //! Takes a parsed `MatchQuery` and produces a result set of bound variable
 //! assignments. Each assignment is a row mapping variable names to node/edge IDs.
 
+pub(super) mod aggregate;
 pub(super) mod continuation;
 #[cfg(test)]
 mod continuation_tests;

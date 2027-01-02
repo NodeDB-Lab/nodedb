@@ -12,6 +12,7 @@ use super::helpers::null_placement;
 use super::spec::{WindowFuncSpec, WindowOrderKey};
 use super::value_eval::{WindowError, cmp_values, eval_arg_for_row};
 use crate::expr::types::SqlExpr;
+use crate::msgpack_scan::group_key::encode_group_values;
 
 /// Group row indices by partition key, preserving first-seen partition
 /// order, then sort each partition's indices by the spec's ORDER BY.
@@ -67,14 +68,11 @@ fn partition_key(
     crs: &CrsContext<'_>,
     partition_by: &[SqlExpr],
 ) -> Result<String, WindowError> {
-    Ok(partition_by
+    let values = partition_by
         .iter()
-        .map(|expr| {
-            let v = eval_arg_for_row(expr, row, column_index, crs)?;
-            Ok(format!("{v:?}"))
-        })
-        .collect::<Result<Vec<_>, WindowError>>()?
-        .join("\x00"))
+        .map(|expr| eval_arg_for_row(expr, row, column_index, crs))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(encode_group_values(&values)?)
 }
 
 /// Compare two rows' pre-evaluated ORDER BY keys.

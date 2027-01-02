@@ -7,9 +7,10 @@ use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 use crate::error::{Result, SqlError};
 use crate::resolver::ColumnScope;
 use crate::resolver::expr::binary_ops::{convert_binary_op, convert_unary_op};
-use crate::resolver::expr::int_width::{int_width_of, interval_operand_as_bigint};
+use crate::resolver::expr::int_width::int_width_of;
 use crate::types::*;
 
+use super::date_arith::DateArith;
 use super::entry::convert_expr_depth;
 
 pub(super) fn convert_binary(
@@ -60,26 +61,22 @@ pub(super) fn convert_binary(
             left_expr, right_expr, scope,
         ));
     }
-    // An interval with an integer is `bigint` arithmetic. An interval
-    // beside an instant or any other non-integer keeps its literal.
-    let (left_expr, right_expr) = if is_arithmetic(op) {
-        let left_is_int = int_width_of(&left_expr, scope).is_some();
-        let right_is_int = int_width_of(&right_expr, scope).is_some();
+    let (left_expr, right_expr) = if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
         (
-            if right_is_int {
-                interval_operand_as_bigint(left, left_expr)
-            } else {
-                left_expr
-            },
-            if left_is_int {
-                interval_operand_as_bigint(right, right_expr)
-            } else {
-                right_expr
-            },
+            super::date_arith::mark_date_literal(left, left_expr),
+            super::date_arith::mark_date_literal(right, right_expr),
         )
     } else {
         (left_expr, right_expr)
     };
+    let (left_expr, right_expr) =
+        match super::date_arith::lower_date_arith(left_expr, op, right_expr, scope)? {
+            DateArith::Lowered(expr) => return Ok(expr),
+            DateArith::Operands(left, right) => (left, right),
+        };
+    crate::planner::compare_type::refuse_number_with_interval(&left_expr, op, &right_expr, scope)?;
+    let (left_expr, right_expr) =
+        crate::planner::compare_type::mark_interval_operand(left_expr, op, right_expr, scope);
     Ok(SqlExpr::BinaryOp {
         left: Box::new(left_expr),
         op,
@@ -122,7 +119,7 @@ pub(super) fn convert_unary(
     let op = convert_unary_op(op)?;
     let converted = convert_expr_depth(inner, depth, scope)?;
     let converted = match op {
-        UnaryOp::Neg => interval_operand_as_bigint(inner, converted),
+        UnaryOp::Neg => converted,
         UnaryOp::Not => {
             if let Some(type_name) = numeric_type_name(&converted, scope) {
                 return Err(SqlError::DatatypeMismatch {

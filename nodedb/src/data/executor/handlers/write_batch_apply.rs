@@ -241,9 +241,9 @@ impl CoreLoop {
     fn check_batched_put_unique(
         &self,
         tasks: &[ExecutionTask],
-        earlier_documents: &[Option<serde_json::Value>],
+        earlier_documents: &[Option<nodedb_types::Value>],
         candidate: &crate::types::SharedInstalledDocument,
-    ) -> crate::Result<Option<serde_json::Value>> {
+    ) -> crate::Result<Option<nodedb_types::Value>> {
         let Some((last, earlier)) = tasks.split_last() else {
             return Ok(None);
         };
@@ -264,6 +264,7 @@ impl CoreLoop {
         ) else {
             return Ok(None);
         };
+        let document = self.decode_stored_value(config, &candidate.stored)?;
         let mut rows = Vec::new();
         for (task, document) in earlier.iter().zip(earlier_documents) {
             let Some(document) = document else {
@@ -288,7 +289,6 @@ impl CoreLoop {
                 });
             }
         }
-        let document = self.decode_stored_document(config, &candidate.stored)?;
         rows.push(PostImage {
             surrogate: surrogate.as_u32(),
             doc: Some(&document),

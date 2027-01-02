@@ -130,6 +130,17 @@ impl CoreLoop {
                 valid_at_ms,
                 merge_overlay: _,
             } => {
+                // A read at one instant carries no version columns, so a
+                // predicate over them would drop every row.
+                if references_audit_temporal(rls_predicates, filter_predicates) {
+                    return Err(crate::Error::FeatureNotSupported {
+                        detail: format!(
+                            "a filter of '{collection}' reads _ts_system, _ts_valid_from or \
+                             _ts_valid_until at one AS OF SYSTEM TIME. Read the versions with \
+                             AS OF SYSTEM TIME NULL"
+                        ),
+                    });
+                }
                 // A version's stored body is a Binary Tuple for strict and can
                 // be JSON for schemaless. The read normalizes each kept row to
                 // standard MessagePack, so the shared downstream pipeline reads
@@ -188,22 +199,55 @@ impl CoreLoop {
                         field,
                     )
                 });
+                let defer_rls = references_audit_temporal(rls_predicates, &[]);
+                let defer_filters = references_audit_temporal(&[], filter_predicates);
+                let defer_predicates = defer_rls || defer_filters;
                 let held = HeldEvalError::default();
                 let predicate = |doc_id: &StorageKey, body: &[u8]| {
-                    admitted(doc_id)
-                        && (filters_read_vector
-                            || held.check(|| {
-                                stored.matches_governed(
-                                    rls_predicates,
-                                    filter_predicates,
-                                    doc_id,
-                                    body,
-                                    &identity_column,
-                                    &crs,
-                                )
-                            }))
+                    if !admitted(doc_id) {
+                        return false;
+                    }
+                    if filters_read_vector {
+                        return true;
+                    }
+                    if !defer_predicates {
+                        return held.check(|| {
+                            stored.matches_governed(
+                                rls_predicates,
+                                filter_predicates,
+                                doc_id,
+                                body,
+                                &identity_column,
+                                &crs,
+                            )
+                        });
+                    }
+                    if !defer_rls && !rls_predicates.is_empty() {
+                        return held.check(|| {
+                            stored.matches_governed(
+                                rls_predicates,
+                                &[],
+                                doc_id,
+                                body,
+                                &identity_column,
+                                &crs,
+                            )
+                        });
+                    }
+                    true
                 };
-                let audit_budget = if keep == usize::MAX { budget_bytes } else { 0 };
+                let scan_limit = if defer_predicates || filters_read_vector {
+                    usize::MAX
+                } else {
+                    keep
+                };
+                // The scan has no row bound of its own when a predicate waits
+                // for the injected columns, so the byte budget bounds it.
+                let audit_budget = if scan_limit == usize::MAX {
+                    budget_bytes
+                } else {
+                    0
+                };
                 let raw = self.sparse.versioned_scan_all_budgeted(
                     crate::engine::sparse::btree_versioned::VersionedScanParams {
                         database_id,
@@ -211,11 +255,7 @@ impl CoreLoop {
                         coll: collection,
                         sys_cutoff: None,
                         valid_at_ms: *valid_at_ms,
-                        limit: if filters_read_vector {
-                            usize::MAX
-                        } else {
-                            keep
-                        },
+                        limit: scan_limit,
                     },
                     audit_budget,
                     &predicate,
@@ -224,6 +264,7 @@ impl CoreLoop {
                 let raw = held.finish::<_, crate::Error>(raw)?;
                 let mut budget = scan_budget::RowBudget::new(audit_budget);
                 let mut rows: Vec<(StorageKey, Vec<u8>)> = Vec::with_capacity(raw.len());
+                let post_held = HeldEvalError::default();
                 for row in raw {
                     if rows.len() >= keep {
                         break;
@@ -255,7 +296,10 @@ impl CoreLoop {
                         StoredBody::Document(Some(schema)) => strict_audit_body(&row.body, schema)?,
                         StoredBody::Document(None) => row.body,
                     };
+                    // A predicate that waits for the temporal columns reads the
+                    // vector below, with them.
                     if filters_read_vector
+                        && !defer_predicates
                         && !rls_then_where_with_resolved_schema(
                             None,
                             rls_predicates,
@@ -274,11 +318,29 @@ impl CoreLoop {
                         row.valid_from_ms,
                         row.valid_until_ms,
                     )?;
+                    if defer_predicates
+                        && !post_held.check(|| {
+                            StoredBody::Document(None).matches_governed(
+                                rls_predicates,
+                                filter_predicates,
+                                &row.doc_id,
+                                &with_ts,
+                                &identity_column,
+                                &crs,
+                            )
+                        })
+                    {
+                        continue;
+                    }
                     budget
                         .charge(with_ts.len().saturating_add(scan_budget::KEY_BYTES))
                         .map_err(crate::Error::DataPlane)?;
                     rows.push((row.doc_id, with_ts));
+                    if defer_predicates && rows.len() >= keep {
+                        break;
+                    }
                 }
+                post_held.finish::<_, crate::Error>(())?;
                 // Inside a transaction its staged puts follow as the newest
                 // versions, with their staged intervals.
                 if let (Some(txn_id), StoredBody::Document(schema)) = (task.request.txn_id, stored)
@@ -290,8 +352,11 @@ impl CoreLoop {
                     );
                     let staged_held = HeldEvalError::default();
                     let matches = |doc_id: &StorageKey, body: &[u8]| {
-                        admitted(doc_id)
-                            && staged_held.check(|| {
+                        if !admitted(doc_id) {
+                            return false;
+                        }
+                        if !defer_predicates {
+                            return staged_held.check(|| {
                                 stored.matches_governed(
                                     rls_predicates,
                                     filter_predicates,
@@ -300,7 +365,21 @@ impl CoreLoop {
                                     &identity_column,
                                     &crs,
                                 )
-                            })
+                            });
+                        }
+                        if !defer_rls && !rls_predicates.is_empty() {
+                            return staged_held.check(|| {
+                                stored.matches_governed(
+                                    rls_predicates,
+                                    &[],
+                                    doc_id,
+                                    body,
+                                    &identity_column,
+                                    &crs,
+                                )
+                            });
+                        }
+                        true
                     };
                     let render = |body: &[u8]| match schema {
                         Some(schema) => strict_audit_body(body, schema),
@@ -318,6 +397,29 @@ impl CoreLoop {
                         &mut rows,
                     )?;
                     staged_held.finish::<_, crate::Error>(())?;
+                    if defer_predicates {
+                        let post_staged = HeldEvalError::default();
+                        let mut kept_staged = Vec::with_capacity(rows.len() - before_staged);
+                        for (doc_id, body) in rows.drain(before_staged..) {
+                            if post_staged.check(|| {
+                                StoredBody::Document(None).matches_governed(
+                                    rls_predicates,
+                                    filter_predicates,
+                                    &doc_id,
+                                    &body,
+                                    &identity_column,
+                                    &crs,
+                                )
+                            }) {
+                                kept_staged.push((doc_id, body));
+                            }
+                        }
+                        post_staged.finish::<_, crate::Error>(())?;
+                        rows.extend(kept_staged);
+                        if rows.len() > keep {
+                            rows.truncate(keep);
+                        }
+                    }
                     for (_, body) in &rows[before_staged..] {
                         budget
                             .charge(body.len().saturating_add(scan_budget::KEY_BYTES))
@@ -411,6 +513,21 @@ impl StoredBody<'_> {
             ),
         }
     }
+}
+
+/// Whether `rls` or `filters` reads any synthetic audit temporal column
+/// (`_ts_system`, `_ts_valid_from`, `_ts_valid_until`) injected after raw
+/// storage fetch.
+fn references_audit_temporal(rls: &[ScanFilter], filters: &[ScanFilter]) -> bool {
+    ScanFilter::referenced_fields(rls)
+        .into_iter()
+        .chain(ScanFilter::referenced_fields(filters))
+        .any(|field| {
+            matches!(
+                field.as_str(),
+                "_ts_system" | "_ts_valid_from" | "_ts_valid_until"
+            )
+        })
 }
 
 #[cfg(test)]

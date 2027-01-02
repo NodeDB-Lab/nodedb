@@ -102,8 +102,8 @@ impl CoreLoop {
                 },
             );
         }
-        // Decode as standard msgpack map.
-        let doc = match nodedb_types::json_from_msgpack(&value) {
+        // Decode as a plain msgpack map or native typed object.
+        let doc = match crate::data::executor::doc_format::decode_document(&value) {
             Ok(serde_json::Value::Object(map)) => map,
             _ => {
                 return self.response_error(

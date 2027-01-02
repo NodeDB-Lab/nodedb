@@ -17,6 +17,9 @@ pub(crate) struct CteCatalog<'a> {
     /// Each synthesized relation name paired with the columns a star over it
     /// lists, when they differ from the relation's columns.
     pub(crate) stars: Vec<(String, Vec<ColumnInfo>)>,
+    /// The synthesized relations whose rows mix two open schemas. See
+    /// [`SqlCatalog::statement_relation_mixes_open`].
+    pub(crate) mixed: Vec<String>,
 }
 
 impl<'a> CteCatalog<'a> {
@@ -29,6 +32,7 @@ impl<'a> CteCatalog<'a> {
             inner,
             relations: vec![(name.to_string(), open_subquery_relation(name))],
             stars: Vec::new(),
+            mixed: Vec::new(),
         }
     }
 }
@@ -99,6 +103,13 @@ impl SqlCatalog for CteCatalog<'_> {
         match self.relation(name) {
             Some(info) => Some(info.columns.clone()),
             None => self.inner.statement_relation_star(name),
+        }
+    }
+
+    fn statement_relation_mixes_open(&self, name: &str) -> bool {
+        match self.relation(name) {
+            Some(_) => self.mixed.iter().any(|mixed| mixed == name),
+            None => self.inner.statement_relation_mixes_open(name),
         }
     }
 

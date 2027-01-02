@@ -41,23 +41,23 @@ pub(in crate::data::executor) enum RowImages<'a> {
     /// A row that did not exist before this write. Post-image only.
     Insert {
         /// The row as it now stands.
-        new_doc: &'a serde_json::Value,
+        new_doc: &'a nodedb_types::Value,
     },
     /// A row that no longer exists after this write. Pre-image only — an
     /// enforcement folding a running total must subtract this, which is
     /// impossible for an API that can only report a post-image.
     Delete {
         /// The row as it stood before this write.
-        old_doc: &'a serde_json::Value,
+        old_doc: &'a nodedb_types::Value,
     },
     /// A row that existed before and after. Both images are required, so the
     /// net effect is always the difference between them, never the post-image
     /// counted as if it were new.
     Update {
         /// The row as it stood before this write.
-        old_doc: &'a serde_json::Value,
+        old_doc: &'a nodedb_types::Value,
         /// The row as it now stands.
-        new_doc: &'a serde_json::Value,
+        new_doc: &'a nodedb_types::Value,
     },
 }
 

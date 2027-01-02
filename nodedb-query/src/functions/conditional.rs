@@ -2,7 +2,7 @@
 
 //! Conditional scalar functions: coalesce, nullif, greatest, least.
 
-use crate::value_ops::{coerced_eq, compare_sort_values};
+use crate::value_ops::{coerced_eq, compare_extremum_values};
 use nodedb_types::Value;
 
 pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Value> {
@@ -25,13 +25,13 @@ pub(super) fn try_eval(name: &str, args: &[Value]) -> Option<Value> {
         "greatest" => args
             .iter()
             .filter(|v| !v.is_null())
-            .max_by(|a, b| compare_sort_values(a, b))
+            .max_by(|a, b| compare_extremum_values(a, b))
             .cloned()
             .unwrap_or(Value::Null),
         "least" => args
             .iter()
             .filter(|v| !v.is_null())
-            .min_by(|a, b| compare_sort_values(a, b))
+            .min_by(|a, b| compare_extremum_values(a, b))
             .cloned()
             .unwrap_or(Value::Null),
         _ => return None,

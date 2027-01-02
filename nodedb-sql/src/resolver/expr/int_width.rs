@@ -11,7 +11,6 @@
 
 use nodedb_query::CastType;
 use nodedb_query::cast::IntWidth;
-use sqlparser::ast::Expr;
 
 use crate::resolver::ColumnScope;
 use crate::types::{BinaryOp, SqlDataType, SqlExpr, SqlValue, UnaryOp};
@@ -72,31 +71,6 @@ pub(crate) fn check_at_int_width(expr: SqlExpr, scope: &ColumnScope<'_>) -> SqlE
             to_type: width.type_name().to_ascii_uppercase(),
         },
         Some(IntWidth::Int8) | None => expr,
-    }
-}
-
-/// The converted operand `converted` of an integer operation, typed
-/// `bigint` when its source `ast` is an `INTERVAL` literal.
-///
-/// An interval converts to its microseconds as an integer literal. That
-/// literal is not a PostgreSQL `integer`, so it is cast to `bigint`: an
-/// interval scaled by an integer is never checked at `integer` width.
-pub(crate) fn interval_operand_as_bigint(ast: &Expr, converted: SqlExpr) -> SqlExpr {
-    if !is_interval(ast) {
-        return converted;
-    }
-    SqlExpr::Cast {
-        expr: Box::new(converted),
-        to_type: IntWidth::Int8.type_name().to_ascii_uppercase(),
-    }
-}
-
-/// Whether `ast` is an `INTERVAL` literal, parenthesized or not.
-fn is_interval(ast: &Expr) -> bool {
-    match ast {
-        Expr::Interval(_) => true,
-        Expr::Nested(inner) => is_interval(inner),
-        _ => false,
     }
 }
 
@@ -253,21 +227,18 @@ mod tests {
         assert!(matches!(converted("5"), SqlExpr::Literal(SqlValue::Int(5))));
     }
 
-    /// An interval is its microseconds, a `bigint`: scaling it by an
-    /// integer is not checked at `integer` width.
+    /// An interval is a duration, never an integer: scaling or negating it
+    /// is never checked at `integer` width.
     #[test]
-    fn an_interval_operand_is_bigint() {
-        assert_eq!(width("INTERVAL '1 second' * 3000"), Some(IntWidth::Int8));
+    fn an_interval_operand_is_duration() {
+        assert_eq!(width("INTERVAL '1 second' * 3000"), None);
         assert_eq!(cast_of("INTERVAL '1 second' * 3000"), None);
-        assert_eq!(
-            width("(INTERVAL '1 second') * 2 * 1000"),
-            Some(IntWidth::Int8)
-        );
-        assert_eq!(width("-INTERVAL '1 second'"), Some(IntWidth::Int8));
-        // An interval outside integer arithmetic stays a literal.
+        assert_eq!(width("(INTERVAL '1 second') * 2 * 1000"), None);
+        assert_eq!(width("-INTERVAL '1 second'"), None);
+        assert_eq!(cast_of("-INTERVAL '1 second'"), None);
         assert!(matches!(
             converted("INTERVAL '1 second'"),
-            SqlExpr::Literal(SqlValue::Int(1_000_000))
+            SqlExpr::Literal(SqlValue::Duration(d)) if d.micros == 1_000_000
         ));
     }
 

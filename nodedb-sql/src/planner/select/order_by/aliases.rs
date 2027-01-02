@@ -36,6 +36,7 @@ pub(crate) fn select_output_aliases(items: &[ast::SelectItem]) -> Vec<String> {
 pub(super) fn order_by_output_names(items: &[ast::SelectItem]) -> Vec<String> {
     let mut names = select_output_aliases(items);
     names.extend(crate::planner::subquery::unnamed_scalar_output_names(items));
+    names.extend((0..items.len()).map(crate::planner::subquery::scalar_order_item_key));
     names
 }
 
@@ -218,7 +219,7 @@ fn func_arg_expr_eq(a: &ast::FunctionArgExpr, b: &ast::FunctionArgExpr) -> bool 
     }
 }
 
-fn exprs_eq(a: &ast::Expr, b: &ast::Expr) -> bool {
+pub(super) fn exprs_eq(a: &ast::Expr, b: &ast::Expr) -> bool {
     match (unwrap_nested(a), unwrap_nested(b)) {
         (ast::Expr::Function(fa), ast::Expr::Function(fb)) => funcs_eq(fa, fb),
         (ast::Expr::Identifier(ia), ast::Expr::Identifier(ib)) => {

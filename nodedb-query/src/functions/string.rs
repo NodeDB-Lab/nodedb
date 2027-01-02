@@ -104,22 +104,15 @@ fn eval_substr(function: &'static str, args: &[Value]) -> Result<Value, EvalErro
     Ok(Value::String(result))
 }
 
+/// The text of every argument, joined. NULL adds nothing, and a boolean is
+/// `t` or `f`, as PostgreSQL prints one.
 fn eval_concat(args: &[Value]) -> Result<Value, EvalError> {
     let mut out = String::new();
-    for (idx, val) in args.iter().enumerate() {
+    for val in args {
         match val {
-            Value::Null => continue,
-            Value::String(s) | Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => {
-                out.push_str(s);
-            }
-            other => {
-                return Err(EvalError::ArgumentType {
-                    function: "concat",
-                    position: idx + 1,
-                    expected: "text",
-                    got: other.type_name(),
-                });
-            }
+            Value::Null => {}
+            Value::Bool(b) => out.push(if *b { 't' } else { 'f' }),
+            other => out.push_str(&crate::value_ops::value_to_display_string(other)),
         }
     }
     Ok(Value::String(out))

@@ -4,6 +4,7 @@
 
 mod array_concat;
 pub mod builtins;
+mod date_arith;
 pub mod entry;
 pub mod identifier;
 pub mod literals;

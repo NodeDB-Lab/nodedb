@@ -81,7 +81,7 @@ fn a_calvin_balance_delta_adds_to_the_stored_balance() {
     assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
     assert_eq!(
         field(&core, "accounts", 9, "balance"),
-        Some(Value::String("12.5".into())),
+        Some(Value::Decimal("12.5".parse().expect("decimal"))),
         "both moves land, the second on the first's staged row"
     );
 }
@@ -109,7 +109,7 @@ fn a_session_balance_delta_commits_through_the_redo_record() {
     assert_eq!(response.status, Status::Ok, "{:?}", response.error_code);
     assert_eq!(
         field(&core, "accounts", 9, "balance"),
-        Some(Value::String("12.5".into()))
+        Some(Value::Decimal("12.5".parse().expect("decimal")))
     );
 }
 

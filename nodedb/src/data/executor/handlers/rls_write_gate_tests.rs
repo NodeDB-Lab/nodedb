@@ -15,9 +15,9 @@ fn owner_policy(value: &str) -> Vec<u8> {
 #[test]
 fn no_policy_applies_admits_every_row() {
     assert!(
-        admit_row(
+        admit_document_value(
             &RlsWriteCheck::NoPolicyApplies,
-            &json!({"owner": "mallory"}),
+            &nodedb_types::Value::from(json!({"owner": "mallory"})),
             1,
             "orders",
             &nodedb_crs::CrsContext::builtin_only()
@@ -29,9 +29,9 @@ fn no_policy_applies_admits_every_row() {
 #[test]
 fn pending_injection_is_denied() {
     assert!(matches!(
-        admit_row(
+        admit_document_value(
             &RlsWriteCheck::PendingInjection,
-            &json!({"owner": "mallory"}),
+            &nodedb_types::Value::from(json!({"owner": "mallory"})),
             1,
             "orders",
             &nodedb_crs::CrsContext::builtin_only()
@@ -43,9 +43,9 @@ fn pending_injection_is_denied() {
 #[test]
 fn a_conforming_row_is_admitted() {
     assert!(
-        admit_row(
+        admit_document_value(
             &RlsWriteCheck::Predicate(owner_policy("alice")),
-            &json!({"owner": "alice"}),
+            &nodedb_types::Value::from(json!({"owner": "alice"})),
             1,
             "orders",
             &nodedb_crs::CrsContext::builtin_only()
@@ -57,9 +57,9 @@ fn a_conforming_row_is_admitted() {
 #[test]
 fn a_violating_row_is_rejected() {
     assert!(matches!(
-        admit_row(
+        admit_document_value(
             &RlsWriteCheck::Predicate(owner_policy("alice")),
-            &json!({"owner": "bob"}),
+            &nodedb_types::Value::from(json!({"owner": "bob"})),
             1,
             "orders",
             &nodedb_crs::CrsContext::builtin_only()
@@ -73,9 +73,9 @@ fn a_violating_row_is_rejected() {
 #[test]
 fn a_row_without_the_governed_column_is_rejected() {
     assert!(
-        admit_row(
+        admit_document_value(
             &RlsWriteCheck::Predicate(owner_policy("alice")),
-            &json!({"note": "x"}),
+            &nodedb_types::Value::from(json!({"note": "x"})),
             1,
             "orders",
             &nodedb_crs::CrsContext::builtin_only()
@@ -253,9 +253,9 @@ fn an_edge_without_a_decodable_property_object_is_rejected() {
 #[test]
 fn a_corrupt_check_denies() {
     assert!(
-        admit_row(
+        admit_document_value(
             &RlsWriteCheck::Predicate(vec![0xFF, 0xFE]),
-            &json!({"owner": "alice"}),
+            &nodedb_types::Value::from(json!({"owner": "alice"})),
             1,
             "orders",
             &nodedb_crs::CrsContext::builtin_only()

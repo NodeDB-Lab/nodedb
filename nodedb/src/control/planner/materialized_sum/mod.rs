@@ -15,6 +15,7 @@
 //! Control-Plane RPC I/O only — no storage I/O, no io_uring, no Data-Plane
 //! access from this module.
 
+pub mod coerce;
 pub mod cross_shard;
 pub mod extract;
 pub mod index;
@@ -25,6 +26,7 @@ pub mod resolve_target;
 pub mod settle;
 pub mod stored;
 
+pub(in crate::control::planner) use coerce::SourceCoercer;
 pub use cross_shard::append_cross_shard_balance_tasks;
 pub use extract::join_value_from_body;
 pub use index::MaterializedSumIndex;

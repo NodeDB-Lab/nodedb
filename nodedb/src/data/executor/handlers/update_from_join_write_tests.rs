@@ -19,7 +19,6 @@ fn resolved_row(surrogate: u32, old: serde_json::Value) -> ResolvedUpdateRow {
         key: StorageKey::for_surrogate(Surrogate(surrogate)),
         body: doc_format::encode_to_msgpack(&new),
         old_body: doc_format::encode_to_msgpack(&old),
-        doc: new,
     }
 }
 
@@ -465,7 +464,7 @@ fn a_rewritten_sparse_vector_is_reindexed_at_the_statement_ordinal() {
     if let Some(fields) = doc.as_object_mut() {
         fields.insert("terms".into(), serde_json::json!("{3:4.0}"));
     }
-    let ndb: nodedb_types::Value = doc.clone().into();
+    let ndb: nodedb_types::Value = doc.into();
     let body =
         crate::data::executor::strict_format::value_to_binary_tuple(&ndb, &schema, COLLECTION)
             .expect("encode");
@@ -489,7 +488,6 @@ fn a_rewritten_sparse_vector_is_reindexed_at_the_statement_ordinal() {
             key,
             body,
             old_body,
-            doc,
         }],
     );
     assert!(outcome.is_ok(), "the update must apply");

@@ -13,7 +13,7 @@
 
 use nodedb_query::CastType;
 use nodedb_query::cast::IntWidth;
-use nodedb_types::columnar::FloatWidth;
+use nodedb_types::columnar::{ColumnType, FloatWidth};
 
 use crate::resolver::ColumnScope;
 use crate::resolver::expr::int_width_of;
@@ -136,7 +136,7 @@ pub fn operand_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
         SqlExpr::Column { table, name } => scope
             .declared_column_with_engine(table.as_deref(), name)
             .map_or(OperandType::Unknown, |(engine, col)| {
-                if is_synthesized_schemaless_pk(engine, col) {
+                if engine.is_some_and(|engine| is_synthesized_schemaless_pk(engine, col)) {
                     OperandType::Unknown
                 } else {
                     column_type(col)
@@ -156,10 +156,10 @@ pub fn operand_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
             op: UnaryOp::Neg,
             expr: inner,
         } => match operand_type(inner, scope) {
-            numeric @ OperandType::Typed(PgType {
-                class: CompareClass::Numeric,
+            typed @ OperandType::Typed(PgType {
+                class: CompareClass::Numeric | CompareClass::Interval,
                 ..
-            }) => numeric,
+            }) => typed,
             OperandType::Typed(_) | OperandType::Untyped | OperandType::Unknown => {
                 OperandType::Unknown
             }
@@ -184,11 +184,19 @@ pub fn operand_type(expr: &SqlExpr, scope: &ColumnScope<'_>) -> OperandType {
             } else if name.eq_ignore_ascii_case("nullif") {
                 args.first()
                     .map_or(OperandType::Unknown, |first| operand_type(first, scope))
+            } else if name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max") {
+                args.first().map_or(OperandType::Unknown, |first| {
+                    match operand_type(first, scope) {
+                        typed @ OperandType::Typed(_) => typed,
+                        OperandType::Untyped | OperandType::Unknown => OperandType::Unknown,
+                    }
+                })
             } else {
                 OperandType::Unknown
             }
         }
-        SqlExpr::Subquery(_) | SqlExpr::Wildcard | SqlExpr::ArrayLiteral(_) => OperandType::Unknown,
+        SqlExpr::ArrayLiteral(_) => ARRAY,
+        SqlExpr::Subquery(_) | SqlExpr::Wildcard => OperandType::Unknown,
     }
 }
 
@@ -250,10 +258,31 @@ pub fn column_type(column: &ColumnInfo) -> OperandType {
         SqlDataType::Timestamp => TIMESTAMP,
         SqlDataType::Timestamptz => TIMESTAMPTZ,
         SqlDataType::Uuid => UUID,
+        SqlDataType::Duration => INTERVAL,
         SqlDataType::Vector(_)
         | SqlDataType::Geometry
         | SqlDataType::Json
         | SqlDataType::Unknown => OperandType::Unknown,
+    }
+}
+
+/// Whether `column` is declared `JSON` or `JSONB`. A typed schema holds the
+/// type itself. The other engines store the document as text and keep the
+/// declared name.
+pub(crate) fn is_json_column(column: &ColumnInfo) -> bool {
+    match column.raw_type.as_deref() {
+        Some(declared) => ColumnType::from_declared_type(declared) == Some(ColumnType::Json),
+        None => column.data_type == SqlDataType::Json,
+    }
+}
+
+/// The type of `column` beside another query's column. A comparison leaves a
+/// document to the run time, and a pairing of columns has to name it.
+pub(super) fn paired_column_type(column: &ColumnInfo) -> OperandType {
+    if is_json_column(column) {
+        OperandType::Typed(PG_JSONB)
+    } else {
+        column_type(column)
     }
 }
 
@@ -290,7 +319,7 @@ fn cast_target_type(to_type: &str) -> OperandType {
         Some(CastType::Timestamp) => TIMESTAMP,
         Some(CastType::Timestamptz) => TIMESTAMPTZ,
         Some(CastType::Duration) => INTERVAL,
-        None => OperandType::Unknown,
+        Some(CastType::Json | CastType::Jsonb | CastType::Date) | None => OperandType::Unknown,
     }
 }
 
@@ -350,6 +379,29 @@ fn binary_type(
                     {
                         return INTERVAL;
                     }
+                    (OperandType::Typed(a), OperandType::Typed(b))
+                        if a.class == CompareClass::Interval
+                            && b.class == CompareClass::Interval =>
+                    {
+                        return INTERVAL;
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
+                match (lt, op, rt) {
+                    (OperandType::Typed(a), _, OperandType::Typed(b))
+                        if a.class == CompareClass::Interval
+                            && b.class == CompareClass::Numeric =>
+                    {
+                        return INTERVAL;
+                    }
+                    (OperandType::Typed(a), BinaryOp::Mul, OperandType::Typed(b))
+                        if a.class == CompareClass::Numeric
+                            && b.class == CompareClass::Interval =>
+                    {
+                        return INTERVAL;
+                    }
                     _ => {}
                 }
             }
@@ -377,7 +429,11 @@ fn binary_type(
             }
         }
         BinaryOp::Concat => {
-            if is_text_like(operand_type(left, scope)) && is_text_like(operand_type(right, scope)) {
+            let lt = operand_type(left, scope);
+            let rt = operand_type(right, scope);
+            if is_bytes_concat(lt, rt) {
+                BYTEA
+            } else if is_text_like(lt) && is_text_like(rt) {
                 TEXT
             } else {
                 OperandType::Unknown
@@ -400,6 +456,19 @@ fn is_text_like(t: OperandType) -> bool {
         OperandType::Typed(p) => p.class == CompareClass::Text,
         OperandType::Untyped => true,
         OperandType::Unknown => false,
+    }
+}
+
+/// Whether `lt || rt` is PostgreSQL's `bytea || bytea` operator: two bytea
+/// operands, or a bytea operand paired with an untyped literal.
+fn is_bytes_concat(lt: OperandType, rt: OperandType) -> bool {
+    match (lt, rt) {
+        (OperandType::Typed(a), OperandType::Typed(b)) => {
+            a.class == CompareClass::Bytes && b.class == CompareClass::Bytes
+        }
+        (OperandType::Typed(a), OperandType::Untyped)
+        | (OperandType::Untyped, OperandType::Typed(a)) => a.class == CompareClass::Bytes,
+        _ => false,
     }
 }
 

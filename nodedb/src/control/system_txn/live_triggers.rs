@@ -8,6 +8,7 @@ use crate::control::server::shared::session::DmlTxnCtx;
 use crate::control::server::shared::txn_route::{
     StatementEvents, TxnTaskContext, TxnTaskOutcome, route_txn_task,
 };
+use crate::event::EventSource;
 
 use super::live::{OpenSystemTxn, TxnSession};
 use super::run::{
@@ -79,7 +80,9 @@ impl<'s> OpenSystemTxn<'s> {
                 | TxnTaskOutcome::InsteadOf
                 | TxnTaskOutcome::CloneHandled(_) => {}
             }
-            if matches!(scope, TxnSession::Joined { .. }) {
+            if self.event_source == EventSource::Trigger
+                && matches!(scope, TxnSession::Joined { .. })
+            {
                 sessions.mark_body_tasks_since(session_id, buffered_before);
             }
         }

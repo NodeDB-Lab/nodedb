@@ -4,7 +4,9 @@
 //! CTE's body. Pure `SqlPlan` → `SqlPlan`, shared by every executor that
 //! lowers a `SqlPlan::Cte`.
 
-use super::inline_scan::{ScanRef, has_computed_projection, inline_cte_scan_ref};
+use super::inline_scan::{
+    ScanRef, body_of_named_relation, has_computed_projection, inline_cte_scan_ref,
+};
 use crate::types::{CtePlan, SqlPlan};
 
 /// Replace scans on `cte_name` with the CTE's actual subquery plan.
@@ -176,7 +178,7 @@ pub fn inline_cte(plan: &SqlPlan, cte_name: &str, cte_plan: &SqlPlan) -> SqlPlan
             distinct,
             limit,
         } => SqlPlan::Subquery {
-            input: Box::new(inline_cte(input, cte_name, cte_plan)),
+            input: Box::new(inline_cte_tail_input(plan, input, cte_name, cte_plan)),
             filters: filters.clone(),
             projection: projection.clone(),
             window_functions: window_functions.clone(),
@@ -301,6 +303,26 @@ pub fn inline_cte(plan: &SqlPlan, cte_name: &str, cte_plan: &SqlPlan) -> SqlPlan
         | SqlPlan::VectorPrimaryTruncate(_)
         | SqlPlan::CreateIndex(_)
         | SqlPlan::DropIndex(_) => plan.clone(),
+    }
+}
+
+/// The input of `tail`, with `cte_name` resolved.
+///
+/// A tail around a scan of the CTE reads the columns of that relation, so the
+/// body states where the qualifiers of a join inside it end. A tail that is
+/// that statement already takes the body as it is.
+fn inline_cte_tail_input(
+    tail: &SqlPlan,
+    input: &SqlPlan,
+    cte_name: &str,
+    cte_plan: &SqlPlan,
+) -> SqlPlan {
+    let inlined = inline_cte(input, cte_name, cte_plan);
+    let reads_cte = matches!(input, SqlPlan::Scan { collection, .. } if collection == cte_name);
+    if reads_cte && crate::planner::select::named_rows_body(tail).is_none() {
+        body_of_named_relation(inlined)
+    } else {
+        inlined
     }
 }
 
@@ -852,6 +874,36 @@ mod tests {
                 ));
             }
             other => panic!("expected Cte, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_vector_cte_with_outer_star_and_limit_keeps_inner_projection() {
+        let mut body = vector_search_body();
+        if let SqlPlan::VectorSearch { projection, .. } = &mut body {
+            *projection = vec![
+                Projection::Column("id".to_string()),
+                Projection::Column("s".to_string()),
+            ];
+        }
+        let mut outer = scan_on_cte(Vec::new(), Some(2));
+        if let SqlPlan::Scan { projection, .. } = &mut outer {
+            *projection = vec![Projection::QualifiedStar("knn".to_string())];
+        }
+        match inline_cte(&outer, "knn", &body) {
+            SqlPlan::VectorSearch {
+                projection, top_k, ..
+            } => {
+                assert_eq!(top_k, Some(2));
+                assert!(
+                    matches!(
+                        projection.as_slice(),
+                        [Projection::Column(a), Projection::Column(b)] if a == "id" && b == "s"
+                    ),
+                    "expected inner projection [id, s], got {projection:?}"
+                );
+            }
+            other => panic!("expected VectorSearch, got {other:?}"),
         }
     }
 }

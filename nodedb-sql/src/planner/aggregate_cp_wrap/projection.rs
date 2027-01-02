@@ -10,8 +10,11 @@ use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
 use crate::parser::normalize::normalize_ident;
 use crate::planner::agg_bind::{BindName, bind_aggregate_calls};
-use crate::planner::agg_naming::group_key_row_name;
+use crate::planner::agg_naming::{
+    aggregate_final_name, aggregate_row_name, group_key_final_names, group_key_row_names,
+};
 use crate::planner::aggregate_order::compute_output_order_by_item;
+use crate::planner::compare_type::group_row_column_types;
 use crate::planner::cp_projection::ast_calls_sequence_accessor;
 use crate::planner::group_key_bind::{
     GroupKeyColumns, computed_key_row_names, require_grouped_columns,
@@ -52,18 +55,12 @@ impl<'a> GroupRow<'a> {
                 ..
             } => {
                 let key_names = key_names(group_by);
-                // The aggregate renames each aliased key to its alias.
-                let row_names = key_names
-                    .iter()
-                    .enumerate()
-                    .map(|(index, name)| {
-                        group_by_aliases
-                            .get(index)
-                            .cloned()
-                            .flatten()
-                            .unwrap_or_else(|| name.clone())
-                    })
-                    .collect();
+                // The aggregate renames an aliased key to its alias, unless
+                // another cell of the row ends under that name.
+                let aggregate_names: Vec<&str> =
+                    aggregates.iter().map(|a| a.alias.as_str()).collect();
+                let row_names =
+                    group_key_final_names(&key_names, group_by_aliases, &aggregate_names);
                 Ok(Self {
                     group_by,
                     key_names,
@@ -119,6 +116,13 @@ impl<'a> GroupRow<'a> {
     /// The renames that read an expression over the input relations, with
     /// its computed keys bound, from the finalized row.
     fn names(&self) -> GroupRowNames {
+        // An aggregate aliased to a key's row name carries a key of its own
+        // until the row takes its final names.
+        let shadowed = self.aggregates.iter().filter_map(|aggregate| {
+            let from = aggregate_row_name(&aggregate.alias, &self.key_names);
+            let to = aggregate_final_name(&aggregate.alias, &self.key_names, &self.row_names);
+            (from != aggregate.alias).then_some(((None, from), to))
+        });
         GroupRowNames {
             renames: self
                 .group_by
@@ -132,6 +136,7 @@ impl<'a> GroupRow<'a> {
                     };
                     ((table, from.clone()), to.clone())
                 })
+                .chain(shadowed)
                 .collect(),
         }
     }
@@ -174,11 +179,7 @@ fn names_field(table: Option<&str>, name: &str, field: &str) -> bool {
 
 /// The pre-rename row name of each GROUP BY key.
 fn key_names(group_by: &[SqlExpr]) -> Vec<String> {
-    group_by
-        .iter()
-        .enumerate()
-        .map(|(index, key)| group_key_row_name(key, index))
-        .collect()
+    group_key_row_names(group_by)
 }
 
 /// The projection restating `plan`'s output columns in SELECT-list order.
@@ -218,7 +219,16 @@ pub(super) fn aggregate_cp_projection(
         .chain(row.aggregates.iter().map(|a| a.alias.clone()))
         .collect();
     let multi_row_scope = multi_table.then(|| scope.with_output_names(pre_rename_readable.clone()));
-    let eval_scope = multi_row_scope.as_ref().unwrap_or(&row_scope);
+    let typed_group_cols = group_row_column_types(
+        row.group_by,
+        &row.key_names,
+        &row.row_names,
+        row.aggregates,
+        scope,
+        false,
+    );
+    let bind_scope = multi_row_scope.as_ref().unwrap_or(&row_scope);
+    let eval_scope = bind_scope.with_typed_output_columns(typed_group_cols);
     let readable: Vec<&str> = row
         .row_names
         .iter()
@@ -226,7 +236,7 @@ pub(super) fn aggregate_cp_projection(
         .chain(row.aggregates.iter().map(|a| a.alias.as_str()))
         .collect();
     // A sub-expression equal to a computed key reads the key's row column.
-    let keys = GroupKeyColumns::new(row.group_by, eval_scope);
+    let keys = GroupKeyColumns::new(row.group_by, bind_scope);
 
     let mut projection = Vec::with_capacity(items.len());
     for (item, slots) in items.iter().zip(by_item) {
@@ -266,9 +276,9 @@ pub(super) fn aggregate_cp_projection(
             }
             continue;
         }
-        let expr = computed_over_group_row(expr, &row, &keys, eval_scope, functions)?;
+        let expr = computed_over_group_row(expr, &row, &keys, bind_scope, &eval_scope, functions)?;
         if multi_table {
-            require_grouped_columns(&expr, row.group_by, &pre_rename_readable, eval_scope)?;
+            require_grouped_columns(&expr, row.group_by, &pre_rename_readable, &eval_scope)?;
         }
         let expr = group_row_columns(expr, &names);
         require_group_row_columns(&expr, &readable)?;
@@ -327,7 +337,8 @@ fn computed_over_group_row(
     expr: &ast::Expr,
     row: &GroupRow<'_>,
     keys: &GroupKeyColumns<'_>,
-    row_scope: &TableScope,
+    bind_scope: &TableScope,
+    eval_scope: &TableScope,
     functions: &FunctionRegistry,
 ) -> Result<SqlExpr> {
     let mut known = row.aggregates.to_vec();
@@ -337,14 +348,14 @@ fn computed_over_group_row(
         &mut known,
         functions,
         BindName::Output,
-        row_scope,
+        bind_scope,
     )?;
     if known.len() != row.aggregates.len() {
         return Err(SqlError::Unsupported {
             detail: format!("the grouped plan computes no aggregate for `{expr}`"),
         });
     }
-    convert_expr(&keys.bind(&bound), &ColumnScope::Relations(row_scope))
+    convert_expr(&keys.bind(&bound), &ColumnScope::Relations(eval_scope))
 }
 
 /// Refuse an item that reads a column the finalized group row does not

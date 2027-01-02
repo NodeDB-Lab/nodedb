@@ -209,8 +209,20 @@ async fn route_atomic(
     // Writes targeting an unmaterialized clone stay off static Calvin so every
     // task crosses `clone_write::intercept_and_authorize`.
     let writes_clone = super::writes_unmaterialized_clone(state, &tasks);
+    let cross_shard_period_lock =
+        crate::control::planner::period_lock::has_cross_shard_period_lock(state, &tasks)
+            .map_err(StatementError::Error)?;
     let sum_read_vshards = read_vshards_of(&sum_target_reads).map_err(StatementError::Error)?;
     match classify_dispatch(&tasks, &sum_read_vshards) {
+        // A period-locked write whose reference table lives on another vShard
+        // commits through Calvin so admission judges the reference row via the
+        // gateway and joins its read at the snapshot cut.
+        DispatchClass::SingleShard { .. }
+            if !in_txn_block && !writes_clone && cross_shard_period_lock =>
+        {
+            let applied = commit_through_calvin(exec, tasks, authorized, &sum_target_reads).await?;
+            return Ok(AtomicRoute::Calvin(applied));
+        }
         // A zero-net settlement on one vShard. The per-task loop checks no read.
         DispatchClass::SingleShard { .. }
             if !in_txn_block && !writes_clone && !sum_target_reads.is_empty() =>
@@ -261,6 +273,7 @@ async fn route_atomic(
             if !in_txn_block
                 && !writes_clone
                 && (cross_shard_mode == CrossShardTxnMode::Strict
+                    || cross_shard_period_lock
                     || returning_commits_through_calvin(state, exec.tenant_id(), &tasks))
             {
                 let applied =

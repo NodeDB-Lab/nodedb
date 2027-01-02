@@ -81,6 +81,7 @@ pub fn parse(sql: &str) -> crate::Result<MatchQuery> {
             _ => query.offset = Some(parse_count("OFFSET", section)?),
         }
     }
+    super::super::aggregate_ast::validate_return_and_order(&query)?;
     check_edge_property_access(&query)?;
     super::chain_nodes::name_joining_nodes(&mut query);
     Ok(query)

@@ -178,7 +178,7 @@ impl CoreLoop {
     /// document's staged body and re-extracting `path`, using the exact
     /// same [`extract_index_values`] the index write path uses. `decode`
     /// turns stored bytes (MessagePack or, for strict collections, Binary
-    /// Tuple already normalized by the caller) into a `serde_json::Value`;
+    /// Tuple already normalized by the caller) into the row, each field in its stored type;
     /// a body that fails to decode never matches. `case_insensitive`
     /// mirrors the index's own COLLATE NOCASE fold (values lowercased
     /// before comparison on both sides, matching the write-path convention
@@ -210,7 +210,7 @@ impl CoreLoop {
         &self,
         params: IndexOverlayMergeParams<'_>,
         doc_ids: &mut Vec<StorageKey>,
-        decode: &dyn Fn(&[u8]) -> crate::Result<Option<serde_json::Value>>,
+        decode: &dyn Fn(&[u8]) -> crate::Result<Option<nodedb_types::Value>>,
     ) -> crate::Result<()> {
         let IndexOverlayMergeParams {
             txn_id,
@@ -413,6 +413,19 @@ impl CoreLoop {
         match self.doc_configs.get(config_key) {
             None => Ok(None),
             Some(config) => self.decode_stored_document(config, body).map(Some),
+        }
+    }
+
+    /// The row [`Self::decode_indexed_body`] decodes, each field in its
+    /// stored type.
+    pub(in crate::data::executor) fn decode_indexed_value(
+        &self,
+        config_key: &(DatabaseId, TenantId, String),
+        body: &[u8],
+    ) -> crate::Result<Option<nodedb_types::Value>> {
+        match self.doc_configs.get(config_key) {
+            None => Ok(None),
+            Some(config) => self.decode_stored_value(config, body).map(Some),
         }
     }
 }

@@ -11,7 +11,7 @@
 //! row stays raw and RESP `GET` keeps returning the bare value.
 
 use nodedb_physical::physical_plan::{DeclaredColumn, UpdateValue};
-use nodedb_query::msgpack_scan::{KvBodyError, kv_body_to_row, row_to_kv_body};
+use nodedb_query::msgpack_scan::{KvBodyError, KvBodyShape, kv_body_to_row, row_to_kv_body};
 use nodedb_types::Value;
 
 use crate::data::executor::handlers::kv::declared_body::coerce_kv_body;
@@ -34,12 +34,23 @@ pub(in crate::data::executor) fn merge_kv_conflict_body(
     let Some(existing) = existing else {
         return Ok(coerce_kv_body(incoming, declared)?.into_owned());
     };
-    let (existing_row, shape) = kv_body_to_row(existing).map_err(KvBodyError::from)?;
-    let (excluded_row, _) = kv_body_to_row(incoming).map_err(KvBodyError::from)?;
+    let (mut existing_row, shape) = kv_body_to_row(existing).map_err(KvBodyError::from)?;
+    if let Value::Object(map) = &mut existing_row {
+        coerce_declared_row(map, declared)?;
+    }
+    let (mut excluded_row, _) = kv_body_to_row(incoming).map_err(KvBodyError::from)?;
+    if let Value::Object(map) = &mut excluded_row {
+        coerce_declared_row(map, declared)?;
+    }
     let mut merged = apply_on_conflict_updates(existing_row, &excluded_row, updates, crs)?;
     if let Value::Object(map) = &mut merged {
         coerce_declared_row(map, declared)?;
     }
+    let shape = if shape == KvBodyShape::Map && !nodedb_types::plain_msgpack_keeps_type(&merged) {
+        KvBodyShape::Native
+    } else {
+        shape
+    };
     Ok(row_to_kv_body(&merged, shape)?)
 }
 

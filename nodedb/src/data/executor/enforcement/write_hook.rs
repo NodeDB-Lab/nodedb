@@ -30,7 +30,7 @@ use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::enforcement::funnel::{self, WriteEnforcementOutcome};
 use crate::data::executor::enforcement::images::{EnforcementCtx, RowImages};
 use crate::data::executor::enforcement::materialized_sum::apply::TargetWrite;
-use crate::data::executor::handlers::document::read::decode::decode_scanned_document;
+use crate::data::executor::handlers::document::read::decode::decode_scanned_value;
 use crate::types::{DatabaseId, Lsn, TenantId};
 
 /// Where one image's bytes came from, which is what decides how they decode.
@@ -201,7 +201,7 @@ fn decode(
     core: &CoreLoop,
     ctx: &HookCtx<'_>,
     body: ImageBody<'_>,
-) -> crate::Result<Option<serde_json::Value>> {
+) -> crate::Result<Option<nodedb_types::Value>> {
     match body {
         // Here the collection HAS declared constraints over its columns, so a
         // stored row that will not decode is corruption. Failing is the only
@@ -212,7 +212,7 @@ fn decode(
                 TenantId::new(ctx.tid),
                 ctx.collection,
             );
-            decode_scanned_document(bytes, format.as_format_ref()).map(Some)
+            decode_scanned_value(bytes, format.as_format_ref()).map(Some)
         }
     }
 }

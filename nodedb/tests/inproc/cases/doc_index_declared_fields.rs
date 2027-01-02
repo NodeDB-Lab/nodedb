@@ -299,7 +299,7 @@ async fn a_lost_declared_build_is_refused_until_the_reconcile_delivers_it() {
             .await
             .expect("insert");
     }
-    match index_lookup(&server, "dfr_rows", "$.city", "s:lima").await {
+    match index_lookup(&server, "dfr_rows", "$.city", "s:lima\x01").await {
         Lookup::Refused(reason) => assert!(
             reason.contains("RetryableRefusal") || reason.contains("does not maintain"),
             "the refusal is retryable: {reason}"
@@ -316,7 +316,7 @@ async fn a_lost_declared_build_is_refused_until_the_reconcile_delivers_it() {
     );
     for city in CITIES {
         assert_eq!(
-            rows(index_lookup(&server, "dfr_rows", "$.city", &format!("s:{city}")).await).len(),
+            rows(index_lookup(&server, "dfr_rows", "$.city", &format!("s:{city}\x01")).await).len(),
             1,
             "the delivered build holds the row of {city}"
         );
@@ -358,7 +358,7 @@ async fn a_reconcile_build_read_before_a_drop_index_leaves_the_index_dropped() {
         .await
         .expect("create the partial index");
     assert!(
-        rows(index_lookup(&server, "sdr_rows", "$.email", "s:y@t.test").await).is_empty(),
+        rows(index_lookup(&server, "sdr_rows", "$.email", "s:y@t.test\x01").await).is_empty(),
         "the partial index decides the entries of the path"
     );
 
@@ -400,12 +400,12 @@ async fn a_reconcile_build_read_before_a_drop_index_leaves_the_index_dropped() {
     // The build of the dropped index derived from an older descriptor than
     // its retire, so the declared field's full entries stay.
     assert_eq!(
-        rows(index_lookup(&server, "sdr_rows", "$.email", "s:y@t.test").await).len(),
+        rows(index_lookup(&server, "sdr_rows", "$.email", "s:y@t.test\x01").await).len(),
         1,
         "the dropped partial index did not come back"
     );
     assert_eq!(
-        rows(index_lookup(&server, "sdr_rows", "$.email", "s:x@t.test").await).len(),
+        rows(index_lookup(&server, "sdr_rows", "$.email", "s:x@t.test\x01").await).len(),
         1
     );
 }
@@ -436,12 +436,12 @@ async fn a_new_schemaless_key_needs_no_build() {
         "an inferred key proposes no build"
     );
     assert_eq!(
-        rows(index_lookup(&server, "skn_rows", "$.fresh", "s:yes").await).len(),
+        rows(index_lookup(&server, "skn_rows", "$.fresh", "s:yes\x01").await).len(),
         1,
         "the first write of a key indexes it"
     );
     assert_eq!(
-        rows(index_lookup(&server, "skn_rows", "$.city", "s:oslo").await).len(),
+        rows(index_lookup(&server, "skn_rows", "$.city", "s:oslo\x01").await).len(),
         1
     );
 
@@ -472,9 +472,9 @@ async fn a_key_an_update_stored_is_indexed_before_an_insert_infers_it() {
         .exec("INSERT INTO sku_rows { id: 'b', k: 'vb' }")
         .await
         .expect("insert infers k");
-    let found = rows(index_lookup(&server, "sku_rows", "$.k", "s:va").await);
+    let found = rows(index_lookup(&server, "sku_rows", "$.k", "s:va\x01").await);
     assert_eq!(found.len(), 1, "the index finds row a by k: {found:?}");
-    let other = rows(index_lookup(&server, "sku_rows", "$.k", "s:vb").await);
+    let other = rows(index_lookup(&server, "sku_rows", "$.k", "s:vb\x01").await);
     assert_eq!(other.len(), 1);
     assert_ne!(found, other, "the two values find two rows");
 }

@@ -2,9 +2,11 @@
 
 //! Shaping of one source row into the row an orchestrated write consumes.
 
+use nodedb_query::expr::COMPUTED_KEY_MARK;
 use nodedb_query::working_field::is_working_field;
 
 use crate::bridge::expr_eval::ComputedColumn;
+use crate::control::planner::computed_row_key::computed_display_name;
 
 /// The column map of a source relation, decoded once per statement.
 pub(crate) struct RowShaper {
@@ -51,7 +53,8 @@ impl RowShaper {
     /// Shape one decoded source row.
     ///
     /// A row passed through whole leaves out every working key a query tail
-    /// keeps, so the write never stores one.
+    /// keeps and never stores an internal duplicate/computed key (`\0...`),
+    /// so the write never persists internal row keys.
     pub(crate) fn shape_value(
         &self,
         row: &nodedb_types::Value,
@@ -60,11 +63,33 @@ impl RowShaper {
         if self.columns.is_empty() {
             return match row {
                 nodedb_types::Value::Object(fields)
-                    if fields.keys().any(|key| is_working_field(key)) =>
+                    if fields
+                        .keys()
+                        .any(|key| is_working_field(key) || key.starts_with(COMPUTED_KEY_MARK)) =>
                 {
-                    let mut fields = fields.clone();
-                    fields.retain(|key, _| !is_working_field(key));
-                    encode_row(&nodedb_types::Value::Object(fields))
+                    let mut cleaned = std::collections::HashMap::with_capacity(fields.len());
+                    for (key, value) in fields {
+                        if is_working_field(key) {
+                            continue;
+                        }
+                        let name = if key.starts_with(COMPUTED_KEY_MARK) {
+                            computed_display_name(key).into_owned()
+                        } else {
+                            key.clone()
+                        };
+                        if cleaned.contains_key(&name) {
+                            return Err(crate::control::server::shared::ddl::DdlError::new(
+                                nodedb_types::error::sqlstate::DUPLICATE_COLUMN,
+                                format!(
+                                    "cannot store two columns named '{name}' in one row; \
+                                     alias one of them"
+                                ),
+                            )
+                            .into());
+                        }
+                        cleaned.insert(name, value.clone());
+                    }
+                    encode_row(&nodedb_types::Value::Object(cleaned))
                 }
                 _ => encode_row(row),
             };

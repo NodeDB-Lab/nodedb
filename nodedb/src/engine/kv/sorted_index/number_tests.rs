@@ -191,3 +191,90 @@ fn a_residual_on_a_fraction_is_not_a_value() {
     bytes[NUMBER_LEN - 1] = 1;
     assert_eq!(decode(&bytes), None);
 }
+
+#[test]
+fn decimals_order_exactly_across_all_types_and_past_two_pow_53() {
+    use nodedb_types::numeric_cmp::{Numeric, cmp_numeric_total};
+    use rust_decimal::Decimal;
+
+    let dec = |s: &str| Decimal::from_str_exact(s).expect("decimal");
+    let p53 = 1i64 << 53;
+    let mixed = [
+        Numeric::Float(f64::NEG_INFINITY),
+        Numeric::Float(-1e300),
+        Numeric::Decimal(Decimal::MIN),
+        Numeric::Decimal(Decimal::MIN + Decimal::ONE),
+        Numeric::Int(i128::from(i64::MIN)),
+        Numeric::Int(i128::from(i64::MIN + 1)),
+        Numeric::Decimal(dec("-9007199254740993.90")),
+        Numeric::Decimal(dec("-9007199254740993.5")),
+        Numeric::Decimal(dec("-9007199254740993.20")),
+        Numeric::Int(i128::from(-p53 - 1)),
+        Numeric::Decimal(dec("-9007199254740993.00")),
+        Numeric::Int(i128::from(-p53)),
+        Numeric::Decimal(dec("-2.000000000000000000000000001")),
+        Numeric::Float(-2.0),
+        Numeric::Decimal(dec("-2.00")),
+        Numeric::Decimal(dec("-0.0000000000000000000000000001")),
+        Numeric::Float(-0.0),
+        Numeric::Int(0),
+        Numeric::Decimal(dec("-0.00")),
+        Numeric::Decimal(dec("0.00")),
+        Numeric::Decimal(dec("0.0000000000000000000000000001")),
+        Numeric::Decimal(dec("0.0000000000000000000000000002")),
+        Numeric::Decimal(dec("0.1")),
+        Numeric::Float(0.1),
+        Numeric::Decimal(dec("1.0000000000000000000000000001")),
+        Numeric::Decimal(dec("1.0000000000000000000000000002")),
+        Numeric::Decimal(dec("10.50")),
+        Numeric::Float(10.5),
+        Numeric::Int(i128::from(p53)),
+        Numeric::Int(i128::from(p53 + 1)),
+        Numeric::Decimal(dec("9007199254740993.00")),
+        Numeric::Decimal(dec("9007199254740993.20")),
+        Numeric::Decimal(dec("9007199254740993.5")),
+        Numeric::Decimal(dec("9007199254740993.90")),
+        Numeric::Float((p53 + 2) as f64),
+        Numeric::Int(i128::from(u64::MAX)),
+        Numeric::Decimal(Decimal::from(u64::MAX)),
+        Numeric::Decimal(dec("18446744073709551615.5")),
+        Numeric::Decimal(Decimal::MAX - Decimal::ONE),
+        Numeric::Decimal(Decimal::MAX),
+        Numeric::Float(f64::INFINITY),
+        Numeric::Float(f64::NAN),
+    ];
+
+    let encode_numeric = |n: Numeric| match n {
+        Numeric::Int(v) => {
+            if let Ok(i) = i64::try_from(v) {
+                encode_i64(i)
+            } else {
+                encode_u64(u64::try_from(v).expect("u64"))
+            }
+        }
+        Numeric::Float(f) => encode_f64(f),
+        Numeric::Decimal(d) => encode_decimal(d),
+    };
+
+    for &a in &mixed {
+        for &b in &mixed {
+            assert_eq!(
+                encode_numeric(a).cmp(&encode_numeric(b)),
+                cmp_numeric_total(a, b),
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
+
+    assert!(encode_decimal(dec("9007199254740993.20")) < encode_decimal(dec("9007199254740993.5")));
+    assert!(encode_decimal(dec("9007199254740993.5")) < encode_decimal(dec("9007199254740993.90")));
+    assert_eq!(encode_decimal(dec("-0.00")), encode_i64(0));
+    assert_eq!(
+        encode_decimal(dec("9007199254740993.00")),
+        encode_i64(p53 + 1)
+    );
+    assert_eq!(
+        decode(&encode_decimal(dec("1714608000000.1"))),
+        Some(SortNumber::Float(1_714_608_000_000.1))
+    );
+}

@@ -24,7 +24,7 @@ pub use native_cell::{
     native_cell_bound,
 };
 pub use reader::{json_from_msgpack, value_from_msgpack};
-pub use scalar_ext::{EXT_DECIMAL, EXT_UUID, scalar_ext, scalar_from_ext};
+pub use scalar_ext::{EXT_DECIMAL, EXT_DURATION, EXT_UUID, scalar_ext, scalar_from_ext};
 pub use transcoder::msgpack_to_json_string;
 pub use writer::{
     json_to_msgpack, json_to_msgpack_or_empty, ordered_map_to_msgpack, plain_msgpack_keeps_type,

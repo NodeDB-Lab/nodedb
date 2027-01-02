@@ -80,17 +80,29 @@ fn an_outer_only_comparison_is_a_constant() {
 }
 
 #[test]
-fn a_null_outer_operand_keeps_no_row() {
+fn a_null_outer_operand_is_unknown_under_a_negation_too() {
     let outer = outer_row(&[("k", Value::Null)]);
     let bound = bind_outer_values(
-        vec![column_filter("v", FilterOp::EqColumn, &marked("t.k"))],
+        vec![
+            column_filter("v", FilterOp::EqColumn, &marked("t.k")),
+            ScanFilter {
+                field: String::new(),
+                op: FilterOp::Not,
+                value: Value::Null,
+                clauses: vec![vec![column_filter("v", FilterOp::EqColumn, &marked("t.k"))]],
+                expr: None,
+            },
+        ],
         &outer,
         "t",
     )
     .expect("bind");
-    assert_eq!(
-        bound[0].expr,
-        Some(SqlExpr::Literal(Value::Bool(false))),
-        "{bound:?}"
-    );
+    let row = Value::Object([("v".to_string(), Value::Integer(1))].into_iter().collect());
+    for filter in &bound {
+        assert_eq!(
+            filter.eval_truth(&row, &builtin_crs()).expect("truth"),
+            Truth::Unknown,
+            "{filter:?}"
+        );
+    }
 }

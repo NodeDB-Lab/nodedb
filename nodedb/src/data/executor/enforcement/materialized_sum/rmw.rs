@@ -29,11 +29,11 @@ use rust_decimal::Decimal;
 use nodedb_types::{RowIdentity, Surrogate};
 
 use super::apply::TargetWrite;
-use super::delta::json_to_decimal;
+use super::delta::value_to_decimal;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::doc_format;
-use crate::data::executor::handlers::document::read::decode::decode_scanned_document;
 use crate::data::executor::handlers::point::apply_put::PointPutParams;
+use crate::data::executor::row_shape::sparse_body_to_native_value;
 use crate::data::executor::sparse_body_format::SparseBodyFormat;
 use crate::types::{DatabaseId, Lsn, TenantId};
 
@@ -126,7 +126,7 @@ impl CoreLoop {
             return Err(params.target_not_found());
         };
 
-        let mut target_doc = decode_scanned_document(&old_bytes, format.as_format_ref())?;
+        let mut target_doc = sparse_body_to_native_value(&old_bytes, format.as_format_ref())?;
         // The folded row encodes under the newer of the pin's schema and its
         // stored layout.
         let config_key = (
@@ -142,7 +142,7 @@ impl CoreLoop {
         )?;
         let current = target_doc
             .get(params.target_column)
-            .and_then(json_to_decimal)
+            .and_then(value_to_decimal)
             .unwrap_or(Decimal::ZERO);
         let new_balance = crate::query::checked_decimal_add(
             current,
@@ -150,9 +150,10 @@ impl CoreLoop {
             &format!("{}.{}", params.target_collection, params.target_column),
         )?;
 
-        // Always stored as a string: `f64` is lossy past 15 significant digits,
-        // and a balance is exactly the column where that shows up.
-        let Some(object) = target_doc.as_object_mut() else {
+        // Stored as a typed Decimal so schemaless targets keep both the
+        // balance and every untouched typed column (TIMESTAMP, DECIMAL, UUID)
+        // exact on disk without a JSON round trip.
+        let nodedb_types::Value::Object(object) = &mut target_doc else {
             return Err(crate::Error::Storage {
                 engine: "materialized_sum".into(),
                 detail: format!(
@@ -163,15 +164,13 @@ impl CoreLoop {
         };
         object.insert(
             params.target_column.to_string(),
-            serde_json::Value::String(new_balance.to_string()),
+            nodedb_types::Value::Decimal(new_balance),
         );
 
         // `apply_point_put` takes an incoming BODY and encodes it into whatever
-        // the target collection stores — a Binary Tuple for a strict target —
-        // so the body handed to it is MessagePack for every storage mode. The
-        // decode above still has to be format-aware, because the bytes read back
-        // out of the store are in the collection's own encoding.
-        let body = doc_format::encode_to_msgpack(&target_doc);
+        // the target collection stores — a Binary Tuple for a strict target, or
+        // a typed native body for a schemaless target.
+        let body = doc_format::encode_typed_resolved_body(&target_doc)?;
 
         // No chain guard: DDL refuses a HASH_CHAIN collection as a
         // materialized-sum target, so this write never reaches a chained row.

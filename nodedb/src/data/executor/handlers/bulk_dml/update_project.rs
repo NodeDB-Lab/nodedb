@@ -17,9 +17,7 @@ use crate::data::executor::doc_format;
 use crate::data::executor::enforcement::period_lock::PeriodDocEncoding;
 use crate::data::executor::handlers::identity_guard::IdentitySnapshot;
 use crate::data::executor::handlers::transaction::redo_apply::{assigns, rewrite_keeps_field};
-use crate::data::executor::handlers::typed_post_image::{
-    assign_typed, finish_post_image, retain_fields,
-};
+use crate::data::executor::handlers::typed_post_image::{assign_typed, retain_fields};
 use crate::engine::document::store::StorageKey;
 use crate::types::{DatabaseId, TenantId};
 
@@ -30,10 +28,12 @@ pub(in crate::data::executor) struct ProjectedUpdateRow {
     /// The row as stored before the update — the `old_value` of the emitted
     /// event and the old side of the secondary-index diff.
     pub(in crate::data::executor) current_bytes: Vec<u8>,
-    /// Pre-mutation image, captured before any field changed.
-    pub(in crate::data::executor) old_doc: serde_json::Value,
+    /// Pre-mutation image, captured before any field changed. Each column
+    /// keeps its stored type.
+    pub(in crate::data::executor) old_post: nodedb_types::Value,
     /// Post-update image, with assignments and regenerated columns applied.
-    pub(in crate::data::executor) doc: serde_json::Value,
+    /// Each column keeps its stored type.
+    pub(in crate::data::executor) post: nodedb_types::Value,
     /// The post-update image encoded in the collection's storage mode.
     pub(in crate::data::executor) updated_bytes: Vec<u8>,
     /// The valid interval the new version takes: the row's current one,
@@ -216,14 +216,9 @@ impl CoreLoop {
 
         let identity =
             IdentitySnapshot::capture(strict_schema, declared_primary_key, updates, &doc);
-        // Feeds the secondary-index SET diff for values the UPDATE drops.
-        let old_doc = doc.clone();
         // All assignments see this typed pre-update snapshot — they don't
         // observe each other, matching PostgreSQL semantics.
         let eval_doc = post.clone();
-        // The JSON each field holds before the JSON-only passes below, so the
-        // reconcile step can tell which fields those passes changed.
-        let mut baseline = doc.clone();
         for (field, update_val) in updates {
             // A literal decodes to its typed value, which keeps a UUID, an
             // instant, a decimal and bytes typed.
@@ -240,7 +235,7 @@ impl CoreLoop {
                     // Division or modulo by zero fails the statement.
                     UpdateValue::Expr(expr) => expr.eval(&eval_doc, crs)?,
                 };
-            assign_typed(&mut post, &mut doc, &mut baseline, field, val);
+            assign_typed(&mut post, &mut doc, field, val);
         }
 
         // Only schemaless needs this check, and only here does a computed
@@ -261,49 +256,26 @@ impl CoreLoop {
         // in the current storage mode.
         let install = self.install_doc_config(&config_key)?;
 
-        // Apply typeguards to the post-image, judging the assigned and
-        // injected fields. Then recompute generated columns if any
-        // dependency changed. A column the engine cannot recompute fails the
-        // statement.
+        // Apply reserved-field guard, typeguards, and generated columns
+        // directly on the typed post-image so DECIMAL/TIMESTAMP/DURATION
+        // columns keep their stored types.
         if let Some(config) = install {
             let assigned = super::super::write_body::assigned_names(updates);
-            crate::data::executor::strict_format::refuse_reserved_strict_field(
-                &config.storage_mode,
-                &config.name,
+            crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
+                config,
+                &mut post,
                 crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
-                std::iter::empty(),
-            )?;
-            if !config.crdt_enabled && !config.type_guards.is_empty() {
-                crate::data::executor::enforcement::typeguard::enforce_type_guards(
-                    &config.type_guards,
-                    &mut doc,
-                    crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
-                    crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
-            }
-            if !config.enforcement.generated_columns.is_empty()
-                && super::super::generated::needs_recomputation(
-                    updates,
-                    &config.enforcement.generated_columns,
-                )
-            {
-                super::super::generated::evaluate_generated_columns(
-                    &mut doc,
-                    &config.enforcement.generated_columns,
-                    crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
-            }
+                crs,
+            )
+            .map_err(crate::Error::DataPlane)?;
         }
 
         // A declared numeric column holds the value its type stores, whether
         // the assignment was a literal or computed.
         let declared = install.map_or(&[][..], |config| config.declared_columns.as_slice());
-        crate::data::executor::strict_format::coerce_declared_doc(&mut doc, declared)?;
-        // Every field the JSON passes changed takes its new value. Every
-        // other field keeps its typed value.
-        finish_post_image(&mut post, &baseline, &doc, declared)?;
+        if let nodedb_types::Value::Object(fields) = &mut post {
+            crate::data::executor::strict_format::coerce_declared_row(fields, declared)?;
+        }
         // A strict row encodes under the install config's schema. A pin
         // older than the stored row's layout refuses the statement. The row
         // decoded under the current schema, so a column it added after the
@@ -313,11 +285,15 @@ impl CoreLoop {
             None => None,
         };
         if let Some(schema) = rewrite {
-            retain_fields(&mut post, &mut doc, |field| {
+            retain_fields(&mut post, |field| {
                 rewrite_keeps_field(schema, field, assigns(updates, field))
             });
         }
         let encode_schema = rewrite.or(strict_schema);
+        // The gates below judge the value the tuple stores.
+        if let (Some(schema), nodedb_types::Value::Object(fields)) = (encode_schema, &mut post) {
+            crate::data::executor::strict_format::coerce_strict_row(fields, schema)?;
+        }
 
         // The new version keeps the row's current interval except for the
         // bounds the SET clause names.
@@ -362,8 +338,8 @@ impl CoreLoop {
         Ok(ProjectedUpdateRow {
             key,
             current_bytes,
-            old_doc,
-            doc,
+            old_post: eval_doc,
+            post,
             updated_bytes,
             valid,
         })
@@ -406,8 +382,8 @@ impl CoreLoop {
                 check_update_transitions(
                     collection,
                     UpdateTransitionRules::of(enforcement),
-                    &row.old_doc,
-                    &row.doc,
+                    &row.old_post,
+                    &row.post,
                     &task.request.user_roles,
                     &self.crs_context(),
                 )?;
@@ -430,16 +406,16 @@ impl CoreLoop {
                     )?;
                 }
             }
-            crate::data::executor::handlers::rls_write_gate::admit_row(
+            crate::data::executor::handlers::rls_write_gate::admit_document_value(
                 rls_write_check,
-                &row.old_doc,
+                &row.old_post,
                 tid,
                 collection,
                 &self.crs_context(),
             )?;
-            crate::data::executor::handlers::rls_write_gate::admit_row(
+            crate::data::executor::handlers::rls_write_gate::admit_document_value(
                 rls_write_check,
-                &row.doc,
+                &row.post,
                 tid,
                 collection,
                 &self.crs_context(),

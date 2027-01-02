@@ -54,6 +54,11 @@ pub(in crate::functions) fn try_eval(
             let b = args.get(1).unwrap_or(&Value::Null);
             Some(super::pg_ops::pg_json_contains(a, b))
         }
+        "pg_json_concat" => {
+            let a = args.first().unwrap_or(&Value::Null);
+            let b = args.get(1).unwrap_or(&Value::Null);
+            Some(super::pg_ops::pg_json_concat(a, b))
+        }
         "pg_json_contained_by" => {
             let a = args.first().unwrap_or(&Value::Null);
             let b = args.get(1).unwrap_or(&Value::Null);

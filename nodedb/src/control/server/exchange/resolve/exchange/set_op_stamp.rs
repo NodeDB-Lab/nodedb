@@ -164,10 +164,13 @@ impl BranchMasking<'_> {
     fn mask(&self, rows: &mut [ShapedRow], sources: &BranchSources) {
         for row in rows.iter_mut() {
             let tenant_id = self.tenant_id.as_u64();
-            self.store
-                .apply_renamed_typed(tenant_id, self.roles, &sources.renames, row);
-            self.store
-                .apply_flat_row_typed(tenant_id, self.roles, &sources.collections, row);
+            self.store.apply_query_row_typed(
+                tenant_id,
+                self.roles,
+                &sources.collections,
+                &sources.renames,
+                row,
+            );
         }
     }
 

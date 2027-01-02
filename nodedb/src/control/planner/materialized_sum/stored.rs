@@ -11,7 +11,7 @@
 //! resolves from the plan; the one the row is leaving is readable only from
 //! the stored image.
 //!
-//! [`recon_point_row`] is the only plan-time source read: two readers can
+//! [`recon_point_row_value`] is the only plan-time source read: two readers can
 //! disagree about where a collection lives, and the Data Plane never
 //! resolves this itself (the pk→surrogate map is catalog state, off-limits
 //! cross-plane). [`binding_join_keys`](crate::query::binding_join_keys)
@@ -20,13 +20,12 @@
 //! images, not assignments, because `Put`/`Upsert` form their post-image
 //! from the submitted body too.
 
-use std::sync::Arc;
-
 use nodedb_physical::physical_plan::{DocumentOp, MaterializedSumBinding, UpdateValue};
 use nodedb_types::Surrogate;
 use nodedb_types::id::TxnId;
 
-use super::recon::{read_cut, recon_point_row};
+use super::coerce::SourceCoercer;
+use super::recon::{read_cut, recon_point_row_value};
 use super::resolve::lookup_join_value;
 use super::resolve_target::ResolvedTargets;
 use crate::control::state::SharedState;
@@ -52,6 +51,18 @@ pub(super) enum PostImage<'a> {
     /// row rewritten by those assignments (with the body answering
     /// `EXCLUDED.col`) when it does.
     BodyOrAssigned(&'a [u8]),
+}
+
+/// The source collection whose stored rows are read, and what its balances
+/// need of them.
+pub(super) struct SumSource<'a> {
+    pub state: &'a SharedState,
+    pub bindings: &'a [MaterializedSumBinding],
+    /// Types a post-image as the source collection stores it.
+    pub coercer: &'a SourceCoercer,
+    pub tenant_id: TenantId,
+    pub database_id: DatabaseId,
+    pub trace_id: TraceId,
 }
 
 /// The one stored row a point-shaped write rewrites or removes.
@@ -81,7 +92,7 @@ pub(super) struct StoredRowScope<'a> {
 /// values, so a re-read will fold a different snapshot.
 pub(super) struct StoredImages {
     /// One pair per row this write touches — at most one, for a point shape.
-    pub images: Vec<(Option<serde_json::Value>, Option<serde_json::Value>)>,
+    pub images: Vec<(Option<nodedb_types::Value>, Option<nodedb_types::Value>)>,
     /// The ordinal of the read cut taken before the read.
     pub observed_at: i64,
 }
@@ -232,17 +243,21 @@ pub(super) fn stored_row_scopes(op: &DocumentOp, txn_id: Option<TxnId>) -> Vec<S
 /// with no stored row still writes: it INSERTS, and its post-image is the
 /// submitted body, so it still owes its target the row's whole value.
 pub(super) async fn extend_with_stored_row(
-    state: &SharedState,
-    bindings: &Arc<Vec<MaterializedSumBinding>>,
+    source: &SumSource<'_>,
     scope: &StoredRowScope<'_>,
     resolved: &mut ResolvedTargets,
-    tenant_id: TenantId,
-    database_id: DatabaseId,
-    trace_id: TraceId,
 ) -> crate::Result<StoredImages> {
+    let &SumSource {
+        state,
+        bindings,
+        coercer,
+        tenant_id,
+        database_id,
+        trace_id,
+    } = source;
     // The cut the stored image is validated at, taken before the read.
     let observed_at = read_cut(state).await?;
-    let row = recon_point_row(
+    let row = recon_point_row_value(
         state,
         tenant_id,
         database_id,
@@ -257,6 +272,7 @@ pub(super) async fn extend_with_stored_row(
         images: images_of(
             scope,
             row.as_ref(),
+            coercer,
             &crate::control::crs_context::crs_context_for(state),
         )?,
         observed_at,
@@ -275,7 +291,7 @@ pub(super) async fn extend_with_stored_row(
     // post-image from the body as well as from the assignments, and a
     // re-derivation that saw only the assignments will resolve a target the
     // fold never addresses — or miss the one it does.
-    let mut rows: Vec<serde_json::Value> = Vec::with_capacity(outcome.images.len() * 2);
+    let mut rows: Vec<nodedb_types::Value> = Vec::with_capacity(outcome.images.len() * 2);
     for (old, new) in &outcome.images {
         rows.extend(old.iter().cloned());
         rows.extend(new.iter().cloned());
@@ -286,8 +302,8 @@ pub(super) async fn extend_with_stored_row(
     // same resolves that target once, while two bindings that share a join
     // column and name different targets each keep their own entry.
     // `ResolvedTargets` enforces the dedupe.
-    for binding in bindings.iter() {
-        let join_values = crate::query::binding_join_keys(
+    for binding in bindings {
+        let join_values = crate::query::binding_join_keys_value(
             binding,
             &[],
             &rows,
@@ -306,24 +322,37 @@ pub(super) async fn extend_with_stored_row(
     Ok(outcome)
 }
 
-/// The pre-/post-image pairs `scope` produces against `stored`.
+/// The pre-/post-image pairs `scope` produces against `stored`, with each
+/// post-image coerced under the source collection's declared schema so settled
+/// deltas match the values the Data Plane stores.
 ///
 /// One pair at most: a point write touches one row. An empty result is a write
 /// that rewrites nothing at all — an update or delete whose key matched no row.
 fn images_of(
     scope: &StoredRowScope<'_>,
-    stored: Option<&serde_json::Value>,
+    stored: Option<&nodedb_types::Value>,
+    coercer: &SourceCoercer,
     crs: &nodedb_crs::CrsContext<'_>,
-) -> crate::Result<Vec<(Option<serde_json::Value>, Option<serde_json::Value>)>> {
-    let assigned =
-        |old: &serde_json::Value| crate::query::apply_update_assignments(old, scope.updates, crs);
+) -> crate::Result<Vec<(Option<nodedb_types::Value>, Option<nodedb_types::Value>)>> {
+    let assigned = |old: &nodedb_types::Value| {
+        let mut post = crate::query::apply_update_assignments_value(old, scope.updates, crs)?;
+        coercer.coerce_row(&mut post, crs)?;
+        Ok::<_, crate::Error>(post)
+    };
+    let coerced_body = |body: &[u8]| -> crate::Result<Option<nodedb_types::Value>> {
+        let Some(mut post) = decode_body(body) else {
+            return Ok(None);
+        };
+        coercer.coerce_row(&mut post, crs)?;
+        Ok(Some(post))
+    };
     Ok(match (&scope.post_image, stored) {
         (PostImage::Removed, Some(old)) => vec![(Some(old.clone()), None)],
         (PostImage::Assigned, Some(old)) => vec![(Some(old.clone()), Some(assigned(old)?))],
         (PostImage::Body(body), Some(old)) => {
-            vec![(Some(old.clone()), decode_body(body))]
+            vec![(Some(old.clone()), coerced_body(body)?)]
         }
-        (PostImage::Body(body), None) => vec![(None, decode_body(body))],
+        (PostImage::Body(body), None) => vec![(None, coerced_body(body)?)],
         (PostImage::BodyOrAssigned(body), Some(old)) => {
             // The CONFLICT branch. The submitted body is half of the answer —
             // it is what `EXCLUDED.col` resolves to, and it is what an upsert
@@ -332,32 +361,30 @@ fn images_of(
             // it stands in as an empty row: `EXCLUDED.col` is then NULL, which
             // is what the evaluator answers for a column the excluded row does
             // not carry.
-            let submitted =
-                decode_body(body).unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-            vec![(
-                Some(old.clone()),
-                Some(crate::query::apply_conflict_assignments(
-                    old,
-                    &submitted,
-                    scope.updates,
-                    crs,
-                )?),
-            )]
+            let submitted = decode_body(body)
+                .unwrap_or_else(|| nodedb_types::Value::Object(Default::default()));
+            let mut post = crate::query::apply_conflict_assignments_value(
+                old,
+                &submitted,
+                scope.updates,
+                crs,
+            )?;
+            coercer.coerce_row(&mut post, crs)?;
+            vec![(Some(old.clone()), Some(post))]
         }
-        (PostImage::BodyOrAssigned(body), None) => vec![(None, decode_body(body))],
+        (PostImage::BodyOrAssigned(body), None) => vec![(None, coerced_body(body)?)],
         // Nothing stored and nothing submitted: the write rewrites no row.
         (PostImage::Removed | PostImage::Assigned, None) => Vec::new(),
     })
 }
 
-/// Decode a submitted MessagePack body.
+/// Decode a submitted MessagePack body, preserving `nodedb_types::Value` tags.
 ///
 /// A body that will not decode carries no column any binding can read, so it
 /// contributes no delta — the same conclusion the Data-Plane hook reaches for a
 /// submitted body it cannot decode.
-fn decode_body(body: &[u8]) -> Option<serde_json::Value> {
-    // A native body reads as the plain body of the same values.
-    crate::data::executor::response_codec::decode_body_plain_json(body).ok()
+fn decode_body(body: &[u8]) -> Option<nodedb_types::Value> {
+    crate::data::executor::response_codec::decode_row_body(body).ok()
 }
 
 #[cfg(test)]

@@ -260,6 +260,7 @@ fn clone_resolver_sees_through_post_process() {
     for (name, plan) in sharded_source_plans() {
         let wrapped = PhysicalPlan::Query(QueryOp::PostProcess {
             input: Box::new(gather(plan)),
+            input_rows: Default::default(),
             filters: Vec::new(),
             projection: Vec::new(),
             computed_columns: Vec::new(),

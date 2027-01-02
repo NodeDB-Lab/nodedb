@@ -25,14 +25,14 @@
 
 use crate::error::{Result, SqlError};
 use crate::resolver::ColumnScope;
-use crate::types::{BinaryOp, ColumnInfo, SqlDataType, SqlExpr, SqlValue};
+use crate::types::{BinaryOp, ColumnInfo, SqlDataType, SqlExpr, SqlValue, UnaryOp};
 
 use super::operand_type::{
     CompareClass, OperandType, PgType, column_type, operand_type, widen_pg_type,
 };
 use crate::planner::fold_value::ndb_to_sql_value;
 
-/// Type every comparison in `expr`, in place.
+/// Type every comparison and arithmetic operator in `expr`, in place.
 ///
 /// Reaches comparisons under `AND`, `OR`, `NOT`, arithmetic, function
 /// arguments, `CASE`, `IN`, `BETWEEN` and `IS [NOT] DISTINCT FROM`. A
@@ -42,10 +42,20 @@ pub fn type_comparisons(expr: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<(
         SqlExpr::BinaryOp { left, op, right } => {
             type_comparisons(left, scope)?;
             type_comparisons(right, scope)?;
+            if *op == BinaryOp::Concat {
+                return type_concat(left, right, scope);
+            }
             match comparison_symbol(*op) {
                 Some(symbol) => resolve_pair(symbol, left, right, scope),
-                None => Ok(()),
+                None => super::arithmetic::type_arithmetic(*op, left, right, scope),
             }
+        }
+        SqlExpr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => {
+            type_comparisons(inner, scope)?;
+            super::arithmetic::type_negation(inner, scope)
         }
         SqlExpr::Between {
             expr: target,
@@ -185,6 +195,21 @@ fn resolve_quantified_elements(
         }
     }
     Ok(())
+}
+
+/// Coerce an untyped string literal concatenated with a `BYTEA` operand
+/// (`bin || E'\\x01'` or `E'\\x01' || bin`) through `bytea` input parsing so
+/// runtime evaluation receives `Value::Bytes` on both sides.
+fn type_concat(left: &mut SqlExpr, right: &mut SqlExpr, scope: &ColumnScope<'_>) -> Result<()> {
+    match (operand_type(left, scope), operand_type(right, scope)) {
+        (OperandType::Typed(a), OperandType::Untyped) if a.class == CompareClass::Bytes => {
+            coerce_untyped(right, a, false)
+        }
+        (OperandType::Untyped, OperandType::Typed(b)) if b.class == CompareClass::Bytes => {
+            coerce_untyped(left, b, false)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The PostgreSQL operator a comparison runs as, for an error message.
@@ -345,7 +370,64 @@ fn resolve_pair_with_pk(
     }
 }
 
-fn undefined(op: &'static str, left: PgType, right: PgType) -> SqlError {
+/// `instant + interval` and `instant - interval`, in either order, with the
+/// interval operand cast to its type. The type of a column is known here and
+/// not where the result column is announced, and the cast names it there.
+pub(crate) fn mark_interval_operand(
+    left: SqlExpr,
+    op: BinaryOp,
+    right: SqlExpr,
+    scope: &ColumnScope<'_>,
+) -> (SqlExpr, SqlExpr) {
+    if !matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+        return (left, right);
+    }
+    let class = |expr: &SqlExpr| match operand_type(expr, scope) {
+        OperandType::Typed(pg) => Some(pg.class),
+        OperandType::Untyped | OperandType::Unknown => None,
+    };
+    let mark = |expr: SqlExpr| match expr {
+        SqlExpr::Column { .. } => SqlExpr::Cast {
+            expr: Box::new(expr),
+            to_type: "DURATION".into(),
+        },
+        other => other,
+    };
+    match (class(&left), class(&right)) {
+        (Some(CompareClass::Instant), Some(CompareClass::Interval)) => (left, mark(right)),
+        (Some(CompareClass::Interval), Some(CompareClass::Instant)) => (mark(left), right),
+        _ => (left, right),
+    }
+}
+
+/// Refuse `number + interval` and `number - interval`, in either order: no
+/// such operator exists. A number of epoch units has no unit the interval
+/// can convert to.
+pub(crate) fn refuse_number_with_interval(
+    left: &SqlExpr,
+    op: BinaryOp,
+    right: &SqlExpr,
+    scope: &ColumnScope<'_>,
+) -> Result<()> {
+    let symbol = match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        _ => return Ok(()),
+    };
+    if let (OperandType::Typed(l), OperandType::Typed(r)) =
+        (operand_type(left, scope), operand_type(right, scope))
+        && matches!(
+            (l.class, r.class),
+            (CompareClass::Numeric, CompareClass::Interval)
+                | (CompareClass::Interval, CompareClass::Numeric)
+        )
+    {
+        return Err(undefined(symbol, l, r));
+    }
+    Ok(())
+}
+
+pub(super) fn undefined(op: &'static str, left: PgType, right: PgType) -> SqlError {
     SqlError::UndefinedOperator {
         op,
         left: left.name,
@@ -372,7 +454,7 @@ fn epoch_literal(number: &mut SqlExpr, instant: PgType) -> Result<bool> {
 
 /// Read the untyped literal `expr` as `target`. `keep` checks the text and
 /// keeps it as written.
-fn coerce_untyped(expr: &mut SqlExpr, target: PgType, keep: bool) -> Result<()> {
+pub(super) fn coerce_untyped(expr: &mut SqlExpr, target: PgType, keep: bool) -> Result<()> {
     let SqlExpr::Literal(SqlValue::String(text)) = expr else {
         return Ok(());
     };
@@ -659,6 +741,44 @@ mod tests {
             )),
             Err(SqlError::InvalidTextRepresentation { .. })
         ));
+    }
+
+    /// A decimal primary key coerces an untyped numeric literal to `Decimal`
+    /// so canonical numeric key lookup matches `'1.00'` with `1`.
+    #[test]
+    fn a_decimal_primary_key_coerces_untyped_numeric_literals() {
+        let pk = column("k", SqlDataType::Decimal(None), true);
+        assert_eq!(
+            coerce_column_literal(&pk, "=", SqlValue::String("1.00".into()))
+                .expect("numeric string coerces"),
+            SqlValue::Decimal("1.00".parse().expect("decimal"))
+        );
+        assert!(coerce_column_literal(&pk, "=", SqlValue::String("nope".into())).is_err());
+
+        let uuid_pk = column("u", SqlDataType::Uuid, true);
+        assert_eq!(
+            coerce_column_literal(
+                &uuid_pk,
+                "=",
+                SqlValue::String("550E8400-E29B-41D4-A716-446655440000".into()),
+            )
+            .expect("uuid pk coerces"),
+            SqlValue::Uuid("550e8400-e29b-41d4-a716-446655440000".into())
+        );
+
+        let bytes_pk = column("b", SqlDataType::Bytes, true);
+        assert_eq!(
+            coerce_column_literal(&bytes_pk, "=", SqlValue::String("\\x0A0B".into()))
+                .expect("bytea pk coerces"),
+            SqlValue::Bytes(vec![0x0a, 0x0b])
+        );
+
+        let dur_pk = column("d", SqlDataType::Duration, true);
+        assert_eq!(
+            coerce_column_literal(&dur_pk, "=", SqlValue::String("01:00:00".into()))
+                .expect("duration pk coerces"),
+            SqlValue::Duration(nodedb_types::NdbDuration::from_hours(1).unwrap())
+        );
     }
 
     /// An operand with no plan-time type defers the pair to run time.

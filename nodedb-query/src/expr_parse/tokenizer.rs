@@ -6,6 +6,8 @@
 //! Supports: identifiers, numbers, string literals (with `''` escape), single
 //! and two-char operators, parentheses, commas.
 
+use nodedb_types::Value;
+
 use super::error::ExprParseError;
 
 /// A single token produced by the tokenizer.
@@ -35,6 +37,7 @@ pub enum TokenKind {
 /// byte offsets returned by `char_indices`, which are guaranteed to be on
 /// char boundaries.
 pub fn tokenize(input: &str) -> Result<Vec<Token>, ExprParseError> {
+    let input = &*nodedb_types::escape_string::plain_escape_strings(input);
     let chars: Vec<(usize, char)> = input.char_indices().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -230,6 +233,55 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, ExprParseError> {
     }
 
     Ok(tokens)
+}
+
+/// Parse a numeric token into an exact integer, exact decimal, or float.
+///
+/// Mirrors `nodedb-sql`'s literal routing:
+/// - `i64` integers → `Value::Integer`.
+/// - Numbers with an exponent (`e`/`E`) → `Value::Float`.
+/// - Fractional numbers without an exponent → `Value::Decimal` when representable,
+///   falling back to `Value::Float`.
+/// - Digit-only integers past `i64::MAX` → exact `Value::Decimal` up to
+///   `Decimal::MAX`, refusing larger values rather than rounding to `f64`.
+pub(super) fn parse_number_literal(text: &str) -> Result<Value, ExprParseError> {
+    if let Ok(i) = text.parse::<i64>() {
+        return Ok(Value::Integer(i));
+    }
+    if text.contains('e') || text.contains('E') {
+        return text
+            .parse::<f64>()
+            .map(Value::Float)
+            .map_err(|_| ExprParseError::InvalidLiteral {
+                detail: format!("invalid number: '{text}'"),
+            });
+    }
+    if text.contains('.') {
+        if let Ok(d) = rust_decimal::Decimal::from_str_exact(text) {
+            return Ok(Value::Decimal(d));
+        }
+        return text
+            .parse::<f64>()
+            .map(Value::Float)
+            .map_err(|_| ExprParseError::InvalidLiteral {
+                detail: format!("invalid number: '{text}'"),
+            });
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(u) = text.parse::<u64>() {
+            return Ok(Value::Decimal(rust_decimal::Decimal::from(u)));
+        }
+        return rust_decimal::Decimal::from_str_exact(text)
+            .map(Value::Decimal)
+            .map_err(|_| ExprParseError::InvalidLiteral {
+                detail: format!("numeric literal out of range: '{text}'"),
+            });
+    }
+    text.parse::<f64>()
+        .map(Value::Float)
+        .map_err(|_| ExprParseError::InvalidLiteral {
+            detail: format!("invalid number: '{text}'"),
+        })
 }
 
 #[cfg(test)]

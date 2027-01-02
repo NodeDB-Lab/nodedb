@@ -366,7 +366,7 @@ impl CoreLoop {
         if !self.declares_materialized_sums(&sum_check) {
             return Ok(rows);
         }
-        let images: Vec<serde_json::Value> = rows
+        let images: Vec<nodedb_types::Value> = rows
             .iter()
             .filter_map(|(_, body)| self.decode_source_row(&sum_check, body))
             .collect();

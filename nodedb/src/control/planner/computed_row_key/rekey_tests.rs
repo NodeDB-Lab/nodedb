@@ -182,3 +182,26 @@ fn an_alias_that_hides_no_read_column_keeps_its_name() {
     ];
     assert!(rekey_projection(&mut projection, &mut [], &mut []).is_empty());
 }
+
+/// The column of a named relation that shares its name has a row key already.
+/// A second key around it would show the first one as the column name.
+#[test]
+fn the_key_of_a_relation_column_is_kept() {
+    let keys = [0, 1].map(|position| nodedb_query::expr::relation_row_key(position, "a"));
+    let mut projection = vec![
+        Projection::Computed {
+            expr: column("a"),
+            alias: keys[0].clone(),
+        },
+        Projection::Computed {
+            expr: plus_one("b"),
+            alias: keys[1].clone(),
+        },
+    ];
+    assert!(rekey_projection(&mut projection, &mut [], &mut []).is_empty());
+    projection.push(Projection::Star);
+    assert!(rekey_projection(&mut projection, &mut [], &mut []).is_empty());
+    for (item, key) in projection.iter().zip(&keys) {
+        assert!(matches!(item, Projection::Computed { alias, .. } if alias == key));
+    }
+}

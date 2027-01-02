@@ -165,6 +165,38 @@ fn expressions_take_the_type_their_operators_give() {
         right: lit(SqlValue::String("b".into())),
     };
     assert_eq!(name(operand_type(&concat, &scope)), "text");
+    let mut bytea_concat = SqlExpr::BinaryOp {
+        left: lit(SqlValue::Bytes(vec![0xde, 0xad])),
+        op: BinaryOp::Concat,
+        right: lit(SqlValue::String(r"\x01".into())),
+    };
+    assert_eq!(name(operand_type(&bytea_concat, &scope)), "bytea");
+    crate::planner::compare_type::type_comparisons(&mut bytea_concat, &scope)
+        .expect("bytea || untyped hex literal coerces");
+    assert!(
+        matches!(
+            bytea_concat,
+            SqlExpr::BinaryOp {
+                op: BinaryOp::Concat,
+                ref left,
+                ref right,
+            } if matches!(left.as_ref(), SqlExpr::Literal(SqlValue::Bytes(l)) if l == &[0xde, 0xad])
+                && matches!(right.as_ref(), SqlExpr::Literal(SqlValue::Bytes(r)) if r == &[0x01])
+        ),
+        "expected bytea literal coercion, got {bytea_concat:?}"
+    );
+    let mut bad_bytea_concat = SqlExpr::BinaryOp {
+        left: lit(SqlValue::Bytes(vec![0xde, 0xad])),
+        op: BinaryOp::Concat,
+        right: lit(SqlValue::String(r"\xzz".into())),
+    };
+    assert!(matches!(
+        crate::planner::compare_type::type_comparisons(&mut bad_bytea_concat, &scope),
+        Err(crate::SqlError::InvalidTextRepresentation {
+            type_name: "bytea",
+            ..
+        })
+    ));
     let column = SqlExpr::Column {
         table: None,
         name: "x".into(),
@@ -332,6 +364,116 @@ fn case_widens_branches_within_same_compare_class() {
         )),
         "numeric"
     );
+}
+
+#[test]
+fn min_max_and_array_literals_keep_their_operand_types() {
+    use crate::planner::compare_type::type_comparisons;
+    use crate::resolver::columns::{ResolvedTable, TableScope};
+    use crate::types::{CollectionInfo, EngineType};
+
+    let info = CollectionInfo {
+        name: "t".into(),
+        engine: EngineType::DocumentStrict,
+        columns: vec![
+            ColumnInfo {
+                name: "ts".into(),
+                ..column(SqlDataType::Timestamp, false)
+            },
+            ColumnInfo {
+                name: "n".into(),
+                ..column(SqlDataType::Int64, false)
+            },
+        ],
+        primary_key: None,
+        has_auto_tier: false,
+        indexes: Vec::new(),
+        bitemporal: false,
+        primary: nodedb_types::PrimaryEngine::Document,
+        vector_primary: None,
+        partition_strategy: nodedb_types::PartitionStrategy::CollectionHomed,
+        open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
+        text_indexes: None,
+        vector_indexes: None,
+    };
+    let tables = TableScope::single(ResolvedTable {
+        name: info.name.clone(),
+        alias: None,
+        info,
+    })
+    .expect("single-relation scope");
+    let scope = ColumnScope::Relations(&tables);
+
+    let call = |fn_name: &str, args: Vec<SqlExpr>| SqlExpr::Function {
+        name: fn_name.into(),
+        args,
+        distinct: false,
+    };
+    let ts_col = SqlExpr::Column {
+        table: None,
+        name: "ts".into(),
+    };
+    let n_col = SqlExpr::Column {
+        table: None,
+        name: "n".into(),
+    };
+
+    assert_eq!(
+        name(operand_type(&call("max", vec![ts_col.clone()]), &scope)),
+        "timestamp without time zone"
+    );
+    assert_eq!(
+        name(operand_type(&call("min", vec![n_col.clone()]), &scope)),
+        "bigint"
+    );
+    assert_eq!(
+        operand_type(
+            &call("min", vec![SqlExpr::Literal(SqlValue::String("x".into()))]),
+            &scope
+        ),
+        OperandType::Unknown
+    );
+    let arr = SqlExpr::ArrayLiteral(vec![
+        SqlExpr::Literal(SqlValue::Int(1)),
+        SqlExpr::Literal(SqlValue::Int(2)),
+    ]);
+    assert_eq!(name(operand_type(&arr, &scope)), "anyarray");
+
+    // `coalesce(max(ts), '2024-02-02')` coerces the untyped literal to Timestamp.
+    let mut coalesced = call(
+        "coalesce",
+        vec![
+            call("max", vec![ts_col]),
+            SqlExpr::Literal(SqlValue::String("2024-02-02".into())),
+        ],
+    );
+    type_comparisons(&mut coalesced, &scope).expect("coalesce(max(ts), literal) types");
+    let SqlExpr::Function { args, .. } = coalesced else {
+        panic!("expected coalesce call");
+    };
+    assert!(
+        matches!(args.get(1), Some(SqlExpr::Literal(SqlValue::Timestamp(_)))),
+        "expected Timestamp literal, got {:?}",
+        args.get(1)
+    );
+
+    // `ARRAY[1, 2] = 1` is refused as an undefined operator.
+    let mut bad_cmp = SqlExpr::BinaryOp {
+        left: Box::new(arr.clone()),
+        op: BinaryOp::Eq,
+        right: Box::new(SqlExpr::Literal(SqlValue::Int(1))),
+    };
+    assert!(matches!(
+        type_comparisons(&mut bad_cmp, &scope),
+        Err(crate::error::SqlError::UndefinedOperator { .. })
+    ));
+
+    // `upper(ARRAY[1, 2])` is refused as an undefined function signature.
+    let mut bad_fn = call("upper", vec![arr]);
+    assert!(matches!(
+        type_comparisons(&mut bad_fn, &scope),
+        Err(crate::error::SqlError::UndefinedFunctionSignature { .. })
+    ));
 }
 
 #[test]

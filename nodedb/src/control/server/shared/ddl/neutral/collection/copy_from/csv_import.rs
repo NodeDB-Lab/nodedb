@@ -53,15 +53,16 @@ pub(super) async fn import_csv(
         )
     })?;
 
-    // If HEADER true (default), first non-empty line is the header. The header
+    // If HEADER true (default), first record is the header. The header
     // stays parsed for the whole load, so its reservation does too.
     let (headers, _header_row) = if has_header {
-        match content.lines().next() {
+        match CsvRecords::new(content).next() {
             None => return Ok(0),
-            Some(h) => {
+            Some(Ok((_, h))) => {
                 let reserved = reserve_row(ctx.memory, path, 1, h, Some(delimiter))?;
                 (parse_csv_headers(h, delimiter), Some(reserved))
             }
+            Some(Err(e)) => return Err(e),
         }
     } else {
         (Vec::new(), None)
@@ -69,7 +70,8 @@ pub(super) async fn import_csv(
 
     let rows = check_csv(content, path, opts, &headers, ctx.memory)?;
 
-    for (ln, line) in data_lines(content, has_header) {
+    for record in data_records(content, has_header) {
+        let (ln, line) = record?;
         let _row = reserve_row(ctx.memory, path, ln, line, Some(delimiter))?;
         let fields = csv_row_fields(line, ln, opts, &headers)?;
         let sql = fields_to_insert_sql(collection, &fields)
@@ -91,17 +93,87 @@ pub(super) async fn import_csv(
     Ok(rows)
 }
 
-/// The non-empty data lines with their 1-based line numbers.
-fn data_lines(content: &str, has_header: bool) -> impl Iterator<Item = (usize, &str)> {
-    content
-        .lines()
-        .enumerate()
-        .skip(usize::from(has_header))
-        .map(|(idx, line)| (idx + 1, line.trim_end_matches('\r')))
-        .filter(|(_, line)| !line.trim().is_empty())
+/// Iterator over logical RFC 4180 CSV records with their 1-based starting line
+/// numbers. Quoted fields may span `\n` or `\r\n`; an unterminated quote at
+/// EOF returns `22P02`.
+struct CsvRecords<'a> {
+    content: &'a str,
+    pos: usize,
+    line_no: usize,
 }
 
-/// Parse every data line, keeping none. Returns the row count.
+impl<'a> CsvRecords<'a> {
+    fn new(content: &'a str) -> Self {
+        Self {
+            content,
+            pos: 0,
+            line_no: 1,
+        }
+    }
+}
+
+impl<'a> Iterator for CsvRecords<'a> {
+    type Item = Result<(usize, &'a str), DdlError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.content.as_bytes();
+        if self.pos >= bytes.len() {
+            return None;
+        }
+        let rec_start = self.pos;
+        let rec_line = self.line_no;
+        let mut in_quotes = false;
+        while self.pos < bytes.len() {
+            match bytes[self.pos] {
+                b'"' => {
+                    if in_quotes {
+                        if bytes.get(self.pos + 1) == Some(&b'"') {
+                            self.pos += 2;
+                            continue;
+                        }
+                        in_quotes = false;
+                    } else {
+                        in_quotes = true;
+                    }
+                    self.pos += 1;
+                }
+                b'\n' => {
+                    self.line_no += 1;
+                    if !in_quotes {
+                        let rec = self.content[rec_start..self.pos].trim_end_matches('\r');
+                        self.pos += 1;
+                        return Some(Ok((rec_line, rec)));
+                    }
+                    self.pos += 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        if in_quotes {
+            return Some(Err(ddl_err(
+                "22P02",
+                format!("COPY: row {rec_line} has an unterminated quoted field"),
+            )));
+        }
+        let rec = self.content[rec_start..self.pos].trim_end_matches('\r');
+        Some(Ok((rec_line, rec)))
+    }
+}
+
+/// The non-empty data records with their 1-based starting line numbers.
+fn data_records(
+    content: &str,
+    has_header: bool,
+) -> impl Iterator<Item = Result<(usize, &str), DdlError>> {
+    CsvRecords::new(content)
+        .skip(usize::from(has_header))
+        .filter(|res| match res {
+            Ok((_, line)) => !line.trim().is_empty(),
+            Err(_) => true,
+        })
+}
+
+/// Parse every data record, keeping none. Returns the row count.
 fn check_csv(
     content: &str,
     path: &str,
@@ -110,7 +182,8 @@ fn check_csv(
     memory: &ScopedMemory,
 ) -> Result<usize, DdlError> {
     let mut rows = 0;
-    for (line_no, line) in data_lines(content, opts.has_header) {
+    for record in data_records(content, opts.has_header) {
+        let (line_no, line) = record?;
         let _row = reserve_row(memory, path, line_no, line, Some(opts.delimiter))?;
         csv_row_fields(line, line_no, opts, headers)?;
         rows += 1;
@@ -275,10 +348,41 @@ mod tests {
 
     #[test]
     fn data_lines_keep_file_line_numbers_past_blanks_and_the_header() {
-        let lines: Vec<_> = data_lines("id,name\r\n1,a\r\n\r\n2,b\n", true).collect();
+        let lines: Vec<_> = data_records("id,name\r\n1,a\r\n\r\n2,b\n", true)
+            .collect::<Result<_, _>>()
+            .expect("valid");
         assert_eq!(lines, vec![(2, "1,a"), (4, "2,b")]);
-        let no_header: Vec<_> = data_lines("1,a\n2,b\n", false).collect();
+        let no_header: Vec<_> = data_records("1,a\n2,b\n", false)
+            .collect::<Result<_, _>>()
+            .expect("valid");
         assert_eq!(no_header, vec![(1, "1,a"), (2, "2,b")]);
+    }
+
+    #[test]
+    fn multiline_quoted_csv_records_keep_embedded_newlines_and_reject_unterminated_quotes() {
+        use nodedb_types::Value;
+        let content = "id,name\n1,\"a\nb\"\n2,\"\"\n3,\n";
+        let records: Vec<_> = data_records(content, true)
+            .collect::<Result<_, _>>()
+            .expect("multiline records");
+        assert_eq!(records, vec![(2, "1,\"a\nb\""), (4, "2,\"\""), (5, "3,")]);
+        let row1 = csv_row_fields(records[0].1, records[0].0, OPTS, &headers()).expect("row1");
+        assert_eq!(row1.get("name"), Some(&Value::String("a\nb".into())));
+        let row2 = csv_row_fields(records[1].1, records[1].0, OPTS, &headers()).expect("row2");
+        assert_eq!(row2.get("name"), Some(&Value::String(String::new())));
+        let row3 = csv_row_fields(records[2].1, records[2].0, OPTS, &headers()).expect("row3");
+        assert_eq!(row3.get("name"), Some(&Value::Null));
+
+        let memory = memory_of(1 << 20);
+        let err = check_csv(
+            "id,name\n1,\"unterminated\n",
+            "p",
+            OPTS,
+            &headers(),
+            &memory,
+        )
+        .expect_err("unterminated quote must fail");
+        assert_eq!(err.sqlstate, "22P02");
     }
 
     #[test]

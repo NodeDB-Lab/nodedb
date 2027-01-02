@@ -368,3 +368,161 @@ async fn fetch_old_row_propagates_error_status_instead_of_empty_row() {
         "the read keeps its typed cause: {err:?}"
     );
 }
+
+#[test]
+fn patch_task_with_mutated_fields_preserves_typed_values() {
+    use std::collections::HashMap;
+
+    use crate::bridge::envelope::PhysicalPlan;
+    use nodedb_physical::physical_plan::{DocumentOp, UpdateValue};
+    use nodedb_physical::physical_task::{PhysicalTask, PostSetOp};
+    use nodedb_types::{NdbDateTime, QualifiedCollection, RlsWriteCheck, Surrogate, Value};
+
+    let ts = NdbDateTime::parse("2024-01-01 02:00:00").expect("valid timestamp");
+    let dec: rust_decimal::Decimal = "123456789012345678.95".parse().expect("valid decimal");
+    let uuid = "550e8400-e29b-41d4-a716-446655440000".to_string();
+
+    let mut original = HashMap::new();
+    original.insert("id".to_string(), Value::String("b1".into()));
+    original.insert("d".to_string(), Value::Decimal(dec));
+    original.insert("ts".to_string(), Value::NaiveDateTime(ts));
+    original.insert("u".to_string(), Value::Uuid(uuid.clone()));
+    original.insert("tag".to_string(), Value::String("raw".into()));
+    let body = nodedb_types::value_to_document_body(&Value::Object(original))
+        .expect("encode original typed body");
+
+    let mut task = PhysicalTask {
+        tenant_id: TenantId::new(1),
+        database_id: DatabaseId::DEFAULT,
+        vshard_id: crate::types::VShardId::new(0),
+        plan: PhysicalPlan::Document(DocumentOp::PointInsert {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "tbef"),
+            document_id: "b1".into(),
+            value: body,
+            if_absent: false,
+            surrogate: Surrogate::new(1),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+            deferred_sum_targets: Vec::new(),
+            valid_time: Default::default(),
+        }),
+        post_set_op: PostSetOp::None,
+        txn_id: None,
+    };
+
+    let mut before = HashMap::new();
+    before.insert("id".to_string(), Value::String("b1".into()));
+    before.insert("d".to_string(), Value::String(dec.to_string()));
+    before.insert("ts".to_string(), Value::String(ts.to_iso8601()));
+    before.insert("u".to_string(), Value::String(uuid.clone()));
+    before.insert("tag".to_string(), Value::String("raw".into()));
+
+    let mut mutated = before.clone();
+    mutated.insert("tag".to_string(), Value::String("ok".into()));
+
+    super::patch_task_with_mutated_fields(&mut task, &before, &mutated)
+        .expect("patch PointInsert with BEFORE mutation");
+
+    let PhysicalPlan::Document(DocumentOp::PointInsert { value, .. }) = &task.plan else {
+        panic!("expected PointInsert");
+    };
+    let decoded = crate::data::executor::response_codec::decode_row_body(value)
+        .expect("decode patched document body");
+    assert_eq!(decoded.get("d"), Some(&Value::Decimal(dec)));
+    assert_eq!(decoded.get("ts"), Some(&Value::NaiveDateTime(ts)));
+    assert_eq!(decoded.get("u"), Some(&Value::Uuid(uuid.clone())));
+    assert_eq!(decoded.get("tag"), Some(&Value::String("ok".into())));
+
+    // PointUpdate literal assignments keep typed Decimal/Timestamp/Uuid values.
+    let mut update_task = PhysicalTask {
+        tenant_id: TenantId::new(1),
+        database_id: DatabaseId::DEFAULT,
+        vshard_id: crate::types::VShardId::new(0),
+        plan: PhysicalPlan::Document(DocumentOp::PointUpdate {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "tbef"),
+            document_id: "b1".into(),
+            surrogate: Some(Surrogate::new(1)),
+            pk_bytes: b"b1".to_vec(),
+            updates: Vec::new(),
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: RlsWriteCheck::NoPolicyApplies,
+            resolved_sum_targets: Vec::new(),
+            declared_primary_key: Some("id".into()),
+            valid_time: Default::default(),
+        }),
+        post_set_op: PostSetOp::None,
+        txn_id: None,
+    };
+    let updated_dec: rust_decimal::Decimal = "123456789012345679.00".parse().expect("decimal");
+    let mut update_before = HashMap::new();
+    update_before.insert("d".to_string(), Value::Decimal(dec));
+    update_before.insert("u".to_string(), Value::Uuid(uuid.clone()));
+    let mut update_mutated = update_before.clone();
+    update_mutated.insert("d".to_string(), Value::Decimal(updated_dec));
+    update_mutated.insert("ts".to_string(), Value::NaiveDateTime(ts));
+    let new_uuid = "660e8400-e29b-41d4-a716-446655440000".to_string();
+    update_mutated.insert("u".to_string(), Value::Uuid(new_uuid.clone()));
+
+    super::patch_task_with_mutated_fields(&mut update_task, &update_before, &update_mutated)
+        .expect("patch PointUpdate with BEFORE mutation");
+
+    let PhysicalPlan::Document(DocumentOp::PointUpdate { updates, .. }) = &update_task.plan else {
+        panic!("expected PointUpdate");
+    };
+    let by_name: HashMap<&str, Value> = updates
+        .iter()
+        .map(|(k, rhs)| match rhs {
+            UpdateValue::Literal(bytes) => (
+                k.as_str(),
+                nodedb_types::value_from_msgpack(bytes).expect("decode literal"),
+            ),
+            UpdateValue::Expr(_) => panic!("expected literal update for {k}"),
+        })
+        .collect();
+    assert_eq!(by_name.get("d"), Some(&Value::Decimal(updated_dec)));
+    assert_eq!(by_name.get("ts"), Some(&Value::NaiveDateTime(ts)));
+    assert_eq!(by_name.get("u"), Some(&Value::Uuid(new_uuid)));
+}
+
+#[test]
+fn classify_dml_write_preserves_typed_new_fields() {
+    use std::collections::HashMap;
+
+    use crate::bridge::envelope::PhysicalPlan;
+    use nodedb_physical::physical_plan::DocumentOp;
+    use nodedb_types::{NdbDateTime, QualifiedCollection, RlsWriteCheck, Surrogate, Value};
+
+    let ts = NdbDateTime::parse("2024-01-01 02:00:00").expect("valid timestamp");
+    let dec: rust_decimal::Decimal = "123456789012345678.95".parse().expect("valid decimal");
+    let uuid = "550e8400-e29b-41d4-a716-446655440000".to_string();
+
+    let mut row = HashMap::new();
+    row.insert("id".to_string(), Value::String("r1".into()));
+    row.insert("d".to_string(), Value::Decimal(dec));
+    row.insert("ts".to_string(), Value::NaiveDateTime(ts));
+    row.insert("u".to_string(), Value::Uuid(uuid.clone()));
+    let body = nodedb_types::value_to_document_body(&Value::Object(row))
+        .expect("encode typed document body");
+
+    let plan = PhysicalPlan::Document(DocumentOp::PointInsert {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "s_t"),
+        document_id: "r1".into(),
+        value: body,
+        if_absent: false,
+        surrogate: Surrogate::new(1),
+        returning: None,
+        rls_filters: Vec::new(),
+        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        resolved_sum_targets: Vec::new(),
+        deferred_sum_targets: Vec::new(),
+        valid_time: Default::default(),
+    });
+    let info = super::classify_dml_write(&plan).expect("classify PointInsert");
+    let new_fields = info.new_fields.expect("NEW fields");
+    assert_eq!(new_fields.get("d"), Some(&Value::Decimal(dec)));
+    assert_eq!(new_fields.get("ts"), Some(&Value::NaiveDateTime(ts)));
+    assert_eq!(new_fields.get("u"), Some(&Value::Uuid(uuid)));
+}

@@ -381,14 +381,15 @@ impl MatchQuery {
     }
 
     /// Every `(binding, field)` property access the query makes: a dotted
-    /// RETURN or ORDER BY expression, and a WHERE predicate with a field.
+    /// RETURN or ORDER BY expression (including inside aggregate calls), and a
+    /// WHERE predicate with a field.
     pub fn property_accesses(&self) -> Vec<(&str, &str)> {
         let mut out: Vec<(&str, &str)> = Vec::new();
         for col in &self.return_columns {
-            out.extend(col.expr.split_once('.'));
+            out.extend(super::aggregate_ast::expr_property_access(&col.expr));
         }
         for col in &self.order_by {
-            out.extend(col.expr.split_once('.'));
+            out.extend(super::aggregate_ast::expr_property_access(&col.expr));
         }
         for predicate in &self.where_predicates {
             predicate.collect_property_accesses(&mut out);
@@ -406,12 +407,12 @@ impl MatchQuery {
             }
         };
         for col in &self.return_columns {
-            if let Some(var) = parse_id_call(&col.expr) {
+            if let Some(var) = super::aggregate_ast::expr_id_call(&col.expr) {
                 maybe_push(var);
             }
         }
         for col in &self.order_by {
-            if let Some(var) = parse_id_call(&col.expr) {
+            if let Some(var) = super::aggregate_ast::expr_id_call(&col.expr) {
                 maybe_push(var);
             }
         }
@@ -423,6 +424,22 @@ impl MatchQuery {
             maybe_push(var);
         }
         out
+    }
+
+    /// Whether any `RETURN` column is an aggregate call (`count`, `sum`, `min`,
+    /// `max`, `avg`).
+    pub fn has_return_aggregates(&self) -> bool {
+        use super::aggregate_ast::{ReturnExpr, parse_return_expr};
+        self.return_columns
+            .iter()
+            .any(|col| matches!(parse_return_expr(&col.expr), Ok(ReturnExpr::Aggregate(_))))
+    }
+
+    /// Whether the query defers tail execution (projection, aggregation,
+    /// `DISTINCT`, `ORDER BY`, `OFFSET`, `LIMIT`) from data plane cores to the
+    /// coordinator after merging and deduplicating matches.
+    pub fn defers_tail(&self) -> bool {
+        self.reads_node_properties() || self.has_return_aggregates()
     }
 
     /// Whether the query reads a property of a node variable: `a.field` in

@@ -11,6 +11,7 @@ use nodedb_types::QualifiedCollection;
 use super::codec::RespValue;
 use super::command::RespCommand;
 use super::handler::{dispatch_kv, dispatch_kv_write};
+use super::key_normalize::normalize_resp_key;
 use super::payload::{payload_field_i64, payload_json};
 use super::redaction::resp_redaction;
 use super::session::RespSession;
@@ -43,7 +44,10 @@ pub(super) async fn handle_hget(
         return RespValue::err("ERR wrong number of arguments for 'hget' command");
     }
 
-    let key = cmd.args[0].clone();
+    let key = match normalize_resp_key(state, session, &cmd.args[0]) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
+    };
     let field = match utf8_field(&cmd.args[1], "hget") {
         Ok(field) => field,
         Err(reply) => return reply,
@@ -97,7 +101,10 @@ pub(super) async fn handle_hmget(
         return RespValue::err("ERR wrong number of arguments for 'hmget' command");
     }
 
-    let key = cmd.args[0].clone();
+    let key = match normalize_resp_key(state, session, &cmd.args[0]) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
+    };
     let fields: Vec<String> = match cmd.args[1..]
         .iter()
         .map(|a| utf8_field(a, "hmget"))
@@ -158,7 +165,10 @@ pub(super) async fn handle_hset(
         return RespValue::err("ERR wrong number of arguments for 'hset' command");
     }
 
-    let key = cmd.args[0].clone();
+    let key = match normalize_resp_key(state, session, &cmd.args[0]) {
+        Ok(key) => key,
+        Err(e) => return RespValue::from_error(&e),
+    };
     // Each value is msgpack-encoded: the field-set merge decodes every
     // update as msgpack, the same encoding the SQL UPDATE lowering emits.
     let mut updates = Vec::with_capacity((cmd.argc() - 1) / 2);

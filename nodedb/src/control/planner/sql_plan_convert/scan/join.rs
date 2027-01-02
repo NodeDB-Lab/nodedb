@@ -55,6 +55,30 @@ fn side_qualifier(plan: &SqlPlan) -> Option<String> {
     scan_qualifier(plan)
 }
 
+/// The qualifier of one side of a hash join that routes to `collection`.
+///
+/// A nested join without a projection qualifies each column of its rows
+/// itself. When it routes to no collection it has no name of its own here, so
+/// the side stays distinct from a derived relation, which has an alias and no
+/// collection.
+fn joined_side_qualifier(plan: &SqlPlan, collection: &str) -> Option<String> {
+    match plan {
+        SqlPlan::Join { projection, .. } if collection.is_empty() && projection.is_empty() => None,
+        _ => side_qualifier(plan),
+    }
+}
+
+/// What the rows of a join side are. A derived table or a CTE reference is a
+/// one-definition CTE. A join with a list of its own emits that list.
+fn side_rows(plan: &SqlPlan) -> SideRows {
+    match plan {
+        SqlPlan::Cte(_) => SideRows::Derived,
+        SqlPlan::Join { projection, .. } if projection.is_empty() => SideRows::Chain,
+        SqlPlan::Join { .. } => SideRows::Derived,
+        _ => SideRows::Plain,
+    }
+}
+
 /// Whether a join of `join_type` gives the same rows when both sides are
 /// hash-partitioned by its keys. `NOT IN` needs whole-build-side facts (any
 /// NULL key, any row at all) that no partition holds. A correlated `NOT IN`
@@ -164,8 +188,9 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
     // from `left_input` / `right_input`.
     let mut left_raw = super::super::aggregate::extract_collection_name(left);
     let mut right_raw = super::super::aggregate::extract_collection_name(right);
-    let mut left_alias = side_qualifier(left);
-    let mut right_alias = side_qualifier(right);
+    let mut left_alias = joined_side_qualifier(left, &left_collection);
+    let mut right_alias = joined_side_qualifier(right, &right_collection);
+    let (mut left_rows, mut right_rows) = (side_rows(left), side_rows(right));
     let join_projection = extract_join_projection_specs(projection);
     let computed_projection = serialize_join_computed_projection(projection)?;
     let join_filter_bytes = serialize_join_condition(condition)?;
@@ -221,6 +246,7 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
             std::mem::swap(&mut left_collection, &mut right_collection);
             std::mem::swap(&mut left_raw, &mut right_raw);
             std::mem::swap(&mut left_alias, &mut right_alias);
+            std::mem::swap(&mut left_rows, &mut right_rows);
             std::mem::swap(&mut left_input, &mut right_input);
             std::mem::swap(&mut left_scan_filters, &mut right_scan_filters);
             on_keys = on_keys.into_iter().map(|(l, r)| (r, l)).collect();
@@ -334,6 +360,8 @@ pub(in crate::control::planner::sql_plan_convert) fn convert_join(
         right_rls_filters: Vec::new(),
         left_scan_filters,
         right_scan_filters,
+        left_rows,
+        right_rows,
     });
 
     let plan = if shuffle_eligible {

@@ -149,7 +149,7 @@ fn transcode_value(c: &mut Cursor<'_>, out: &mut String) -> zerompk::Result<()> 
             transcode_map(c, out, l)?;
         }
 
-        // fixext8: instants render as ISO 8601, other types as null
+        // fixext8: instants render as ISO 8601, durations as PG interval text, other types as null
         0xD7 => {
             let (ext_type, payload) = c.take_fixext8()?;
             match instant_from_ext(ext_type, payload) {
@@ -158,7 +158,14 @@ fn transcode_value(c: &mut Cursor<'_>, out: &mut String) -> zerompk::Result<()> 
                     out.push_str(&NdbDateTime::from_micros(micros).to_iso8601());
                     out.push('"');
                 }
-                None => out.push_str("null"),
+                None => match scalar_ext_json_text(ext_type, payload) {
+                    Some(text) => {
+                        out.push('"');
+                        out.push_str(&text);
+                        out.push('"');
+                    }
+                    None => out.push_str("null"),
+                },
             }
         }
 

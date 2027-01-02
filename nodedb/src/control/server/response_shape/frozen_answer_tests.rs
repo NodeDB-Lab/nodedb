@@ -70,6 +70,7 @@ fn empty_returning_star_adopts_strict_and_described_columns() {
             spans: vec![StarSpan {
                 columns: 0..2,
                 reach: StarReach::WholeRow,
+                sides: Vec::new(),
             }],
             expanded: true,
             computed_keys: Vec::new(),

@@ -51,7 +51,7 @@ impl TableScope {
         let resolved = self.resolve_bare(column)?;
         Ok(match (self.column_naming(), resolved) {
             (ColumnNaming::JoinRow, BareColumn::Relation(table)) => {
-                table.row_qualifier().map(str::to_owned)
+                Some(table.ref_name().to_owned())
             }
             (ColumnNaming::JoinWriteRow, BareColumn::Relation(table)) => {
                 self.join_write_qualifier(table)
@@ -72,7 +72,7 @@ impl TableScope {
     /// qualifier in `AsWritten` naming, is kept.
     pub fn qualified_column_qualifier(&self, table_ref: &str) -> Option<String> {
         match (self.column_naming(), self.table_by_ref(table_ref)) {
-            (ColumnNaming::JoinRow, Some(table)) => table.row_qualifier().map(str::to_owned),
+            (ColumnNaming::JoinRow, Some(table)) => Some(table.ref_name().to_owned()),
             (ColumnNaming::JoinWriteRow, Some(table)) => self.join_write_qualifier(table),
             (ColumnNaming::OutputRow, Some(_)) => None,
             (ColumnNaming::AsWritten, _)

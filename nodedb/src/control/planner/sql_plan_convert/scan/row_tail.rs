@@ -94,6 +94,7 @@ pub(super) fn scan_task(
         plan: PhysicalPlan::Query(QueryOp::PostProcess {
             // A leaf that runs on every core gathers once under the tail.
             input: Box::new(super::super::body::gather_if_sharded(leaf)),
+            input_rows: Default::default(),
             filters: Vec::new(),
             projection: tail_projection,
             computed_columns,

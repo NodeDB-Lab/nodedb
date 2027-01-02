@@ -12,7 +12,9 @@
 
 use std::borrow::Cow;
 
-use super::value::{MAX_LEADING_BYTE, encode_json, encoded_len};
+#[cfg(test)]
+use super::value::encode_json;
+use super::value::{MAX_LEADING_BYTE, encode_value, encoded_len};
 
 /// Sort direction for a column in a sorted index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,11 +83,26 @@ impl SortKeyEncoder {
         key
     }
 
-    /// The sort key of a document. Backfill and write maintenance both build
-    /// keys here.
+    /// The sort key of a typed document value. Backfill and write maintenance
+    /// both build keys here.
     ///
-    /// `None` when `document` is not an object, or a sort column is missing
-    /// or holds NULL. A NULL column leaves the index the same as a missing one.
+    /// `None` when `document` is not an object, or a sort column is missing or
+    /// holds NULL. A NULL column leaves the index the same as a missing one.
+    pub fn key_for_value(&self, document: &nodedb_types::Value) -> Option<Vec<u8>> {
+        let nodedb_types::Value::Object(fields) = document else {
+            return None;
+        };
+        let mut key = Vec::new();
+        for col in &self.columns {
+            let flip = col.direction.flip();
+            let value = fields.get(&col.name).filter(|v| !v.is_null())?;
+            key.extend(encode_value(value).iter().map(|b| b ^ flip));
+        }
+        Some(key)
+    }
+
+    /// The sort key of a JSON document (test helper).
+    #[cfg(test)]
     pub fn key_for_document(&self, document: &serde_json::Value) -> Option<Vec<u8>> {
         let fields = document.as_object()?;
         let mut key = Vec::new();

@@ -25,20 +25,15 @@ use crate::control::planner::sql_plan_convert::output_schema_types::{
 use crate::control::server::response_shape::schema::{
     CpComputedColumn, OutputColumn, OutputSchema, sql_data_type_to_ddl_col_type_with_width,
 };
-use crate::control::server::response_shape::star_layout::{StarLayout, StarReach, StarSpan};
+use crate::control::server::response_shape::star_layout::{
+    StarLayout, StarReach, StarSpan, StarSpanSide,
+};
 use crate::control::server::response_shape::types::DdlColType;
 
-/// Maps one `Projection` entry to an `OutputColumn`, given a map of bare
-/// column name -> resolved wire type for the collection in scope.
+/// Maps one `Projection` entry to an `OutputColumn`.
 ///
-/// This is the authoritative derivation rule (see also [`schema_from_projection`]):
-/// for a qualified `table.column` reference, `lookup_key` keeps the full
-/// dot-joined form (the join executor prefixes every key with its source
-/// collection name) while `display_name` is the last segment. For a bare
-/// column both are identical.
-///
-/// `Projection::Star` / `Projection::QualifiedStar` have no single concrete
-/// column and return `None`; the caller sets `is_star` instead.
+/// Qualified `table.column` keeps its dot-joined `lookup_key` and displays its
+/// bare segment. `Star` and `QualifiedStar` return `None`.
 pub(super) fn projection_to_column(
     p: &Projection,
     types: ColumnTypes<'_>,
@@ -162,21 +157,10 @@ pub(super) fn column_types_for<C: SqlCatalog + ?Sized>(
 
 /// Derives an `OutputColumn` for one GROUP BY key expression.
 ///
-/// The `display_name` is the SELECT-list output name: the explicit alias when
-/// the projection aliased the key (`SELECT k AS label ... GROUP BY k` yields
-/// output column `label`, matching Postgres), otherwise the key's own name.
-///
-/// The aggregate renames an aliased key to its alias in every result row
-/// unless another cell of the row ends under that name, so an aliased key
-/// reads `final_name`, the key the rename leaves it under. An unaliased key
-/// reads its row name: the raw grouped column name, qualified when the key
-/// is, or for a computed key the shared index-based `computed_group_key_name`
-/// (`group_0`), the exact name the aggregate spec emits the evaluated value
-/// under.
-///
-/// The output type is the grouped column's catalog type when the key is a bare
-/// column (resolved from `types`, default `Text`); a computed-expression key is
-/// typed conservatively via [`infer_computed_expr_type`], defaulting to `Text`.
+/// `display_name` is the explicit alias or the key name. Aliased keys read
+/// `final_name`, and so do unaliased columns; an unaliased expression reads
+/// `computed_group_key_name` (`group_0`). Bare columns use `types`; computed
+/// keys infer conservatively.
 pub(super) fn group_by_key_column(
     expr: &SqlExpr,
     index: usize,
@@ -185,11 +169,10 @@ pub(super) fn group_by_key_column(
     types: &HashMap<String, DdlColType>,
 ) -> OutputColumn {
     let (row_name, display_name, ty) = match expr {
-        SqlExpr::Column { table, name } => (
-            match table {
-                Some(t) => format!("{t}.{name}"),
-                None => name.clone(),
-            },
+        // The group row holds the key under `final_name`, with no qualifier. A
+        // reader that takes rows by key finds no cell under `t.name`.
+        SqlExpr::Column { name, .. } => (
+            final_name.to_string(),
             name.clone(),
             types.get(name).copied().unwrap_or(DdlColType::Text),
         ),
@@ -287,6 +270,10 @@ pub(super) fn storage_columns_for_scope<C: SqlCatalog + ?Sized>(
         .zip(info.primary_key.as_deref())
         .filter(|(field, key)| field != key);
     for c in &info.columns {
+        // The type of a column that shares its name, and no column of its own.
+        if nodedb_query::expr::is_relation_row_key(&c.name) {
+            continue;
+        }
         if is_reserved_bitemporal_column(&c.name)
             || columns.iter().any(|oc| oc.display_name == c.name)
         {
@@ -394,28 +381,19 @@ impl StarSide {
     }
 }
 
-/// Maps a projection list to an `OutputSchema` fragment using `types`.
+/// Maps a projection list to an `OutputSchema` using `types` and `sides`.
 ///
-/// A `Star` expands into every side in `sides` order. A `QualifiedStar`
-/// expands into the sides its qualifier names. A star lists every column of
-/// its sides, even one an earlier entry already names, as PostgreSQL does.
-/// The shaper keeps the repeated names apart through `cell_keys`. The star
-/// layout is expanded when every star reaches at least one side and every
-/// side it reaches is closed.
-///
-/// Each star records its span of `columns` and the row keys it reaches. A
-/// star that reaches a join side reaches only that side's keys. A star that
-/// reaches no side reaches the keys its qualifier names, or the whole row.
-///
-/// A `CpComputed` entry is announced under its alias like any other column
-/// and also recorded in `cp_computed`, in SELECT-list order, so the response
-/// shaper evaluates it on the Control Plane before the projection runs.
+/// `Star` expands every side in `sides` order; `QualifiedStar` expands matching
+/// sides. `star.expanded` is true when every star reaches at least one side and
+/// every reached side is closed. `CpComputed` entries record into `cp_computed`
+/// in SELECT-list order.
 pub(super) fn schema_from_star_sides(
     projection: &[Projection],
     types: ColumnTypes<'_>,
     sides: &[StarSide],
     emits_computed_aliases: bool,
 ) -> OutputSchema {
+    let projection = &*nodedb_sql::planner::select::with_side_stars(projection);
     let mut columns = Vec::with_capacity(projection.len());
     let mut cp_computed = Vec::new();
     let mut star = StarLayout::default();
@@ -456,16 +434,28 @@ pub(super) fn schema_from_star_sides(
         };
         let start = columns.len();
         let mut qualifiers = Vec::new();
+        let mut span_sides = Vec::new();
         let mut whole_row = false;
         let mut reached = false;
         for side in sides.iter().filter(|side| side.reached_by(p)) {
             reached = true;
             expanded &= side.closed;
+            let side_start = columns.len();
             columns.extend(side.columns.iter().cloned());
+            let side_end = columns.len();
+            span_sides.push(StarSpanSide {
+                qualifier: side.qualifier.clone(),
+                columns: side_start..side_end,
+                closed: side.closed,
+                unlisted_keys: side.unlisted_keys,
+                identity_key: (!side.closed)
+                    .then(|| side.columns.first().map(|c| c.lookup_key.clone()))
+                    .flatten(),
+            });
             match &side.qualifier {
                 Some(q) if side.unlisted_keys => qualifiers.push(q.clone()),
-                Some(_) => {}
-                None => whole_row = true,
+                None if side.unlisted_keys => whole_row = true,
+                Some(_) | None => {}
             }
         }
         expanded &= reached;
@@ -477,6 +467,7 @@ pub(super) fn schema_from_star_sides(
         star.spans.push(StarSpan {
             columns: start..columns.len(),
             reach,
+            sides: span_sides,
         });
     }
     let is_star = !star.spans.is_empty();

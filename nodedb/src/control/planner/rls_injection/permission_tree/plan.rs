@@ -451,6 +451,7 @@ mod tests {
         let cache = cache_with_tree("events");
         let mut plan = PhysicalPlan::Query(QueryOp::PostProcess {
             input: Box::new(columnar_scan("events")),
+            input_rows: Default::default(),
             filters: Vec::new(),
             projection: Vec::new(),
             computed_columns: Vec::new(),

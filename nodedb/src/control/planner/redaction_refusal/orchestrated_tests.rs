@@ -77,6 +77,7 @@ fn a_redacted_query_source_is_refused() {
             system_time: nodedb_types::SystemTimeScope::Current,
         })),
         column_map: Vec::new(),
+        rows: Default::default(),
     }));
     assert!(matches!(
         check(&store, &op),
@@ -109,6 +110,7 @@ fn a_redacted_provider_source_is_refused() {
             },
         )),
         column_map: Vec::new(),
+        rows: Default::default(),
     }));
     assert!(matches!(
         check(&store, &op),

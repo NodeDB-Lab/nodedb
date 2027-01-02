@@ -56,17 +56,9 @@ impl<'a> NarrowedLaterals<'a> {
         Self::narrowed(lists, scope)
     }
 
-    /// `lists` without each relation that exposes every stored field. A
-    /// relation whose rows carry no qualifier has no qualified star, so a
-    /// FROM clause that reads one keeps its stars whole.
+    /// `lists` without each relation that exposes every stored field.
     fn narrowed(mut lists: Vec<LateralList>, scope: &'a TableScope) -> Self {
         lists.retain(|list| !keeps_every_field(&list.entries));
-        if scope
-            .tables_in_order()
-            .any(|table| table.row_qualifier().is_none())
-        {
-            lists.clear();
-        }
         Self { lists, scope }
     }
 

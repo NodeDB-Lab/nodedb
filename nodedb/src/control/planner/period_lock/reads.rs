@@ -16,9 +16,10 @@ use nodedb_physical::physical_task::PhysicalTask;
 use nodedb_types::{CollectionKey, QualifiedCollection, StorageKey};
 
 use super::gate::period_lock_targets;
+use super::lookup::{body_period_key, reference_status};
 use crate::control::planner::calvin::TxnReads;
-use crate::control::planner::materialized_sum::join_value_from_body;
-use crate::control::planner::materialized_sum::recon::{read_cut, recon_point_row};
+use crate::control::planner::materialized_sum::SourceCoercer;
+use crate::control::planner::materialized_sum::recon::{read_cut, recon_point_row_value};
 use crate::control::security::catalog::PeriodLockDef;
 use crate::control::server::shared::session::read_set::{
     EngineTag, ReadKey, ReadPoint, ReadSetEntry,
@@ -50,6 +51,7 @@ struct GatedWrite<'a> {
     collection: String,
     reference: QualifiedCollection,
     def: PeriodLockDef,
+    coercer: SourceCoercer,
     targets: &'a [ResolvedSumTarget],
 }
 
@@ -62,9 +64,10 @@ impl GatedWrite<'_> {
     }
 
     /// Refuse any submitted body whose period column failed to resolve.
-    fn refuse_unknown_periods(&self) -> crate::Result<()> {
+    fn refuse_unknown_periods(&self, crs: &nodedb_crs::CrsContext<'_>) -> crate::Result<()> {
         for body in submitted_bodies(self.op) {
-            let Some(period) = join_value_from_body(body, &self.def.period_column) else {
+            let Some(period) = body_period_key(&self.coercer, body, &self.def.period_column, crs)?
+            else {
                 continue;
             };
             let known = self
@@ -105,7 +108,7 @@ impl GatedWrite<'_> {
         state: &SharedState,
         target: &ResolvedSumTarget,
     ) -> crate::Result<()> {
-        let row = recon_point_row(
+        let row = recon_point_row_value(
             state,
             self.task.tenant_id,
             self.task.database_id,
@@ -118,10 +121,7 @@ impl GatedWrite<'_> {
         let Some(row) = row else {
             return Err(self.period_locked());
         };
-        let Some(status) = row
-            .get(self.def.status_column.as_str())
-            .and_then(|status| status.as_str())
-        else {
+        let Some(status) = reference_status(&row, self.def.status_column.as_str()) else {
             return Err(crate::Error::PeriodLockMisconfigured {
                 collection: self.collection.clone(),
                 ref_table: self.def.ref_table.clone(),
@@ -176,16 +176,63 @@ fn gated_writes<'a>(
         else {
             continue;
         };
+        let coercer =
+            SourceCoercer::for_collection(state, task.tenant_id, task.database_id, collection)?;
         gated.push(GatedWrite {
             task,
             op,
             collection: source.name().to_owned(),
             reference: QualifiedCollection::new(task.database_id, &def.ref_table),
             def,
+            coercer,
             targets,
         });
     }
     Ok(gated)
+}
+
+/// Whether any write in `tasks` targets a collection whose period lock
+/// references a table on another vShard.
+///
+/// A period-locked write whose reference table shares the same vShard can read
+/// the reference row locally on the Data Plane. When the reference table lives
+/// on another vShard (another core or another node), local reads miss it — so
+/// the write must commit through Calvin, where [`judge_period_references`]
+/// reads the reference row through the gateway and joins it to the transaction
+/// read set at its snapshot cut.
+pub(crate) fn has_cross_shard_period_lock(
+    state: &SharedState,
+    tasks: &[PhysicalTask],
+) -> crate::Result<bool> {
+    let catalog = state.credentials.catalog();
+    has_cross_shard_period_lock_with(tasks, |database_id, tenant_id, name| {
+        Ok(catalog
+            .get_collection(database_id, tenant_id, name)?
+            .and_then(|coll| coll.period_lock))
+    })
+}
+
+fn has_cross_shard_period_lock_with(
+    tasks: &[PhysicalTask],
+    mut lookup: impl FnMut(nodedb_types::DatabaseId, u64, &str) -> crate::Result<Option<PeriodLockDef>>,
+) -> crate::Result<bool> {
+    for task in tasks {
+        let PhysicalPlan::Document(op) = &task.plan else {
+            continue;
+        };
+        let Some((collection, _)) = period_lock_targets(op) else {
+            continue;
+        };
+        let source = CollectionKey::from_qualified_str(task.database_id, collection)?;
+        let Some(def) = lookup(task.database_id, task.tenant_id.as_u64(), source.name())? else {
+            continue;
+        };
+        let ref_vshard = CollectionKey::from_bare(task.database_id, &def.ref_table).vshard();
+        if ref_vshard != task.vshard_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Judge period-locked writes in `tasks` and append one point read per
@@ -196,9 +243,10 @@ pub(crate) async fn judge_period_references(
     reads: TxnReads<'_>,
 ) -> crate::Result<Option<JudgedReads>> {
     let gated = gated_writes(state, tasks)?;
+    let crs = crate::control::crs_context::crs_context_for(state);
     let mut rows: Vec<(&GatedWrite<'_>, &ResolvedSumTarget, ReadSetEntry)> = Vec::new();
     for write in &gated {
-        write.refuse_unknown_periods()?;
+        write.refuse_unknown_periods(&crs)?;
         for target in write.reference_targets() {
             let read = write.reference_read(target);
             if !rows.iter().any(|(_, _, seen)| *seen == read) {

@@ -9,7 +9,7 @@ use super::derived_from::try_plan_derived_from;
 use super::grouped_scalars::{GroupedScalars, plan_grouped_scalars};
 use super::helpers::convert_where_to_filters_with_catalog;
 use super::query_tail::QueryTail;
-use super::subquery_wrap::{wrap_subquery_joins, wrap_where_and_select_joins};
+use super::subquery_wrap::wrap_where_and_select_joins;
 use super::where_search::{SearchBodyClauses, refuse_dropped_clauses, try_extract_where_search};
 use crate::error::{Result, SqlError};
 use crate::functions::registry::FunctionRegistry;
@@ -53,7 +53,13 @@ pub(super) fn plan_select(
     super::window_placement::refuse_misplaced_windows(select, tail.order_by)?;
     // A constant WHERE is boolean, whatever the FROM shape.
     let typed = super::where_type::typed_where(select, catalog, functions)?;
-    let select = typed.as_ref();
+    let plain = crate::planner::lateral::plain::with_plain_laterals(
+        typed.as_ref(),
+        catalog,
+        functions,
+        temporal,
+    );
+    let select = plain.as_ref();
 
     // 0. Intercept array table-valued functions before catalog resolution
     //    so a name like `ARRAY_SLICE` is not looked up as a collection.
@@ -100,7 +106,7 @@ pub(super) fn plan_select(
         );
     }
 
-    // 3. Check for JOINs, including LATERAL and a comma LATERAL.
+    // 3. Check for JOINs, including LATERAL and comma items.
     if let Some(plan) = try_plan_join(select, &scope, catalog, functions, temporal, tail.order_by)?
     {
         let naming = joined_rows_naming(&plan);
@@ -154,7 +160,7 @@ pub(super) fn plan_select(
     // 4b. Scalar subqueries in the SELECT list join above the rows WHERE
     // keeps. Each item reads its scalar's value by the working qualifier,
     // which only `item_scope` resolves.
-    let select_scalars = extract_select_list_scalars(SelectListQuery {
+    let mut select_scalars = extract_select_list_scalars(SelectListQuery {
         items: &select.projection,
         outer: &scope,
         first_index: where_scalars,
@@ -218,7 +224,14 @@ pub(super) fn plan_select(
 
     // 6. Check for GROUP BY / aggregation.
     if has_aggregation(select, functions) {
-        let input_joins = !subquery_joins.is_empty();
+        // The value a scalar inside an aggregate call holds joins to the rows
+        // the aggregate reads.
+        let first_having_index =
+            where_scalars + select_scalars.as_ref().map_or(0, SelectListScalars::count);
+        let argument_joins = select_scalars
+            .as_mut()
+            .map_or_else(Vec::new, |s| std::mem::take(&mut s.input_joins));
+        let input_joins = !subquery_joins.is_empty() || !argument_joins.is_empty();
         let time_key = if matches!(table.info.engine, EngineType::Timeseries) {
             catalog.timeseries_time_key(nodedb_types::DatabaseId::DEFAULT, &table.name)?
         } else {
@@ -227,7 +240,7 @@ pub(super) fn plan_select(
         // A subquery join below the aggregate emits merged rows keyed
         // `qualifier.column`. The keys and arguments then read those keys.
         let input_scope = if input_joins {
-            scope.clone().with_column_naming(ColumnNaming::JoinRow)
+            item_scope.clone().with_column_naming(ColumnNaming::JoinRow)
         } else {
             scope.clone()
         };
@@ -241,8 +254,6 @@ pub(super) fn plan_select(
             }
             None => select,
         };
-        let first_having_index =
-            where_scalars + select_scalars.as_ref().map_or(0, |s| s.joins.len());
         let planned_agg = crate::planner::aggregate::plan_aggregate(
             crate::planner::aggregate::AggregateQuery {
                 select: agg_select,
@@ -275,8 +286,16 @@ pub(super) fn plan_select(
                     volatile: false,
                 }),
             );
-            **input = wrap_subquery_joins(*base_input, subquery_joins);
+            **input = wrap_where_and_select_joins(*base_input, subquery_joins, argument_joins);
         }
+        // Over merged input rows the group rows name each field by its output
+        // name, as the group rows of a join do. The query's ORDER BY and its
+        // computed items read the rows in the same naming.
+        let group_scope = if input_joins {
+            scope.clone().with_column_naming(ColumnNaming::OutputRow)
+        } else {
+            scope
+        };
         let plan = if select_scalars.is_some() || !having_joins.is_empty() {
             let scalars = select_scalars
                 .unwrap_or_else(|| SelectListScalars::without_scalars(&select.projection));
@@ -300,12 +319,15 @@ pub(super) fn plan_select(
                 order_by: tail.order_by,
                 distinct: select_distinct(select)?,
                 functions,
-                scope: &scope,
+                scope: &group_scope,
             })?
         } else {
             plan
         };
-        return Ok(PlannedSelect { plan, scope });
+        return Ok(PlannedSelect {
+            plan,
+            scope: group_scope,
+        });
     }
     let select_joins = select_scalars.map_or_else(Vec::new, |scalars| scalars.joins);
     let joined = !subquery_joins.is_empty() || !select_joins.is_empty();
@@ -347,12 +369,12 @@ pub(super) fn plan_select(
 
     // 8c. Subqueries join around the scan, and WHERE's drop rows. A window
     // reads only the rows WHERE keeps, so it evaluates over the join's rows.
-    // An evaluated entry projects there too: the join keys each field
-    // `<table>.<column>`, and the tail names the fields that way. DISTINCT
+    // An evaluated entry, and a column beside a star, project there too: the
+    // join keys each field `<table>.<column>`, as the tail does. DISTINCT
     // reads the projected rows, so it removes duplicates in that tail.
     if joined
         && (!window_functions.is_empty()
-            || crate::planner::cp_projection::holds_evaluated_entry(&projection)
+            || crate::planner::cp_projection::reads_merged_rows(&projection)
             || matches!(distinct, SelectDistinct::All))
     {
         let (plan, scope) = super::joined_windows::plan_windows_over_joined_rows(
@@ -482,8 +504,8 @@ fn try_plan_join(
     temporal: TemporalScope,
     order_by: Option<&ast::OrderBy>,
 ) -> Result<Option<SqlPlan>> {
-    // A comma LATERAL folds the FROM items into one join chain first.
-    let folded = super::lateral_from::normalise_lateral_from(select, scope)?;
+    // Comma items fold into one join chain first.
+    let folded = super::comma_from::normalise_comma_from(select, scope)?;
     let select = folded.as_ref().unwrap_or(select);
     if select.from.len() != 1 {
         return Ok(None);

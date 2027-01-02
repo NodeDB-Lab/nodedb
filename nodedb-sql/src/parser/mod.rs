@@ -5,6 +5,7 @@ pub mod database_stmt;
 pub mod live_select;
 pub mod normalize;
 pub mod object_literal;
+pub mod pg16_literals;
 pub mod preprocess;
 pub mod query_function;
 pub mod statement;

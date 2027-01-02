@@ -315,6 +315,7 @@ mod tests {
     fn post_process(input: PhysicalPlan) -> PhysicalPlan {
         PhysicalPlan::Query(QueryOp::PostProcess {
             input: Box::new(input),
+            input_rows: Default::default(),
             filters: Vec::new(),
             projection: Vec::new(),
             computed_columns: Vec::new(),

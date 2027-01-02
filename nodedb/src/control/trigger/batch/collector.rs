@@ -21,7 +21,6 @@ use std::sync::OnceLock;
 use nodedb_types::Value;
 
 use super::super::row_identity::inject_row_identity;
-use crate::util::rmpv_value::rmpv_to_value;
 
 /// Position of the write that produced a batch row. A trigger body's
 /// cross-node writes are deduplicated on it.
@@ -171,33 +170,16 @@ impl TriggerBatchRow {
     }
 }
 
-/// Decode raw msgpack bytes directly to `HashMap<String, nodedb_types::Value>`.
-///
-/// Skips the `serde_json::Value` intermediate entirely. Uses `rmpv` for
-/// dynamic msgpack parsing, then converts each value to `nodedb_types::Value`.
+/// Decode raw msgpack/native/JSON row bytes directly to
+/// `HashMap<String, nodedb_types::Value>`, preserving typed scalars.
 fn decode_msgpack_to_value_map(bytes: &[u8], row_id: &str) -> Option<HashMap<String, Value>> {
-    // Try msgpack first.
-    if let Ok(rmpv::Value::Map(pairs)) = crate::util::bounded_msgpack::read_value(bytes) {
-        let mut map = HashMap::with_capacity(pairs.len());
-        for (k, v) in &pairs {
-            if let rmpv::Value::String(key) = k
-                && let Some(key_str) = key.as_str()
-            {
-                map.insert(key_str.to_string(), rmpv_to_value(v));
-            }
-        }
-        inject_row_identity(&mut map, row_id);
-        return Some(map);
-    }
-    // A schemaless body can be JSON: the document encoder stores JSON when
-    // MessagePack encoding fails.
-    if let Ok(serde_json::Value::Object(map)) = sonic_rs::from_slice::<serde_json::Value>(bytes) {
-        let mut fields: HashMap<String, Value> =
-            map.into_iter().map(|(k, v)| (k, Value::from(v))).collect();
-        inject_row_identity(&mut fields, row_id);
-        return Some(fields);
-    }
-    None
+    let Ok(Value::Object(mut fields)) =
+        crate::data::executor::response_codec::decode_row_body(bytes)
+    else {
+        return None;
+    };
+    inject_row_identity(&mut fields, row_id);
+    Some(fields)
 }
 
 /// A complete batch of rows for trigger dispatch.

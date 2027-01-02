@@ -17,6 +17,7 @@ pub mod on_subquery;
 mod outer_bare;
 pub mod outer_clauses;
 mod outer_ref;
+pub(crate) mod plain;
 pub mod plan;
 pub mod predicate_walk;
 pub mod subquery;

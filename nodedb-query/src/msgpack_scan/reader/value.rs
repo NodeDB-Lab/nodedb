@@ -57,8 +57,14 @@ pub fn read_value(buf: &[u8], offset: usize) -> Option<nodedb_types::Value> {
         0xa0..=0xbf | STR8 | STR16 | STR32 => {
             read_str(buf, offset).map(|s| nodedb_types::Value::String(s.to_string()))
         }
-        // Instants
-        FIXEXT8 => read_instant(buf, offset).map(|(kind, micros)| kind.from_micros(micros)),
+        // Instants and 8-byte scalar exts (duration): one type byte, then 8 payload bytes.
+        FIXEXT8 => read_instant(buf, offset)
+            .map(|(kind, micros)| kind.from_micros(micros))
+            .or_else(|| {
+                let ext_type = get(buf, offset + 1)? as i8;
+                let payload = buf.get(offset + 2..offset + 10)?;
+                nodedb_types::json_msgpack::scalar_from_ext(ext_type, payload)
+            }),
         // UUID and decimal: one type byte, then 16 payload bytes.
         FIXEXT16 => {
             let ext_type = get(buf, offset + 1)? as i8;
@@ -132,6 +138,10 @@ mod tests {
         assert_eq!(read_value(&bytes, 0), Some(uuid));
         let truncated = &bytes[..10];
         assert_eq!(read_value(truncated, 0), None);
+        let dur = Value::Duration(nodedb_types::NdbDuration::from_micros(5_400_000_000));
+        let bytes = nodedb_types::json_msgpack::value_to_typed_msgpack(&dur).expect("encode");
+        assert_eq!(read_value(&bytes, 0), Some(dur));
+        assert_eq!(read_value(&bytes[..9], 0), None);
     }
 
     #[test]

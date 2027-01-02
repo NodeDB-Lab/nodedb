@@ -152,6 +152,8 @@ fn hash_join(limit: usize) -> PhysicalPlan {
         right_rls_filters: Vec::new(),
         left_scan_filters: Vec::new(),
         right_scan_filters: Vec::new(),
+        left_rows: Default::default(),
+        right_rows: Default::default(),
     })
 }
 

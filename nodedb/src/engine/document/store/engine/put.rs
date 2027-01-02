@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use super::batch::DocumentEngine;
 use crate::engine::document::store::StorageKey;
-use crate::engine::document::store::extract::{extract_index_values_rmpv, json_to_msgpack};
+use crate::engine::document::store::extract::{extract_index_values, json_to_msgpack};
 use crate::engine::sparse::btree_versioned::{VersionedIndexEntry, VersionedPut};
 
 impl<'a> DocumentEngine<'a> {
@@ -102,8 +102,9 @@ impl<'a> DocumentEngine<'a> {
                 detail: format!("index decode of '{collection}' row: {e}"),
             }
         })?;
+        let value = crate::util::rmpv_value::rmpv_to_value(&value);
         for index_path in &config.index_paths {
-            for v in extract_index_values_rmpv(&value, &index_path.path, index_path.is_array) {
+            for v in extract_index_values(&value, &index_path.path, index_path.is_array) {
                 out.insert((index_path.path.clone(), v));
             }
         }

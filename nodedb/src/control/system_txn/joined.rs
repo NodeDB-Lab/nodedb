@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! A trigger body that joins its triggering statement's transaction.
+//! A trigger or procedure body that joins an open transaction.
 //!
 //! A BEFORE, INSTEAD OF or SYNC AFTER body runs inside the statement that
 //! fired it. Its writes stage into the statement's session, so the statement
@@ -12,7 +12,11 @@
 //! handler in the body, or the statement, sees the transaction as it was
 //! before the body ran.
 //!
-//! The body stages with source `Trigger`. The overlay tags the rows it stages
+//! A `CALL` inside a transaction block joins that block the same way: its
+//! writes commit and roll back with the block. They stage with source `User`,
+//! as the block's own writes do.
+//!
+//! A trigger body stages with source `Trigger`. The overlay tags the rows it stages
 //! (see the Data Plane's row tags), and the redo record lists them, so they
 //! fire no trigger when the statement commits.
 
@@ -31,16 +35,17 @@ use super::live::{OpenSystemTxn, TxnSession, savepoint_error};
 static BODY_SAVEPOINTS: AtomicU64 = AtomicU64::new(0);
 
 impl<'s> OpenSystemTxn<'s> {
-    /// Join the transaction `ctx` names: open a savepoint in it for one
-    /// trigger body. The body's writes stage under `Trigger`.
+    /// Join the transaction `ctx` names: open a savepoint in it for one body.
+    /// The body's writes stage under `event_source`.
     pub async fn join(
         state: &'s SharedState,
         identity: AuthenticatedIdentity,
         ctx: &'s DmlTxnCtx<'s>,
         tenant_id: TenantId,
+        event_source: EventSource,
     ) -> crate::Result<Self> {
         let savepoint = format!(
-            "__trigger_body_{}",
+            "__joined_body_{}",
             BODY_SAVEPOINTS.fetch_add(1, Ordering::Relaxed)
         );
         let txn = Self::on_session(
@@ -51,7 +56,7 @@ impl<'s> OpenSystemTxn<'s> {
                 tenant_id,
             },
             identity,
-            EventSource::Trigger,
+            event_source,
         );
         savepoint_ops::run_savepoint(
             ctx.sessions,
@@ -104,7 +109,7 @@ impl<'s> OpenSystemTxn<'s> {
         if let Err(error) = rewound {
             tracing::error!(
                 error = %savepoint_error(error),
-                "rewinding a failed trigger body's writes failed"
+                "rewinding a failed body's writes failed"
             );
         }
     }

@@ -49,6 +49,9 @@ pub(super) struct KvScanRead<'a> {
     /// The transaction whose staged writes the read folds in.
     pub overlay_txn: Option<TxnId>,
     pub extras: KeptExtras,
+    /// The read is one page of a client's cursor walk, and writes can run
+    /// between two pages. It can keep more than `keep` rows.
+    pub cursor_walk: bool,
     /// `QueryTuning::max_scan_result_bytes`. `0` disables the bound.
     pub budget_bytes: usize,
     pub deadline: &'a DeadlineCheck,
@@ -74,6 +77,8 @@ pub(super) struct KeptRows {
     /// The surrogate of each kept row version, in step with `rows`. `None`
     /// for a row bound to none. Empty unless the read asked for surrogates.
     pub surrogates: Vec<Option<Surrogate>>,
+    /// Engine cursor for the next page, empty when the scan reached the end.
+    pub next_cursor: Vec<u8>,
 }
 
 /// The filter and the bound every row offered to the read passes through.
@@ -170,6 +175,7 @@ impl CoreLoop {
             system_time,
             overlay_txn,
             extras,
+            cursor_walk,
             budget_bytes,
             deadline,
         } = read;
@@ -188,6 +194,7 @@ impl CoreLoop {
                 rows: Vec::new(),
                 keys: Vec::new(),
                 surrogates: Vec::new(),
+                next_cursor: Vec::new(),
             },
         };
         let coll_key = (
@@ -218,7 +225,7 @@ impl CoreLoop {
         // A `Current` scan reads the live rows, with index pushdown for one
         // equality conjunct. A past cut or an all-versions scan reads the
         // versions there. The sink checks every predicate on every row.
-        if system_time.is_temporal() {
+        let next_cursor = if system_time.is_temporal() {
             let all_versions = system_time.is_all_versions();
             self.kv_engine.scan_at_visit(
                 KvVersionedScan {
@@ -240,25 +247,30 @@ impl CoreLoop {
                         row.surrogate,
                     )
                 },
-            )?;
+            )?
         } else {
             let probe = eq_index_probe(filters);
-            self.kv_engine.scan_visit(
-                KvScanParams {
-                    database_id: did,
-                    tenant_id: tid,
-                    collection,
-                    cursor,
-                    count: keep,
-                    now_ms,
-                    match_pattern,
-                    filter_field: probe.as_ref().map(|(field, _)| *field),
-                    filter_value: probe.as_ref().map(|(_, key)| key.as_slice()),
-                    surrogate_ceiling,
-                },
-                |key, value, surrogate| offer_base(key, value, None, surrogate),
-            )?;
-        }
+            let params = KvScanParams {
+                database_id: did,
+                tenant_id: tid,
+                collection,
+                cursor,
+                count: keep,
+                now_ms,
+                match_pattern,
+                filter_field: probe.as_ref().map(|(field, _)| *field),
+                filter_value: probe.as_ref().map(|(_, key)| key.as_slice()),
+                surrogate_ceiling,
+            };
+            let mut offer =
+                |key: &[u8], value: &[u8], surrogate| offer_base(key, value, None, surrogate);
+            if cursor_walk {
+                self.kv_engine.scan_page_visit(params, offer)?
+            } else {
+                self.kv_engine.scan_visit(params, &mut offer)?
+            }
+        };
+        sink.out.next_cursor = next_cursor;
 
         // Staged puts for keys the base read never visited. A full sink
         // already holds the answer, and its seen set is partial.

@@ -23,7 +23,7 @@ use crate::types::{DatabaseId, TenantId};
 use nodedb_physical::physical_plan::{UpdateValue, ValidTimeBounds};
 use nodedb_types::{StorageKey, Value};
 
-use super::typed_post_image::{assign_typed, finish_post_image, retain_fields};
+use super::typed_post_image::{assign_typed, retain_fields};
 use super::update_from_join::ResolvedUpdateRow;
 
 /// Shared per-row context for [`CoreLoop::classify_update_from_join_row`],
@@ -195,21 +195,13 @@ impl CoreLoop {
                 doc_format::decode_document(&current_bytes)?,
             )
         };
-        let mut baseline = target_doc.clone();
 
         let source_doc = match source_map.probe(target_join_key(&post, target_join_col))? {
             Some(row) => &row.doc,
             None => return Ok(None),
         };
 
-        let mut merged = target_doc.clone();
-        if let (Some(merged_obj), Some(src_obj)) = (merged.as_object_mut(), source_doc.as_object())
-        {
-            for (k, v) in src_obj {
-                merged_obj.insert(format!("{source_alias}.{k}"), v.clone());
-            }
-        }
-        let merged_ndb: nodedb_types::Value = merged.clone().into();
+        let merged = super::merge_helpers::build_merged(&post, source_doc, source_alias);
         let identity = super::identity_guard::IdentitySnapshot::capture(
             strict_schema,
             declared_primary_key,
@@ -218,21 +210,21 @@ impl CoreLoop {
         );
 
         for (field, update_val) in updates {
-            let val: nodedb_types::Value =
-                match update_val {
-                    UpdateValue::Literal(bytes) => nodedb_types::value_from_msgpack(bytes)
-                        .map_err(|e| crate::Error::Serialization {
+            let val: nodedb_types::Value = match update_val {
+                UpdateValue::Literal(bytes) => {
+                    nodedb_types::value_from_msgpack(bytes).map_err(|e| {
+                        crate::Error::Serialization {
                             format: "msgpack".into(),
                             detail: format!(
                                 "literal assigned to \"{field}\" for document \"{key}\" \
                              of collection \"{target_collection}\" does not decode: {e}"
                             ),
-                        })?,
-                    UpdateValue::Expr(expr) => {
-                        expr.eval(&merged_ndb, crs).map_err(crate::Error::from)?
-                    }
-                };
-            assign_typed(&mut post, &mut target_doc, &mut baseline, field, val);
+                        }
+                    })?
+                }
+                UpdateValue::Expr(expr) => expr.eval(&merged, crs).map_err(crate::Error::from)?,
+            };
+            assign_typed(&mut post, &mut target_doc, field, val);
         }
 
         if strict_schema.is_none() {
@@ -246,54 +238,26 @@ impl CoreLoop {
 
         if let Some(config) = install {
             let assigned = super::write_body::assigned_names(updates);
-            crate::data::executor::strict_format::refuse_reserved_strict_field(
-                &config.storage_mode,
-                &config.name,
+            crate::data::executor::handlers::point::apply_put::materialize_native_write_body(
+                config,
+                &mut post,
                 crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
-                std::iter::empty(),
-            )?;
-            if !config.crdt_enabled && !config.type_guards.is_empty() {
-                crate::data::executor::enforcement::typeguard::enforce_type_guards(
-                    &config.type_guards,
-                    &mut target_doc,
-                    crate::data::executor::enforcement::typeguard::GuardScope::Assigned(&assigned),
-                    crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
-            }
-            if !config.enforcement.generated_columns.is_empty()
-                && super::generated::needs_recomputation(
-                    updates,
-                    &config.enforcement.generated_columns,
-                )
-            {
-                super::generated::evaluate_generated_columns(
-                    &mut target_doc,
-                    &config.enforcement.generated_columns,
-                    crs,
-                )
-                .map_err(crate::Error::DataPlane)?;
-            }
+                crs,
+            )
+            .map_err(crate::Error::DataPlane)?;
         }
 
-        super::super::strict_format::coerce_declared_doc(
-            &mut target_doc,
-            install.map_or(&[][..], |config| config.declared_columns.as_slice()),
-        )?;
-
-        finish_post_image(
-            &mut post,
-            &baseline,
-            &target_doc,
-            install.map_or(&[][..], |config| config.declared_columns.as_slice()),
-        )?;
+        let declared = install.map_or(&[][..], |config| config.declared_columns.as_slice());
+        if let Value::Object(fields) = &mut post {
+            super::super::strict_format::coerce_declared_row(fields, declared)?;
+        }
 
         let rewrite = match strict_schema {
             Some(_) => self.write_rewrite_schema(config_key, &current_bytes)?,
             None => None,
         };
         if let Some(schema) = rewrite {
-            retain_fields(&mut post, &mut target_doc, |field| {
+            retain_fields(&mut post, |field| {
                 rewrite_keeps_field(schema, field, assigns(updates, field))
             });
         }
@@ -325,7 +289,6 @@ impl CoreLoop {
             key,
             body: updated_bytes,
             old_body: current_bytes,
-            doc: target_doc,
         }))
     }
 }

@@ -16,7 +16,7 @@
 use nodedb_fts::posting::QueryMode;
 use nodedb_fts::{DocScore, TextQuery};
 use nodedb_physical::physical_plan::TextScoreSpec;
-use nodedb_types::{Surrogate, SurrogateBitmap};
+use nodedb_types::{Surrogate, SurrogateBitmap, Value};
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::response_codec::DocumentRow;
@@ -46,7 +46,7 @@ impl ScoreColumns<'_> {
         for column in &self.columns {
             let scores = column.scorer.score(surrogates)?;
             for (row, score) in rows.iter_mut().zip(scores) {
-                if let serde_json::Value::Object(map) = &mut row.data {
+                if let Value::Object(map) = &mut row.data {
                     map.insert(column.alias.to_string(), score_value(score));
                 }
             }
@@ -55,17 +55,14 @@ impl ScoreColumns<'_> {
     }
 }
 
-/// The JSON value of a score: its number, `0.0` for a held miss, `null` for
+/// The value of a score: its number, `0.0` for a held miss, `null` for
 /// a row the index does not hold.
-pub(in crate::data::executor) fn score_value(score: DocScore) -> serde_json::Value {
-    let number = match score {
-        DocScore::Match(value) => Some(value),
-        DocScore::Miss => Some(0.0),
-        DocScore::Absent => None,
-    };
-    number
-        .and_then(|value| serde_json::Number::from_f64(f64::from(value)))
-        .map_or(serde_json::Value::Null, serde_json::Value::Number)
+pub(in crate::data::executor) fn score_value(score: DocScore) -> Value {
+    match score {
+        DocScore::Match(value) if value.is_finite() => Value::Float(f64::from(value)),
+        DocScore::Miss => Value::Float(0.0),
+        DocScore::Match(_) | DocScore::Absent => Value::Null,
+    }
 }
 
 impl CoreLoop {

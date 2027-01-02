@@ -76,6 +76,16 @@ pub(super) fn datetime_functions() -> Vec<FunctionMeta> {
             arg_types::NO_ARGS,
         )
         .volatile(),
+        // `date - date`, as the planner lowers it.
+        m(
+            "pg_date_diff",
+            Scalar,
+            2,
+            2,
+            no_trigger(),
+            Some(ColumnType::Int64),
+            arg_types::PG_JSON_2_ARGS,
+        ),
         m(
             "current_time",
             Scalar,

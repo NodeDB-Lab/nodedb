@@ -83,3 +83,25 @@ fn only_an_internal_key_keeps_its_value() {
         Some(Value::String("stored".into()))
     );
 }
+
+/// Two relations, one inside the other, can have a column with one key. The
+/// outer one takes its own value.
+#[test]
+fn the_key_of_a_relation_column_takes_the_value_of_its_entry() {
+    let inner = Value::Object(
+        [
+            ("\u{0}r0:id".to_string(), Value::Integer(1)),
+            ("\u{0}r1:id".to_string(), Value::Integer(10)),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    assert_eq!(
+        computed(
+            inner,
+            "\u{0}r1:id",
+            nodedb_query::SqlExpr::Column("\u{0}r0:id".into())
+        ),
+        Some(Value::Integer(1))
+    );
+}

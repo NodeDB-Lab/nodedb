@@ -335,6 +335,12 @@ fn value_refusals_carry_their_postgres_sqlstate() {
             "42804",
             "Array",
         ),
+        (
+            Value::Array(vec![text("a")]),
+            ColumnType::Ulid,
+            "42804",
+            "Array",
+        ),
         (Value::Integer(1), ColumnType::Bytes, "42804", "Integer(1)"),
         (text("1.2.3"), ColumnType::Decimal(None), "22P02", "'1.2.3'"),
         (
@@ -443,6 +449,20 @@ fn bytes_round_trip_uses_unpadded_base64() {
 }
 
 #[test]
+fn timestamp_array_in_text_column_uses_pg_timestamp_syntax() {
+    let dt = nodedb_types::NdbDateTime::parse("2024-01-01T00:00:00Z").unwrap();
+    assert_eq!(
+        coerce_typed(
+            &Value::Array(vec![Value::NaiveDateTime(dt), Value::DateTime(dt)]),
+            &ColumnType::String,
+            "s",
+        )
+        .unwrap(),
+        Value::String(r#"{"2024-01-01 00:00:00","2024-01-01 00:00:00+00"}"#.into())
+    );
+}
+
+#[test]
 fn bytes_hex_prefix_is_parsed_strictly() {
     assert_eq!(
         coerce_typed(&Value::String("\\x6162".into()), &ColumnType::Bytes, "b").unwrap(),
@@ -477,4 +497,51 @@ fn sparse_vector_rejects_invalid_literals_and_wrong_types() {
     let err = coerce_typed(&Value::Integer(42), &ColumnType::SparseVector, "terms")
         .expect_err("integer must be rejected for SPARSEVECTOR");
     assert!(matches!(err, crate::Error::DatatypeMismatch { .. }));
+}
+
+#[test]
+fn uuid_canonicalizes_to_lowercase_and_refuses_invalid_values() {
+    let upper = "550E8400-E29B-41D4-A716-446655440000";
+    let lower = "550e8400-e29b-41d4-a716-446655440000";
+    assert_eq!(
+        coerce_typed(&Value::String(upper.into()), &ColumnType::Uuid, "u").unwrap(),
+        Value::Uuid(lower.into())
+    );
+    assert_eq!(
+        coerce_typed(&Value::Uuid(upper.into()), &ColumnType::Uuid, "u").unwrap(),
+        Value::Uuid(lower.into())
+    );
+    let bad = coerce_typed(&Value::String("not-a-uuid".into()), &ColumnType::Uuid, "u")
+        .expect_err("invalid uuid text must fail");
+    assert!(matches!(
+        bad,
+        crate::Error::InvalidTextRepresentation { .. }
+    ));
+    let wrong = coerce_typed(&Value::Integer(7), &ColumnType::Uuid, "u")
+        .expect_err("integer must be rejected for UUID");
+    assert!(matches!(wrong, crate::Error::DatatypeMismatch { .. }));
+}
+
+#[test]
+fn duration_parses_interval_text_and_refuses_invalid_text() {
+    let two_hours = nodedb_types::NdbDuration::from_hours(2).expect("2 hours");
+    assert_eq!(
+        coerce_typed(
+            &Value::String("02:00:00".into()),
+            &ColumnType::Duration,
+            "d",
+        )
+        .unwrap(),
+        Value::Duration(two_hours)
+    );
+    assert_eq!(
+        coerce_typed(&Value::String("2 hours".into()), &ColumnType::Duration, "d",).unwrap(),
+        Value::Duration(two_hours)
+    );
+    let bad = coerce_typed(&Value::String("soon".into()), &ColumnType::Duration, "d")
+        .expect_err("invalid duration text must fail");
+    assert!(matches!(
+        bad,
+        crate::Error::InvalidTextRepresentation { .. }
+    ));
 }

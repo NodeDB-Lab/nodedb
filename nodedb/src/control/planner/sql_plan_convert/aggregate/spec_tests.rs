@@ -68,12 +68,12 @@ fn alias_differing_only_in_case_keeps_user_alias() {
     let mut expr = agg("sum", column("o", "amount"));
     expr.alias = "SUM(X)".into();
     let spec = agg_expr_to_spec_over(&expr, InputFieldNames::Bare).expect("sum spec");
-    assert_eq!(spec.alias, "sum(amount)");
+    assert_eq!(spec.alias, "sum(o.amount)");
     assert_eq!(spec.user_alias.as_deref(), Some("SUM(X)"));
 
     let mut exact = agg("sum", column("o", "amount"));
     exact.alias = "SUM(AMOUNT)".into();
     let spec = agg_expr_to_spec_over(&exact, InputFieldNames::Bare).expect("sum spec");
-    assert_eq!(spec.alias, "sum(amount)");
+    assert_eq!(spec.alias, "sum(o.amount)");
     assert_eq!(spec.user_alias.as_deref(), Some("SUM(AMOUNT)"));
 }

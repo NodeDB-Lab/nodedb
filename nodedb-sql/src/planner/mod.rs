@@ -22,6 +22,7 @@ pub mod column_qualifiers;
 pub mod compare_type;
 pub mod computed_tail;
 pub mod const_fold;
+mod const_fold_ops;
 pub mod cp_projection;
 pub mod cte;
 pub mod declared_type_coerce;

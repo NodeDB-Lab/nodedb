@@ -303,6 +303,7 @@ fn scan_plan_for_stored(
             surrogate_ceiling: None,
             system_time,
             sync_envelopes: false,
+            include_cursor: false,
         }),
         CollectionType::Columnar(ColumnarProfile::Plain)
         | CollectionType::Columnar(ColumnarProfile::Spatial { .. }) => {

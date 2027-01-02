@@ -16,6 +16,7 @@ pub mod group_key;
 pub mod index;
 pub mod join_key;
 pub mod kv_body;
+mod kv_retype;
 pub mod kv_row;
 mod raw_body_column;
 pub mod reader;
@@ -35,6 +36,7 @@ pub use kv_body::{
     KvBodyError, KvBodyShape, RAW_BODY_FIELD, kv_body_shape, kv_body_to_row, kv_row_to_body_fields,
     row_to_kv_body,
 };
+pub use kv_retype::has_older_form;
 pub use kv_row::{
     KvRowShape, kv_row_msgpack, kv_row_msgpack_with_shape, kv_row_shape_from_schema, reshape_kv_row,
 };

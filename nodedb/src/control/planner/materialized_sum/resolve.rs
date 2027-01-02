@@ -11,7 +11,7 @@ use nodedb_physical::physical_plan::{
 use nodedb_physical::physical_task::PhysicalTask;
 use nodedb_types::Surrogate;
 
-use super::extract::join_value_from_body;
+use super::coerce::SourceCoercer;
 use super::resolve_target::ResolvedTargets;
 use super::settle::{
     SettleInput, co_resident_target_keys, omit_shipped, settle_cross_shard_images,
@@ -116,10 +116,19 @@ pub async fn resolve_materialized_sum_targets(
                 continue;
             };
 
+            let coercer = SourceCoercer::for_collection(state, tenant_id, database_id, collection)?;
             let mut resolved = match &carried {
                 Some((_, bodies)) => {
-                    resolve_bodies(state, &bindings, bodies, tenant_id, database_id, trace_id)
-                        .await?
+                    resolve_bodies(
+                        state,
+                        &bindings,
+                        bodies,
+                        &coercer,
+                        tenant_id,
+                        database_id,
+                        trace_id,
+                    )
+                    .await?
                 }
                 None => ResolvedTargets::new(),
             };
@@ -130,19 +139,19 @@ pub async fn resolve_materialized_sum_targets(
             if stored.is_empty() {
                 (resolved.into_vec(), Vec::new())
             } else {
+                let source = super::stored::SumSource {
+                    state,
+                    bindings: &bindings,
+                    coercer: &coercer,
+                    tenant_id,
+                    database_id,
+                    trace_id,
+                };
                 let mut images = Vec::with_capacity(stored.len());
                 for scope in &stored {
                     images.push(
-                        super::stored::extend_with_stored_row(
-                            state,
-                            &bindings,
-                            scope,
-                            &mut resolved,
-                            tenant_id,
-                            database_id,
-                            trace_id,
-                        )
-                        .await?,
+                        super::stored::extend_with_stored_row(&source, scope, &mut resolved)
+                            .await?,
                     );
                 }
                 let mut resolved = resolved.into_vec();
@@ -350,11 +359,18 @@ pub async fn resolve_sum_targets_for_bodies(
     else {
         return Ok(Vec::new());
     };
-    Ok(
-        resolve_bodies(state, &bindings, bodies, tenant_id, database_id, trace_id)
-            .await?
-            .into_vec(),
+    let coercer = SourceCoercer::for_collection(state, tenant_id, database_id, source_collection)?;
+    Ok(resolve_bodies(
+        state,
+        &bindings,
+        bodies,
+        &coercer,
+        tenant_id,
+        database_id,
+        trace_id,
     )
+    .await?
+    .into_vec())
 }
 
 /// Whether `source_collection` drives any materialized-sum binding.
@@ -442,27 +458,23 @@ async fn resolve_bodies(
     state: &SharedState,
     bindings: &Arc<Vec<MaterializedSumBinding>>,
     bodies: &[&[u8]],
+    coercer: &SourceCoercer,
     tenant_id: TenantId,
     database_id: DatabaseId,
     trace_id: TraceId,
 ) -> crate::Result<ResolvedTargets> {
+    let crs = crate::control::crs_context::crs_context_for(state);
+    let pairs = coercer.body_join_values(bindings, bodies, &crs)?;
     let mut resolved = ResolvedTargets::new();
-    for binding in bindings.iter() {
-        for body in bodies {
-            let Some(join_value) = join_value_from_body(body, &binding.join_column) else {
-                // The row does not carry this binding's join column, so it does
-                // not participate in the binding at all — nothing to resolve
-                // and nothing to add a delta to.
-                continue;
-            };
-            resolved
-                .resolve(&binding.target_collection, join_value, async |v| {
-                    lookup_join_value(state, binding, v, tenant_id, database_id, trace_id)
-                        .await
-                        .map(Some)
-                })
-                .await?;
-        }
+    for (idx, join_value) in pairs {
+        let binding = &bindings[idx];
+        resolved
+            .resolve(&binding.target_collection, join_value, async |v| {
+                lookup_join_value(state, binding, v, tenant_id, database_id, trace_id)
+                    .await
+                    .map(Some)
+            })
+            .await?;
     }
     Ok(resolved)
 }

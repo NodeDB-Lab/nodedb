@@ -58,19 +58,37 @@ pub(super) fn parse_expiry_key(composite: &[u8]) -> Option<(u64, u64, String, Ve
 // Field extraction from MessagePack values (for secondary index maintenance)
 // ---------------------------------------------------------------------------
 
-/// Decode a MessagePack-encoded KV value. `None` when it does not decode.
+/// Decode a MessagePack-encoded KV value as a typed `nodedb_types::Value`:
+/// a plain map (keeping decimal, instant, UUID, and duration exts), a native
+/// object, or a bare scalar. `None` when it does not decode.
+pub(super) fn decode_document_value(data: &[u8]) -> Option<nodedb_types::Value> {
+    match nodedb_types::object_msgpack::decode_object(data) {
+        Ok(row) => Some(row),
+        Err(_) => nodedb_types::value_from_msgpack(data).ok(),
+    }
+}
+
+/// Decode a MessagePack-encoded KV value to JSON (test helper).
+#[cfg(test)]
 pub(super) fn decode_document(data: &[u8]) -> Option<serde_json::Value> {
-    nodedb_types::json_from_msgpack(data).ok()
+    let plain = nodedb_types::json_from_msgpack(data).ok();
+    if plain.as_ref().is_some_and(serde_json::Value::is_object) {
+        return plain;
+    }
+    match nodedb_types::object_msgpack::decode_object(data) {
+        Ok(row) => Some(row.into()),
+        Err(_) => plain,
+    }
 }
 
 /// The top-level fields of a MessagePack-encoded KV value, each with the
 /// key a secondary index files it under ([`kv_index_key`]). Empty when the
-/// value is not a map.
+/// value is not an object. A plain map and a native object both are one.
 ///
 /// The fields are read as `nodedb_types::Value`, the form a WHERE predicate
 /// compares, so a datetime keeps its instant.
 pub(super) fn extract_all_field_values_from_msgpack(data: &[u8]) -> Vec<(String, Vec<u8>)> {
-    match nodedb_types::value_from_msgpack(data) {
+    match nodedb_types::object_msgpack::decode_object(data) {
         Ok(nodedb_types::Value::Object(map)) => map
             .iter()
             .map(|(field, value)| (field.clone(), kv_index_key(value)))
@@ -82,7 +100,7 @@ pub(super) fn extract_all_field_values_from_msgpack(data: &[u8]) -> Vec<(String,
 /// One field's index key in a MessagePack-encoded KV value. Empty when the
 /// value is not a map or lacks the field.
 pub(super) fn extract_field_values_from_msgpack(data: &[u8], field: &str) -> Vec<Vec<u8>> {
-    match nodedb_types::value_from_msgpack(data) {
+    match nodedb_types::object_msgpack::decode_object(data) {
         Ok(nodedb_types::Value::Object(map)) => {
             map.get(field).map(kv_index_key).into_iter().collect()
         }

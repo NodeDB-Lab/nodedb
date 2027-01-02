@@ -164,6 +164,8 @@ pub(super) enum Unnamed {
     Destination,
     Edge,
     EdgeId,
+    Direction,
+    Collection,
 }
 
 impl Unnamed {
@@ -173,6 +175,8 @@ impl Unnamed {
             Unnamed::Destination => "dst",
             Unnamed::Edge => "edge",
             Unnamed::EdgeId => "eid",
+            Unnamed::Direction => "dir",
+            Unnamed::Collection => "coll",
         }
     }
 }

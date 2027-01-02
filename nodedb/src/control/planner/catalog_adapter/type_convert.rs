@@ -304,7 +304,7 @@ fn convert_column_type(ct: &nodedb_types::columnar::ColumnType) -> SqlDataType {
         ColumnType::Decimal(typmod) => SqlDataType::Decimal(*typmod),
         ColumnType::Uuid => SqlDataType::Uuid,
         ColumnType::Ulid | ColumnType::Regex | ColumnType::SparseVector => SqlDataType::String,
-        ColumnType::Duration => SqlDataType::Int64,
+        ColumnType::Duration => SqlDataType::Duration,
         ColumnType::Vector(dim) => SqlDataType::Vector(*dim as usize),
         // ColumnType is #[non_exhaustive]; unknown types surface as Bytes
         // until the planner learns about them.
@@ -351,11 +351,10 @@ fn declared_column_type_to_sql(declared: nodedb_types::columnar::ColumnType) -> 
         // Bitemporal system time is engine-assigned and renders as text.
         ColumnType::SystemTimestamp => SqlDataType::String,
         // Stored as the client's own text: WKT geometry, JSON text, a vector
-        // or duration literal, and the collection literals.
+        // literal, and the collection literals.
         ColumnType::Geometry
         | ColumnType::Json
         | ColumnType::Vector(_)
-        | ColumnType::Duration
         | ColumnType::Array
         | ColumnType::Set
         | ColumnType::Range

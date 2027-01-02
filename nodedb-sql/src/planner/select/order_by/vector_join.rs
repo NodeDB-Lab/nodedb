@@ -8,6 +8,7 @@
 //! the trigger detector to recognise the fusion-eligible join shape and
 //! preserve pushable collection filters.
 
+use crate::planner::join::array_arm::array_read;
 use crate::temporal::TemporalScope;
 use crate::types::{ArraySlicePlan, Filter, FilterExpr, JoinType, SqlExpr, SqlPlan};
 
@@ -42,7 +43,7 @@ pub(super) fn extract_vector_join_target(plan: &SqlPlan) -> Option<VectorJoinTar
         return None;
     };
 
-    let (collection, alias, scan_filters, slice) = match (left.as_ref(), right.as_ref()) {
+    let (collection, alias, scan_filters, slice) = match (array_read(left), array_read(right)) {
         (
             SqlPlan::Scan {
                 collection,

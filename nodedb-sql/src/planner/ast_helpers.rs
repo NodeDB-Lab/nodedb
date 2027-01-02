@@ -189,7 +189,7 @@ fn reject_qualifier(qualifier: &str, valid_qualifiers: &[&str]) -> Result<()> {
 /// Strip every qualifier in `qualifiers` from column refs in `expr`. Each pass
 /// is a no-op when its qualifier is absent, so passing both a table's name and
 /// its alias collapses `t.col` / `alias.col` to a bare `col`.
-fn strip_table_qualifiers(expr: &ast::Expr, qualifiers: &[&str]) -> ast::Expr {
+pub(crate) fn strip_table_qualifiers(expr: &ast::Expr, qualifiers: &[&str]) -> ast::Expr {
     qualifiers
         .iter()
         .fold(expr.clone(), |acc, q| strip_table_qualifier(&acc, q))

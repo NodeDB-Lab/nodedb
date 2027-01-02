@@ -11,6 +11,7 @@ use nodedb_types::{DatabaseId, QualifiedCollection};
 use super::super::codec::RespValue;
 use super::super::command::RespCommand;
 use super::super::handler::{dispatch_kv, dispatch_kv_write};
+use super::super::key_normalize::normalize_resp_keys;
 use super::super::payload::payload_json;
 use super::super::redaction::resp_redaction;
 use super::super::session::RespSession;
@@ -32,9 +33,14 @@ pub(in crate::control::server::resp) async fn handle_mget(
         Err(e) => return RespValue::from_error(&e),
     };
 
+    let keys = match normalize_resp_keys(state, session, &cmd.args) {
+        Ok(keys) => keys,
+        Err(e) => return RespValue::from_error(&e),
+    };
+
     let plan = PhysicalPlan::Kv(KvOp::BatchGet {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
-        keys: cmd.args.clone(),
+        keys,
         rls_filters: Vec::new(),
         system_time: nodedb_types::SystemTimeScope::Current,
     });
@@ -91,10 +97,15 @@ pub(in crate::control::server::resp) async fn handle_mset(
         return RespValue::err("ERR wrong number of arguments for 'mset' command");
     }
 
-    let entries: Vec<(Vec<u8>, Vec<u8>)> = cmd
-        .args
-        .chunks(2)
-        .map(|pair| (pair[0].clone(), pair[1].clone()))
+    let raw_keys: Vec<Vec<u8>> = cmd.args.chunks(2).map(|pair| pair[0].clone()).collect();
+    let norm_keys = match normalize_resp_keys(state, session, &raw_keys) {
+        Ok(keys) => keys,
+        Err(e) => return RespValue::from_error(&e),
+    };
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = norm_keys
+        .into_iter()
+        .zip(cmd.args.chunks(2))
+        .map(|(key, pair)| (key, pair[1].clone()))
         .collect();
 
     // Every entry's stable cross-engine surrogate, resolved in one batch the

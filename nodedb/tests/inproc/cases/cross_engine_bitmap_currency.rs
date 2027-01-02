@@ -534,6 +534,8 @@ fn document_scan_bitmap_filters_columnar_aggregate() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
     // The join result has prefixed keys: "catalog.id", "metrics.id", etc.

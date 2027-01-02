@@ -131,3 +131,34 @@ fn substitute_spaced_qualified_field_reference() {
     let result = bindings.substitute("VALUES (NEW . id | | '_log', NEW . id)");
     assert_eq!(result, "VALUES ('as1' | | '_log', 'as1')");
 }
+
+#[test]
+fn substitute_keeps_decimal_timestamp_and_uuid_types() {
+    let ts = nodedb_types::NdbDateTime::parse("2024-01-01 02:00:00").expect("valid timestamp");
+    let dec: rust_decimal::Decimal = "123456789012345678.95".parse().expect("valid decimal");
+    let whole_dec: rust_decimal::Decimal = "5".parse().expect("whole decimal");
+    let uuid = "550e8400-e29b-41d4-a716-446655440000".to_string();
+
+    let new_row = HashMap::from([
+        ("d".to_string(), Value::Decimal(dec)),
+        ("w".to_string(), Value::Decimal(whole_dec)),
+        ("ts".to_string(), Value::NaiveDateTime(ts)),
+        ("u".to_string(), Value::Uuid(uuid.clone())),
+    ]);
+    let old_row = HashMap::from([
+        ("d".to_string(), Value::Decimal(dec)),
+        ("ts".to_string(), Value::NaiveDateTime(ts)),
+    ]);
+    let bindings = RowBindings::after_update("s_t", old_row, new_row);
+    let sql = "SELECT NEW.d + 0.05, NEW.w, NEW.ts + INTERVAL '2 hours', OLD.ts, NEW.u";
+    let result = bindings.substitute(sql);
+    assert_eq!(
+        result,
+        format!(
+            "SELECT 123456789012345678.95 + 0.05, NUMERIC '5', \
+             TIMESTAMP '{}' + INTERVAL '2 hours', TIMESTAMP '{}', UUID '{uuid}'",
+            ts.to_iso8601(),
+            ts.to_iso8601()
+        )
+    );
+}

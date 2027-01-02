@@ -42,11 +42,18 @@ fn strip_field_qualifier(field: &str) -> (&str, &str) {
     (stripped, bare)
 }
 
-/// A non-zero cursor is the base64 of the last key. Other text is refused, so
-/// a damaged cursor never restarts the scan from the first key.
+/// Decode a RESP `SCAN` cursor. `"0"` starts from the beginning; a positive
+/// decimal integer names the engine's slot or index cursor; valid base64
+/// remains accepted for legacy opaque cursors. Other text is refused.
 fn decode_cursor(cursor: &str) -> Result<Vec<u8>, RespValue> {
     if cursor == "0" {
         return Ok(Vec::new());
+    }
+    if !cursor.is_empty() && cursor.bytes().all(|b| b.is_ascii_digit()) {
+        let pos = cursor
+            .parse::<u64>()
+            .map_err(|_| RespValue::err("ERR invalid cursor"))?;
+        return Ok(pos.to_be_bytes().to_vec());
     }
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, cursor)
         .map_err(|_| RespValue::err("ERR invalid cursor"))
@@ -131,7 +138,7 @@ fn parse_scan_options(
                     return Err(RespValue::err("ERR syntax error"));
                 }
                 match cmd.arg_i64(i + 1) {
-                    Some(n) if n >= 0 => count = n as usize,
+                    Some(n) if n > 0 => count = n as usize,
                     _ => {
                         return Err(RespValue::err(
                             "ERR value is not an integer or out of range",
@@ -256,13 +263,19 @@ pub(super) async fn handle_scan(
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: true,
     });
 
     match dispatch_kv(state, session, plan).await {
         Ok(resp) if resp.status == Status::Ok => {
-            match redacted_scan_keys(&resp.payload, redaction.as_ref(), &state.redaction, &pk_col) {
-                Some(keys) => RespValue::array(vec![
-                    RespValue::bulk_str("0"),
+            match super::payload::redacted_scan_page(
+                &resp.payload,
+                redaction.as_ref(),
+                &state.redaction,
+                &pk_col,
+            ) {
+                Some((next_cursor, keys)) => RespValue::array(vec![
+                    RespValue::bulk_str(&next_cursor),
                     RespValue::array(keys.into_iter().map(RespValue::bulk).collect()),
                 ]),
                 None => {
@@ -317,7 +330,7 @@ pub(super) async fn handle_keys(
     let plan = PhysicalPlan::Kv(KvOp::Scan {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, &session.collection),
         cursor: Vec::new(),
-        count: 100_000,
+        count: usize::MAX,
         filters: Vec::new(),
         rls_filters: Vec::new(),
         projection: Vec::new(),
@@ -327,6 +340,7 @@ pub(super) async fn handle_keys(
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: false,
     });
 
     match dispatch_kv(state, session, plan).await {

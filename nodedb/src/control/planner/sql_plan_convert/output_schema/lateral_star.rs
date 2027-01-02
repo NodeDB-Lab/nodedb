@@ -17,7 +17,7 @@ use crate::control::server::response_shape::types::DdlColType;
 
 use super::columns::{StarSide, storage_columns_for};
 use super::cte_types::CatalogRef;
-use super::star_sides::{collect_star_sides, stored_side};
+use super::star_sides::{open_side, push_outer_sides, relation_side, stored_side};
 
 /// What a LATERAL join's inner side reads: a stored collection, through the
 /// inner SELECT list.
@@ -58,8 +58,58 @@ impl<'a> LateralInner<'a> {
     }
 }
 
-/// The sides of a LATERAL join, outer first, or `None` when a side is not a
-/// stored relation the catalog closes. A catalog lookup error is returned.
+/// The two sides of a LATERAL join's rows.
+pub(super) struct LateralRows<'a> {
+    pub outer: &'a SqlPlan,
+    pub outer_alias: Option<&'a str>,
+    pub inner: Option<LateralInner<'a>>,
+    pub lateral_alias: &'a str,
+}
+
+/// Push the outer side, then the inner side, of a LATERAL join's rows.
+///
+/// A read of one relation as the outer side writes its keys under the
+/// outer alias, else the collection name. Any other outer plan writes the
+/// keys its own rows carry. The inner side writes its keys under the
+/// lateral alias. Open sides remain open while closed sides keep their
+/// declared column order.
+pub(super) fn push_lateral_sides(
+    lateral: LateralRows<'_>,
+    catalog: &dyn SqlCatalog,
+    database_id: nodedb_types::DatabaseId,
+    out: &mut Vec<StarSide>,
+) -> Result<bool, SqlError> {
+    let LateralRows {
+        outer,
+        outer_alias,
+        inner,
+        lateral_alias,
+    } = lateral;
+    if let Some(collection) = super::super::lateral::collection_name_from_plan(outer) {
+        let alias = outer_alias.unwrap_or(collection.as_str());
+        out.push(relation_side(
+            catalog,
+            database_id,
+            &collection,
+            Some(alias),
+        )?);
+    } else if !push_outer_sides(outer, catalog, database_id, out)? {
+        return Ok(false);
+    }
+    let Some(inner) = inner else {
+        return Ok(false);
+    };
+    let side = match projected_side(&inner, lateral_alias, catalog, database_id)? {
+        Some(side) => side,
+        None => open_side(catalog, database_id, inner.collection, Some(lateral_alias))?,
+    };
+    out.push(side);
+    Ok(true)
+}
+
+/// The sides of a LATERAL join, outer first, or `None` when a side reads no
+/// identifiable relation. Open sides stay open while closed sides keep their
+/// declared column order. A catalog lookup error is returned.
 pub(super) fn lateral_star_sides<C: SqlCatalog + ?Sized>(
     outer: &SqlPlan,
     outer_alias: Option<&str>,
@@ -70,27 +120,13 @@ pub(super) fn lateral_star_sides<C: SqlCatalog + ?Sized>(
 ) -> Result<Option<Vec<StarSide>>, SqlError> {
     let stored = CatalogRef(catalog);
     let mut sides = Vec::new();
-    if let SqlPlan::Join { .. } = outer {
-        if !collect_star_sides(outer, &stored, database_id, &mut sides)? {
-            return Ok(None);
-        }
-    } else if let Some(collection) = super::super::lateral::collection_name_from_plan(outer) {
-        let alias = outer_alias.unwrap_or(collection.as_str());
-        match stored_side(&stored, database_id, &collection, Some(alias))? {
-            Some(side) => sides.push(side),
-            None => return Ok(None),
-        }
-    } else {
-        return Ok(None);
-    }
-    let Some(inner) = inner else {
-        return Ok(None);
+    let lateral = LateralRows {
+        outer,
+        outer_alias,
+        inner,
+        lateral_alias,
     };
-    match projected_side(&inner, lateral_alias, &stored, database_id)? {
-        Some(side) => sides.push(side),
-        None => return Ok(None),
-    }
-    Ok(Some(sides))
+    Ok(push_lateral_sides(lateral, &stored, database_id, &mut sides)?.then_some(sides))
 }
 
 /// The side a stored read exposes through its SELECT list, its keys read

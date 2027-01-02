@@ -4,7 +4,7 @@
 
 use nodedb_sql::types::{
     AggregateExpr, DocumentIndexLookupPlan, Filter, LateralLoopPlan, LateralTopKPlan, Projection,
-    SortKey, SqlExpr, SqlPlan, TimeseriesScanPlan, WindowSpec,
+    RangeScanPlan, SortKey, SqlExpr, SqlPlan, TimeseriesScanPlan, WindowSpec,
 };
 
 use super::rekey::{RowKeys, rekey_projection};
@@ -73,6 +73,18 @@ impl<'a> Sites<'a> {
                 rekeys: true,
                 ..Self::default()
             },
+            SqlPlan::RangeScan(RangeScanPlan {
+                filters,
+                projection,
+                sort_keys,
+                ..
+            }) => Self {
+                projection: Some(projection),
+                filters: vec![filters],
+                sort_keys: Some(sort_keys),
+                rekeys: true,
+                ..Self::default()
+            },
             SqlPlan::PointGet { projection, .. } => Self {
                 projection: Some(projection),
                 rekeys: true,
@@ -135,8 +147,7 @@ impl<'a> Sites<'a> {
             }
             // Every other node names no input column a star beside a
             // computed entry writes.
-            SqlPlan::RangeScan(_)
-            | SqlPlan::SpatialScan { .. }
+            SqlPlan::SpatialScan { .. }
             | SqlPlan::VectorSearch { .. }
             | SqlPlan::MultiVectorSearch { .. }
             | SqlPlan::SparseSearch { .. }

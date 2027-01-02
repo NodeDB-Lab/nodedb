@@ -106,14 +106,14 @@ pub(crate) fn distinct_on_keys(
         .iter()
         .map(|expr| convert_expr(expr, &ColumnScope::Relations(&key_scope)))
         .collect::<Result<Vec<_>>>()?;
-    let partition_by = output_alias_exprs(partition_by, projection, window_functions)?;
+    let partition_by = output_alias_exprs(partition_by, projection, window_functions, scope)?;
     let order_by = match order_by.map(|o| &o.kind) {
         Some(ast::OrderByKind::Expressions(exprs)) => {
             crate::planner::sort::convert_sort_keys(exprs, &key_scope)?
         }
         Some(ast::OrderByKind::All(_)) | None => Vec::new(),
     };
-    let order_by = sort_by_computed_expressions(order_by, projection, window_functions)?;
+    let order_by = sort_by_computed_expressions(order_by, projection, window_functions, scope)?;
     Ok((partition_by, order_by))
 }
 
@@ -124,6 +124,7 @@ fn output_alias_exprs(
     exprs: Vec<SqlExpr>,
     projection: &[Projection],
     window_functions: &[WindowSpec],
+    scope: &TableScope,
 ) -> Result<Vec<SqlExpr>> {
     let keys = exprs
         .into_iter()
@@ -134,7 +135,7 @@ fn output_alias_exprs(
         })
         .collect();
     Ok(
-        sort_by_computed_expressions(keys, projection, window_functions)?
+        sort_by_computed_expressions(keys, projection, window_functions, scope)?
             .into_iter()
             .map(|key| key.expr)
             .collect(),

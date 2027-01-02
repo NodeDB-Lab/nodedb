@@ -13,17 +13,20 @@ use crate::types::{DatabaseId, TenantId};
 pub(in crate::data::executor) struct OwnedKvRowShape {
     pub declared_pk: Option<String>,
     pub single_value_col: Option<String>,
+    /// The declared columns whose stored form can differ from their type.
+    pub columns: Vec<nodedb_types::columnar::ColumnDef>,
 }
 
 impl OwnedKvRowShape {
     pub(in crate::data::executor) fn is_default(&self) -> bool {
-        self.declared_pk.is_none() && self.single_value_col.is_none()
+        self.declared_pk.is_none() && self.single_value_col.is_none() && self.columns.is_empty()
     }
 
     pub(in crate::data::executor) fn as_shape(&self) -> msgpack_scan::KvRowShape<'_> {
         msgpack_scan::KvRowShape {
             declared_pk: self.declared_pk.as_deref(),
             single_value_col: self.single_value_col.as_deref(),
+            columns: &self.columns,
         }
     }
 }
@@ -63,6 +66,12 @@ impl CoreLoop {
                 OwnedKvRowShape {
                     declared_pk: shape.declared_pk.map(str::to_owned),
                     single_value_col: shape.single_value_col.map(str::to_owned),
+                    columns: schema
+                        .columns
+                        .iter()
+                        .filter(|c| msgpack_scan::has_older_form(&c.column_type))
+                        .cloned()
+                        .collect(),
                 }
             }
             StorageMode::Schemaless => OwnedKvRowShape {
@@ -72,6 +81,7 @@ impl CoreLoop {
                     .filter(|pk| *pk != "key")
                     .map(str::to_owned),
                 single_value_col: None,
+                columns: Vec::new(),
             },
         }
     }

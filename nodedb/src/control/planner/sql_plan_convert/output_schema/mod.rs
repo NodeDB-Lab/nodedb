@@ -9,9 +9,11 @@ mod lateral_star;
 pub mod returning;
 pub mod set_op_columns;
 mod star_sides;
+mod star_sides_cte;
 
 pub use build::build_output_schema;
 pub use returning::build_returning_schema;
 pub use set_op_columns::{
-    NoCollectionCatalog, check_set_op_arity, set_op_branch_columns, set_op_branch_computed,
+    NoCollectionCatalog, SetOpBranch, check_join_sides, check_set_op_arity, check_set_op_names,
+    set_op_branch,
 };

@@ -118,7 +118,7 @@ impl StatementExecutor<'_> {
     ) -> crate::Result<()> {
         if !effects.remote.is_empty() {
             return Err(crate::Error::Internal {
-                detail: "a trigger body joined to its statement held a cross-node write".into(),
+                detail: "a body joined to an open transaction held a cross-node write".into(),
             });
         }
         let publishes = self.redo_publishes(effects.publishes);

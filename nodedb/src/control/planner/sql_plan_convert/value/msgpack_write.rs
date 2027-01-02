@@ -155,10 +155,10 @@ pub(crate) fn write_msgpack_value_with(
                 })?;
             buf.extend_from_slice(&ext);
         }
-        // A plain map has no duration kind: its text. A row that must keep
-        // the duration typed is written as a native object, see
-        // `document_body`.
-        SqlValue::Duration(d) => write_msgpack_str(buf, &d.to_string()),
+        // A plain map has no duration kind: its PostgreSQL interval text. A
+        // row that must keep the duration typed is written as a native object,
+        // see `document_body`.
+        SqlValue::Duration(d) => write_msgpack_str(buf, &d.to_pg_interval()),
     }
     Ok(())
 }

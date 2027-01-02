@@ -7,18 +7,18 @@ use std::ops::ControlFlow;
 use tracing::debug;
 
 use nodedb_physical::physical_plan::{ScoreScanBound, TextScoreSpec};
-use nodedb_types::{StorageKey, Surrogate};
+use nodedb_types::{StorageKey, Surrogate, Value};
 
 use crate::bridge::envelope::{ErrorCode, Response};
 
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
-use crate::data::executor::handlers::document::read::decode::decode_scanned_row;
-use crate::data::executor::handlers::text_rows::{TextRowGate, combine_eligible, text_row_image};
+use crate::data::executor::handlers::text_rows::{TextRowGate, combine_eligible};
 use crate::data::executor::handlers::text_score_sink::ScoreScanSink;
 use crate::data::executor::handlers::text_search::HydrateTextHitsParams;
 use crate::data::executor::handlers::transaction::overlay::{Staged, staged_phrase_hits};
 use crate::data::executor::response_codec::DocumentRow;
+use crate::data::executor::row_shape::sparse_row_to_native_value;
 use crate::data::executor::sparse_body_format::SparseBodyFormatRef;
 use crate::data::executor::task::ExecutionTask;
 use crate::types::TenantId;
@@ -247,13 +247,15 @@ impl CoreLoop {
             {
                 return Ok(ControlFlow::Continue(()));
             }
-            let mut image = text_row_image(key, bytes, format, &identity_column)?;
-            if let Some(ref field) = vector_field {
+            let mut value = sparse_row_to_native_value(key, bytes, format, &identity_column)?;
+            if let (Some(field), Value::Object(map)) = (&vector_field, &mut value) {
                 let vector =
                     self.current_primary_vector(txn_id, &coll_key, field, key.surrogate(), cut.at)?;
-                image = super::vector_row_column::with_vector_column(&image, field, &vector)?;
+                map.insert(
+                    field.clone(),
+                    super::vector_row_column::vector_value(&vector),
+                );
             }
-            let value = decode_scanned_row(bytes, Some(image.as_slice()), format)?;
             sink.push(
                 key.surrogate(),
                 DocumentRow {

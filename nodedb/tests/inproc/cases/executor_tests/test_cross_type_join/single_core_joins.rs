@@ -104,6 +104,8 @@ fn single_core_cross_type_hash_join() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 
@@ -220,6 +222,8 @@ fn single_core_left_join_with_nulls() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 
@@ -325,6 +329,8 @@ fn single_core_self_join_respects_aliases_in_filter_and_projection() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 
@@ -404,6 +410,8 @@ fn single_core_self_join_star_keeps_both_sides() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 
@@ -527,6 +535,8 @@ fn schemaless_self_join_matches_on_canonicalized_object_fields() {
             right_rls_filters: Vec::new(),
             left_scan_filters: Vec::new(),
             right_scan_filters: Vec::new(),
+            left_rows: Default::default(),
+            right_rows: Default::default(),
         }),
     );
 

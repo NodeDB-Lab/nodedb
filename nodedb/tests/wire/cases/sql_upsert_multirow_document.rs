@@ -187,3 +187,60 @@ async fn insert_and_upsert_preserve_quoted_special_collection_names() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_existing_key_in_on_conflict_do_update_merges_without_error() {
+    let server = TestServer::start().await;
+    for engine in ["document_strict", "document_schemaless"] {
+        let t = format!("dup_upsert_{engine}");
+        server
+            .exec(&format!(
+                "CREATE COLLECTION {t} (id INT PRIMARY KEY, a INT, tag TEXT) WITH (engine='{engine}')"
+            ))
+            .await
+            .expect("create");
+        server
+            .exec(&format!(
+                "INSERT INTO {t} (id, a, tag) VALUES (1, 10, 'keep')"
+            ))
+            .await
+            .expect("seed");
+
+        server
+            .exec(&format!(
+                "INSERT INTO {t} (id, a) VALUES (1, 1), (1, 2), (2, 1), (2, 2), (2, 3) \
+                 ON CONFLICT (id) DO UPDATE SET a = {t}.a + 1"
+            ))
+            .await
+            .expect("multi-row on conflict over existing and triple key");
+
+        assert_eq!(
+            server
+                .query_text_joined(&format!("SELECT id, a, tag FROM {t} ORDER BY id"))
+                .await
+                .expect("select"),
+            vec!["1\t12\tkeep".to_string(), "2\t3\t".to_string()],
+            "engine {engine}"
+        );
+    }
+
+    server
+        .exec("CREATE COLLECTION dup_upsert_plain_sl")
+        .await
+        .expect("create schemaless");
+    server
+        .exec("INSERT INTO dup_upsert_plain_sl (id, a, tag) VALUES ('k', 1, 'keep')")
+        .await
+        .expect("seed schemaless");
+    server
+        .exec("UPSERT INTO dup_upsert_plain_sl (id, a) VALUES ('k', 2), ('k', 3)")
+        .await
+        .expect("repeated plain upsert");
+    assert_eq!(
+        server
+            .query_text_joined("SELECT id, a, tag FROM dup_upsert_plain_sl WHERE id = 'k'")
+            .await
+            .expect("select schemaless"),
+        vec!["k\t3\tkeep".to_string()]
+    );
+}

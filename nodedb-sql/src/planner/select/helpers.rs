@@ -91,6 +91,20 @@ pub(crate) fn unaliased_item_name(expr: &ast::Expr) -> String {
     out
 }
 
+/// Refuse `* AS x`. A star lists several columns, and one name fits none of
+/// them, as PostgreSQL's grammar has it.
+fn refuse_star_alias(options: &ast::WildcardAdditionalOptions) -> Result<()> {
+    match &options.opt_alias {
+        None => Ok(()),
+        Some(alias) => Err(SqlError::Parse {
+            detail: format!(
+                "`*` takes no alias, and the query names it \"{alias}\". Name one column: \
+                 `SELECT column AS {alias}`"
+            ),
+        }),
+    }
+}
+
 /// Convert SELECT projection items.
 ///
 /// An item over a relation that calls a sequence accessor becomes
@@ -157,10 +171,12 @@ pub fn convert_projection(
                     ),
                 });
             }
-            ast::SelectItem::Wildcard(_) => {
+            ast::SelectItem::Wildcard(options) => {
+                refuse_star_alias(options)?;
                 result.push(Projection::Star);
             }
-            ast::SelectItem::QualifiedWildcard(kind, _) => {
+            ast::SelectItem::QualifiedWildcard(kind, options) => {
+                refuse_star_alias(options)?;
                 let table_name = match kind {
                     ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
                         crate::parser::normalize::normalize_object_name_checked(name)?

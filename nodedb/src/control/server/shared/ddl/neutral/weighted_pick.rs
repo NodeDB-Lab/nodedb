@@ -344,6 +344,7 @@ async fn scan_all_entries(
         surrogate_ceiling: None,
         system_time: nodedb_types::SystemTimeScope::Current,
         sync_envelopes: false,
+        include_cursor: false,
     });
     gate.inject_rls(&mut plan)?;
     gate.inject_permission_tree(&mut plan).await?;

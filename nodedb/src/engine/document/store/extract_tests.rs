@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::sparse::btree_versioned::encode_text;
 
 #[test]
 fn msgpack_is_compact() {
@@ -49,8 +50,15 @@ fn json_msgpack_roundtrip_preserves_types() {
 #[test]
 fn binary_values_extract_and_render_as_unpadded_base64() {
     let raw = rmpv::Value::Binary(vec![1, 2]);
-    assert_eq!(rmpv_scalar_to_string(&raw).as_deref(), Some("s:AQI"));
+    assert_eq!(
+        encode_index_value(&Value::Bytes(vec![1, 2])),
+        Some(encode_text("AQI"))
+    );
     assert_eq!(rmpv_to_json(&raw), serde_json::json!("AQI"));
     let full = rmpv::Value::Binary(vec![1, 2, 255]);
-    assert_eq!(rmpv_scalar_to_string(&full).as_deref(), Some("s:AQL/"));
+    assert_eq!(rmpv_to_json(&full), serde_json::json!("AQL/"));
+    assert_eq!(
+        encode_index_value(&Value::Bytes(vec![1, 2, 255])),
+        Some(encode_text("AQL/"))
+    );
 }

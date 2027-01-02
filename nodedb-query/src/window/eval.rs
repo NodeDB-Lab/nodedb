@@ -3,7 +3,7 @@
 //! Top-level dispatch for window-function evaluation.
 
 use super::aggregate::apply_aggregate_window;
-use super::arg::parse_nth_position;
+use super::arg::{ntile_count, parse_nth_position};
 use super::helpers::build_partitions;
 use super::offset::{apply_lag, apply_lead};
 use super::ranking::{
@@ -39,6 +39,8 @@ pub fn evaluate_window_functions(
     for spec in specs {
         if spec.func_name == "nth_value" {
             parse_nth_position(spec)?;
+        } else if spec.func_name == "ntile" {
+            ntile_count(spec)?;
         }
         let partitions = build_partitions(rows, &spec.partition_by, &spec.order_by, crs)?;
 

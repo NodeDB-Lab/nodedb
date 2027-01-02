@@ -45,6 +45,9 @@ pub(crate) async fn handle_graph_match(
     let mut plan =
         match super::plan_builder::build_plan(ctx, OpCode::GraphMatch, fields, &collection).await {
             Ok(plan) => plan,
+            Err(error @ crate::Error::FeatureNotSupported { .. }) => {
+                return error_to_native_with_sqlstate(seq, "0A000", &error);
+            }
             Err(error) => return error_to_native_with_sqlstate(seq, "42601", &error),
         };
     let vshard_id = ctx.task_vshard(&plan, fields.document_id.as_deref(), &collection);

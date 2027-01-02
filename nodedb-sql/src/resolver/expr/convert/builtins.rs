@@ -3,7 +3,7 @@
 //! Built-in SQL constructs that parse to dedicated AST nodes and lower
 //! to ordinary function calls.
 
-use sqlparser::ast::{Expr, TrimWhereField};
+use sqlparser::ast::{self, Expr, TrimWhereField};
 
 use crate::error::{Result, SqlError};
 use crate::resolver::ColumnScope;
@@ -60,6 +60,23 @@ pub(super) fn convert_ceil(
     Ok(SqlExpr::Function {
         name: "ceil".into(),
         args: vec![convert_expr_depth(expr, depth, scope)?],
+        distinct: false,
+    })
+}
+
+/// `EXTRACT(field FROM expr)` is `extract('field', expr)`.
+pub(super) fn convert_extract(
+    field: &ast::DateTimeField,
+    expr: &Expr,
+    depth: &mut usize,
+    scope: &ColumnScope<'_>,
+) -> Result<SqlExpr> {
+    Ok(SqlExpr::Function {
+        name: "extract".into(),
+        args: vec![
+            SqlExpr::Literal(SqlValue::String(field.to_string().to_lowercase())),
+            convert_expr_depth(expr, depth, scope)?,
+        ],
         distinct: false,
     })
 }

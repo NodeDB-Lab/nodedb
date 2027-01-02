@@ -13,7 +13,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::control::planner::procedural::ast::SqlExpr;
-use crate::control::planner::procedural::executor::bindings::RowBindings;
+use crate::control::planner::procedural::executor::bindings::{RowBindings, binding_sql_literal};
 use crate::control::planner::procedural::executor::eval;
 
 use super::StatementExecutor;
@@ -51,7 +51,7 @@ impl Drop for ShadowedLocalGuard<'_> {
 
 impl<'a> StatementExecutor<'a> {
     /// Merge local variables over `bindings` so SQL substitution sees current
-    /// values formatted via `Value::to_sql_literal()`.
+    /// values formatted as typed SQL literals.
     pub(super) fn effective_bindings(&self, bindings: &RowBindings) -> RowBindings {
         let snapshot: Vec<(String, String)> = {
             let guard = self.local_vars.lock().unwrap_or_else(|p| p.into_inner());
@@ -60,7 +60,7 @@ impl<'a> StatementExecutor<'a> {
             }
             guard
                 .iter()
-                .map(|(name, value)| (name.clone(), value.to_sql_literal()))
+                .map(|(name, value)| (name.clone(), binding_sql_literal(value)))
                 .collect()
         };
         bindings.with_variables(snapshot)

@@ -87,30 +87,14 @@ pub(in crate::data::executor) fn compare_sort_values(
 
 /// Compare two non-NULL values. NULL handling lives in the caller, which
 /// applies the key's NULLS FIRST/LAST setting before reaching here.
+///
+/// The order is the one every engine sorts by. Two integers and two texts, the
+/// common keys, skip its type dispatch.
 fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
-        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        (Value::Null, _) => std::cmp::Ordering::Greater,
-        (_, Value::Null) => std::cmp::Ordering::Less,
         (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
-        // NaN sorts above every number and equals NaN, so the order is total.
-        (Value::Float(x), Value::Float(y)) => nodedb_query::numeric_cmp::cmp_f64(*x, *y),
-        // Exact: an integer or decimal never rounds through f64. Every
-        // pair here has a numeric reading, so `numeric_order` is `Some`.
-        (
-            Value::Integer(_) | Value::Float(_) | Value::Decimal(_),
-            Value::Integer(_) | Value::Float(_) | Value::Decimal(_),
-        ) => nodedb_query::value_ops::numeric_order(a, b).unwrap_or(std::cmp::Ordering::Equal),
         (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::DateTime(x), Value::DateTime(y))
-        | (Value::NaiveDateTime(x), Value::NaiveDateTime(y))
-        | (Value::DateTime(x), Value::NaiveDateTime(y))
-        | (Value::NaiveDateTime(x), Value::DateTime(y)) => x.unix_millis().cmp(&y.unix_millis()),
-        // Fallback: compare debug-formatted forms so the sort is
-        // deterministic for exotic types that happen to coincide in a
-        // sort key column.
-        _ => format!("{a:?}").cmp(&format!("{b:?}")),
+        _ => nodedb_query::value_ops::compare_sort_values(a, b),
     }
 }
 

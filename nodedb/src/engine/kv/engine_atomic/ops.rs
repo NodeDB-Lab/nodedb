@@ -370,8 +370,9 @@ impl KvEngine {
             }
 
             if has_sorted_indexes {
-                let new_document = super::super::engine_helpers::decode_document(value);
-                self.sorted_indexes.on_put(tkey, key, new_document.as_ref());
+                let new_document = super::super::engine_helpers::decode_document_value(value);
+                self.sorted_indexes
+                    .on_put_value(tkey, key, new_document.as_ref());
             }
         }
         Ok(())

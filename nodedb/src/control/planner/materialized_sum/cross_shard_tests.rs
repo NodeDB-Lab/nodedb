@@ -126,3 +126,101 @@ fn batch_insert_if_absent_skips_cross_shard_credit() {
         PhysicalPlan::Document(DocumentOp::ApplyBalanceDelta { delta, .. }) if delta == "40"
     ));
 }
+
+#[test]
+fn cross_shard_insert_evaluates_generated_value_column() {
+    use nodedb_query::expr::{BinaryOp, SqlExpr};
+    use nodedb_types::columnar::{ColumnDef, ColumnType, DecimalTypmod, StrictSchema};
+    use nodedb_types::{CollectionType, DocumentMode, Value};
+    use std::collections::HashMap;
+    use std::str::FromStr;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wal =
+        Arc::new(WalManager::open_for_testing(&dir.path().join("msum-gen.wal")).expect("open wal"));
+    let (dispatcher, _data_sides) = Dispatcher::new(1, 64);
+    let state = SharedState::new(dispatcher, wal).expect("shared state");
+    let catalog = state.credentials.catalog();
+
+    let mut target = StoredCollection::stamped_for_test(TENANT.as_u64(), "accounts", "tester");
+    target.materialized_sums.push(MaterializedSumDef {
+        target_collection: "accounts".to_string(),
+        target_column: "balance".to_string(),
+        source_collection: "entries".to_string(),
+        join_column: "account_id".to_string(),
+        value_expr: SqlExpr::Column("total".to_string()),
+    });
+    catalog.put_collection(DB, &target).expect("target");
+
+    let typmod = DecimalTypmod::new(12, 2).expect("typmod");
+    let gen_expr = SqlExpr::BinaryOp {
+        left: Box::new(SqlExpr::Column("qty".to_string())),
+        op: BinaryOp::Mul,
+        right: Box::new(SqlExpr::Column("price".to_string())),
+    };
+    let mut total_col = ColumnDef::nullable("total", ColumnType::Decimal(Some(typmod)));
+    total_col.generated_expr = Some(sonic_rs::to_string(&gen_expr).expect("encode gen expr"));
+    total_col.generated_deps = vec!["qty".to_string(), "price".to_string()];
+    let schema = StrictSchema::new(vec![
+        ColumnDef::required("id", ColumnType::String).with_primary_key(),
+        ColumnDef::nullable("account_id", ColumnType::String),
+        ColumnDef::nullable("qty", ColumnType::Int64),
+        ColumnDef::nullable("price", ColumnType::Decimal(Some(typmod))),
+        total_col,
+    ])
+    .expect("schema");
+    let mut source = StoredCollection::stamped_for_test(TENANT.as_u64(), "entries", "tester");
+    source.collection_type = CollectionType::Document(DocumentMode::Strict(schema));
+    catalog.put_collection(DB, &source).expect("source");
+    state.materialized_sum_index.invalidate();
+
+    let body = zerompk::to_msgpack_vec(&Value::Object(HashMap::from([
+        ("id".to_string(), Value::String("e1".to_string())),
+        ("account_id".to_string(), Value::String("acc-1".to_string())),
+        ("qty".to_string(), Value::Integer(2)),
+        (
+            "price".to_string(),
+            Value::Decimal(Decimal::from_str("5.00").expect("5.00")),
+        ),
+    ])))
+    .expect("encode body");
+
+    let mut tasks = vec![PhysicalTask {
+        tenant_id: TENANT,
+        vshard_id: VShardId::new(0),
+        database_id: DB,
+        plan: PhysicalPlan::Document(DocumentOp::PointInsert {
+            collection: nodedb_types::QualifiedCollection::new(DB, "entries"),
+            document_id: "e1".to_string(),
+            value: body,
+            if_absent: false,
+            surrogate: Surrogate::new(901),
+            returning: None,
+            rls_filters: Vec::new(),
+            resolved_sum_targets: vec![ResolvedSumTarget::new(
+                "accounts",
+                "acc-1",
+                Surrogate::new(500),
+            )],
+            deferred_sum_targets: Vec::new(),
+            rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
+            valid_time: Default::default(),
+        }),
+        post_set_op: PostSetOp::None,
+        txn_id: None,
+    }];
+    append_cross_shard_balance_tasks(&state, &mut tasks, TENANT, DB)
+        .expect("cross shard pass succeeds for generated insert");
+    assert_eq!(tasks.len(), 2, "expected ApplyBalanceDelta task");
+    match &tasks[0].plan {
+        PhysicalPlan::Document(DocumentOp::PointInsert {
+            deferred_sum_targets,
+            ..
+        }) => assert_eq!(deferred_sum_targets, &vec!["accounts".to_string()]),
+        other => panic!("unexpected plan: {other:?}"),
+    }
+    assert!(matches!(
+        &tasks[1].plan,
+        PhysicalPlan::Document(DocumentOp::ApplyBalanceDelta { delta, .. }) if delta == "10.00"
+    ));
+}

@@ -15,8 +15,8 @@ fn make_rls_bytes(field: &str, op: FilterOp, value: nodedb_types::Value) -> Vec<
 
 #[test]
 fn empty_filters_allow() {
-    let doc = json!({"anything": "goes"});
-    assert!(rls_check_document(
+    let doc = Value::from(json!({"anything": "goes"}));
+    assert!(rls_check_value(
         &[],
         &doc,
         &nodedb_crs::CrsContext::builtin_only()
@@ -30,8 +30,8 @@ fn matching_filter_allows() {
         FilterOp::Eq,
         nodedb_types::Value::String("42".into()),
     );
-    let doc = json!({"user_id": "42", "name": "alice"});
-    assert!(rls_check_document(
+    let doc = Value::from(json!({"user_id": "42", "name": "alice"}));
+    assert!(rls_check_value(
         &rls,
         &doc,
         &nodedb_crs::CrsContext::builtin_only()
@@ -45,8 +45,8 @@ fn non_matching_filter_denies() {
         FilterOp::Eq,
         nodedb_types::Value::String("42".into()),
     );
-    let doc = json!({"user_id": "99", "name": "bob"});
-    assert!(!rls_check_document(
+    let doc = Value::from(json!({"user_id": "99", "name": "bob"}));
+    assert!(!rls_check_value(
         &rls,
         &doc,
         &nodedb_crs::CrsContext::builtin_only()
@@ -60,8 +60,8 @@ fn missing_field_denies() {
         FilterOp::Eq,
         nodedb_types::Value::String("42".into()),
     );
-    let doc = json!({"name": "alice"});
-    assert!(!rls_check_document(
+    let doc = Value::from(json!({"name": "alice"}));
+    assert!(!rls_check_value(
         &rls,
         &doc,
         &nodedb_crs::CrsContext::builtin_only()
@@ -97,8 +97,8 @@ fn typed_documents_evaluate_the_same_filters() {
 #[test]
 fn corrupt_filters_deny() {
     let corrupt = vec![0xFF, 0xFE, 0xFD];
-    let doc = json!({"user_id": "42"});
-    assert!(!rls_check_document(
+    let doc = Value::from(json!({"user_id": "42"}));
+    assert!(!rls_check_value(
         &corrupt,
         &doc,
         &nodedb_crs::CrsContext::builtin_only()
@@ -125,15 +125,15 @@ fn multiple_filters_all_must_pass() {
     ];
     let rls = zerompk::to_msgpack_vec(&filters).unwrap();
 
-    let doc_ok = json!({"user_id": "42", "status": "active"});
-    assert!(rls_check_document(
+    let doc_ok = Value::from(json!({"user_id": "42", "status": "active"}));
+    assert!(rls_check_value(
         &rls,
         &doc_ok,
         &nodedb_crs::CrsContext::builtin_only()
     ));
 
-    let doc_bad = json!({"user_id": "42", "status": "banned"});
-    assert!(!rls_check_document(
+    let doc_bad = Value::from(json!({"user_id": "42", "status": "banned"}));
+    assert!(!rls_check_value(
         &rls,
         &doc_bad,
         &nodedb_crs::CrsContext::builtin_only()

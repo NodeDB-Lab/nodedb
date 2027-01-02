@@ -73,13 +73,13 @@ pub fn parse_expr_string(expr_text: &str) -> Result<SqlExpr> {
     use sqlparser::dialect::GenericDialect;
     use sqlparser::parser::Parser;
 
+    let normalized = parser::pg16_literals::normalize_sql_for_parser(expr_text)?;
     let dialect = GenericDialect {};
-    let mut parser =
-        Parser::new(&dialect)
-            .try_with_sql(expr_text)
-            .map_err(|e| SqlError::Parse {
-                detail: e.to_string(),
-            })?;
+    let mut parser = Parser::new(&dialect)
+        .try_with_sql(&normalized)
+        .map_err(|e| SqlError::Parse {
+            detail: e.to_string(),
+        })?;
     let ast_expr = parser.parse_expr().map_err(|e| SqlError::Parse {
         detail: e.to_string(),
     })?;
@@ -159,6 +159,10 @@ impl SqlCatalog for SessionTrackingCatalog<'_> {
 
     fn statement_relation_star(&self, name: &str) -> Option<Vec<ColumnInfo>> {
         self.inner.statement_relation_star(name)
+    }
+
+    fn statement_relation_mixes_open(&self, name: &str) -> bool {
+        self.inner.statement_relation_mixes_open(name)
     }
 
     fn lookup_array(&self, name: &str) -> Option<crate::catalog::ArrayCatalogView> {

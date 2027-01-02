@@ -282,6 +282,16 @@ pub(super) fn binary_row_project(
         let (key, value) = field.map_err(object_error)?;
         view.decode_value(value).map_err(object_error)?;
         let short = key.rsplit('.').next().unwrap_or(key);
+        // `side.*` written as `*` keeps every field of the side under its
+        // bare name.
+        if projection.iter().any(|p| {
+            p.output == "*"
+                && p.source
+                    .strip_suffix('*')
+                    .is_some_and(|side| key.strip_prefix(side) == Some(short))
+        }) {
+            entries.push((short.to_string(), value.to_vec()));
+        }
         // One field answers every entry that reads it, once per output name.
         let first = entries.len();
         for projected in projection

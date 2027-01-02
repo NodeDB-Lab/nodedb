@@ -215,6 +215,9 @@ fn bucket_interval_ms(args: &[SqlExpr]) -> i64 {
             SqlExpr::Literal(SqlValue::String(s)) => {
                 Some(parse_interval_to_ms(s)).filter(|ms| *ms > 0)
             }
+            SqlExpr::Literal(SqlValue::Duration(d)) if d.micros > 0 => {
+                Some(d.micros / 1_000).filter(|ms| *ms > 0)
+            }
             SqlExpr::Literal(SqlValue::Int(secs)) if *secs > 0 => secs.checked_mul(1000),
             _ => None,
         })

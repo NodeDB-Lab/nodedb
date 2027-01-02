@@ -202,6 +202,7 @@ impl RelationRead {
             inner: ctx.catalog,
             relations: vec![(self.name.clone(), info)],
             stars: Vec::new(),
+            mixed: Vec::new(),
         };
         let qualifier = crate::reserved::check_ast_identifier(&self.qualifier)?;
         let mut outer_select = ctx.select.clone();
@@ -659,7 +660,9 @@ mod tests {
                 .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_))),
             "the star stays a star: {projection:?}"
         );
-        assert!(crate::planner::cte::reads_cte_body_unchanged(&outer, &name));
+        assert!(crate::planner::cte::reads_cte_body_unchanged(
+            &outer, &name, &body
+        ));
         assert!(matches!(
             crate::planner::cte::inline_cte(&outer, &name, &body),
             SqlPlan::ArrayAgg(_)

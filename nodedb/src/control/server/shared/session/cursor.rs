@@ -28,7 +28,7 @@ impl SessionStore {
                 name,
                 CursorState {
                     result,
-                    position: 0,
+                    position: -1,
                     scrollable,
                     with_hold,
                 },
@@ -52,10 +52,22 @@ impl SessionStore {
                 })?;
 
             let total = cursor.result.rows.len();
-            let start = cursor.position;
-            let end = start.saturating_add(count).min(total);
+            let total_i = total as isize;
+            if count == 0 {
+                let rows = if cursor.position >= 0 && cursor.position < total_i {
+                    vec![cursor.result.rows[cursor.position as usize].clone()]
+                } else {
+                    Vec::new()
+                };
+                return Ok((page(&cursor.result, rows), cursor.position >= total_i));
+            }
+            let avail = (total_i - cursor.position).max(0) as usize;
+            let step = count.min(avail);
+            let new_pos = cursor.position + step as isize;
+            let start = (cursor.position + 1).clamp(0, total_i) as usize;
+            let end = (new_pos + 1).clamp(0, total_i) as usize;
             let rows = page(&cursor.result, cursor.result.rows[start..end].to_vec());
-            cursor.position = end;
+            cursor.position = new_pos;
             Ok((rows, end >= total))
         })
         .unwrap_or_else(|| {
@@ -79,11 +91,11 @@ impl SessionStore {
                     detail: format!("cursor \"{name}\" does not exist"),
                 })?;
 
-            let rows = page(
-                &cursor.result,
-                cursor.result.rows[cursor.position..].to_vec(),
-            );
-            cursor.position = cursor.result.rows.len();
+            let total = cursor.result.rows.len();
+            let total_i = total as isize;
+            let start = (cursor.position + 1).clamp(0, total_i) as usize;
+            let rows = page(&cursor.result, cursor.result.rows[start..].to_vec());
+            cursor.position = total_i;
             Ok(rows)
         })
         .unwrap_or_else(|| {
@@ -116,11 +128,24 @@ impl SessionStore {
                 });
             }
 
-            let end = cursor.position;
-            let start = end.saturating_sub(count);
+            let total = cursor.result.rows.len();
+            let total_i = total as isize;
+            if count == 0 {
+                let rows = if cursor.position >= 0 && cursor.position < total_i {
+                    vec![cursor.result.rows[cursor.position as usize].clone()]
+                } else {
+                    Vec::new()
+                };
+                return Ok(page(&cursor.result, rows));
+            }
+            let avail = (cursor.position + 1).max(0) as usize;
+            let step = count.min(avail);
+            let new_pos = cursor.position - step as isize;
+            let start = new_pos.clamp(0, total_i) as usize;
+            let end = cursor.position.clamp(0, total_i) as usize;
             let mut rows: Vec<ShapedRow> = cursor.result.rows[start..end].to_vec();
             rows.reverse(); // PostgreSQL FETCH BACKWARD returns rows in reverse order.
-            cursor.position = start;
+            cursor.position = new_pos;
             Ok(page(&cursor.result, rows))
         })
         .unwrap_or_else(|| {
@@ -152,19 +177,28 @@ impl SessionStore {
                 });
             }
 
-            let old_pos = cursor.position;
-            if forward {
-                cursor.position = cursor
-                    .position
-                    .saturating_add(count)
-                    .min(cursor.result.rows.len());
-            } else {
-                cursor.position = cursor.position.saturating_sub(count);
+            let total_i = cursor.result.rows.len() as isize;
+            if count == 0 {
+                return Ok(usize::from(
+                    cursor.position >= 0 && cursor.position < total_i,
+                ));
             }
             let moved = if forward {
-                cursor.position - old_pos
+                let avail = (total_i - cursor.position).max(0) as usize;
+                let step = count.min(avail);
+                let new_pos = cursor.position + step as isize;
+                let start = (cursor.position + 1).clamp(0, total_i) as usize;
+                let end = (new_pos + 1).clamp(0, total_i) as usize;
+                cursor.position = new_pos;
+                end - start
             } else {
-                old_pos - cursor.position
+                let avail = (cursor.position + 1).max(0) as usize;
+                let step = count.min(avail);
+                let new_pos = cursor.position - step as isize;
+                let start = new_pos.clamp(0, total_i) as usize;
+                let end = cursor.position.clamp(0, total_i) as usize;
+                cursor.position = new_pos;
+                end - start
             };
             Ok(moved)
         })

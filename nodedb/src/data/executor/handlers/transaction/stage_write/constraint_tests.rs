@@ -41,7 +41,7 @@ fn check(
     k: &str,
 ) -> crate::Result<()> {
     let coll_key = (DatabaseId::DEFAULT, TenantId::new(1), "u".to_string());
-    let doc = serde_json::json!({ "k": k });
+    let doc = doc_format::decode_document_value(&body(k))?;
     core.stage_statement_unique_check(
         &StagedStatement {
             database_id: 0,

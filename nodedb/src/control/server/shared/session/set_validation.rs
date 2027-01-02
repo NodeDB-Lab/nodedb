@@ -164,6 +164,11 @@ fn validate_value(name: &str, value: &str) -> Result<(), SessionParameterError> 
                 ));
             }
         }
+        "nodedb.row_key_probe" => {
+            if crate::control::planner::row_keys::ProbeMode::parse(value).is_none() {
+                return Err(invalid(&lowered, value, "Valid: off, log, refuse"));
+            }
+        }
         "nodedb.shuffle_num_parts" | "nodedb.shuffle_agg_num_parts" => {
             if value.parse::<u32>().is_err() {
                 return Err(invalid(

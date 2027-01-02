@@ -88,6 +88,10 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::InvalidDatetimeFormat { .. } => crate::Error::InvalidDatetimeFormat {
             detail: error.to_string(),
         },
+        // A typed date or timestamp literal with an out-of-range calendar field: `22008`.
+        nodedb_sql::SqlError::DatetimeFieldOverflow { .. } => crate::Error::DatetimeFieldOverflow {
+            detail: error.to_string(),
+        },
         // A vector element that is not a number is the wrong kind for the
         // column: `42804`, the code the strict encoder gives the same element.
         nodedb_sql::SqlError::VectorElementNotNumeric { .. } => crate::Error::DatatypeMismatch {
@@ -122,6 +126,13 @@ pub(crate) fn map_plan_error(
         nodedb_sql::SqlError::WindowingError { detail } => {
             crate::control::server::shared::ddl::DdlError::new(
                 nodedb_types::error::sqlstate::WINDOWING_ERROR,
+                detail,
+            )
+            .into()
+        }
+        nodedb_sql::SqlError::InvalidNtileArgument { detail } => {
+            crate::control::server::shared::ddl::DdlError::new(
+                nodedb_types::error::sqlstate::INVALID_ARGUMENT_FOR_NTILE_FUNCTION,
                 detail,
             )
             .into()

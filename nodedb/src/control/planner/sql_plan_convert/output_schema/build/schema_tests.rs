@@ -407,3 +407,94 @@ fn qualified_column_of_schemaless_join_side_stays_text() {
         [DdlColType::Text, DdlColType::Int8, DdlColType::Text]
     );
 }
+
+#[test]
+fn vector_and_schemaless_cte_star_keeps_inner_select_order_without_unlisted_keys() {
+    use crate::control::server::response_shape::star_layout::StarReach;
+
+    let vector_body = SqlPlan::VectorSearch {
+        collection: "ve".to_string(),
+        field: "embedding".to_string(),
+        query_vector: vec![1.0, 0.0, 0.1],
+        top_k: Some(6),
+        ef_search: 64,
+        metric: Some(nodedb_sql::types::DistanceMetric::Cosine),
+        filters: Vec::new(),
+        array_prefilter: None,
+        index_prefilter: None,
+        ann_options: nodedb_sql::types::VectorAnnOptions::default(),
+        skip_payload_fetch: false,
+        payload_filters: Vec::new(),
+        pk_prefilter: None,
+        projection: columns(&["id", "g", "n", "s", "b"]),
+        temporal: nodedb_sql::TemporalScope::default(),
+    };
+    let outer = scan_plan(
+        "t",
+        vec![
+            Projection::QualifiedStar("t".to_string()),
+            Projection::Computed {
+                expr: SqlExpr::Wildcard,
+                alias: "upper".to_string(),
+            },
+        ],
+    );
+    let plans = vec![SqlPlan::Cte(nodedb_sql::types::CtePlan {
+        definitions: vec![("t".to_string(), vector_body)],
+        outer: Box::new(outer.clone()),
+    })];
+    let schema = build_output_schema(&plans, &NoCatalog, nodedb_types::DatabaseId::DEFAULT, None)
+        .expect("vector CTE star schema");
+    let names: Vec<&str> = schema
+        .columns
+        .iter()
+        .map(|c| c.display_name.as_str())
+        .collect();
+    assert_eq!(names, ["id", "g", "n", "s", "b", "upper"]);
+    assert!(schema.is_star && schema.star.expanded, "{schema:?}");
+    assert_eq!(schema.star.spans[0].reach, StarReach::Sides(Vec::new()));
+
+    // Schemaless derived table with an explicit SELECT list keeps its order.
+    let sl_plans = vec![SqlPlan::Cte(nodedb_sql::types::CtePlan {
+        definitions: vec![(
+            "t".to_string(),
+            scan_plan("loose", columns(&["s", "n", "id"])),
+        )],
+        outer: Box::new(outer.clone()),
+    })];
+    let sl_schema = build_output_schema(
+        &sl_plans,
+        &NoCatalog,
+        nodedb_types::DatabaseId::DEFAULT,
+        None,
+    )
+    .expect("schemaless explicit CTE star schema");
+    let sl_names: Vec<&str> = sl_schema
+        .columns
+        .iter()
+        .map(|c| c.display_name.as_str())
+        .collect();
+    assert_eq!(sl_names, ["s", "n", "id", "upper"]);
+    assert!(
+        sl_schema.is_star && sl_schema.star.expanded,
+        "{sl_schema:?}"
+    );
+    assert_eq!(sl_schema.star.spans[0].reach, StarReach::Sides(Vec::new()));
+
+    // Schemaless derived table with `SELECT *` stays open so rows decide keys.
+    let open_plans = vec![SqlPlan::Cte(nodedb_sql::types::CtePlan {
+        definitions: vec![("t".to_string(), scan_plan("loose", vec![Projection::Star]))],
+        outer: Box::new(outer),
+    })];
+    let open_schema = build_output_schema(
+        &open_plans,
+        &NoCatalog,
+        nodedb_types::DatabaseId::DEFAULT,
+        None,
+    )
+    .expect("schemaless star CTE schema");
+    assert!(
+        open_schema.is_star && !open_schema.star.expanded,
+        "{open_schema:?}"
+    );
+}

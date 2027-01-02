@@ -44,4 +44,18 @@ impl CoreLoop {
         };
         doc_format::decode_document_or_binary_tuple(bytes, strict_schema, "stored row body")
     }
+
+    /// The row [`Self::decode_stored_document`] decodes, each field in its
+    /// stored type. An index reads its values from this form.
+    pub(in crate::data::executor) fn decode_stored_value(
+        &self,
+        config: &CollectionConfig,
+        bytes: &[u8],
+    ) -> crate::Result<nodedb_types::Value> {
+        let strict_schema = match &config.storage_mode {
+            StorageMode::Strict { schema } => Some(schema),
+            StorageMode::Schemaless => None,
+        };
+        doc_format::decode_typed_document_or_binary_tuple(bytes, strict_schema, "stored row body")
+    }
 }

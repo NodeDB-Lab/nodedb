@@ -5,7 +5,7 @@
 use nodedb_types::Value;
 
 use super::super::super::result::DdlError;
-use crate::engine::kv::sorted_index::value::encode_json;
+use crate::engine::kv::sorted_index::value::encode_value;
 
 pub(super) fn ddl_err(sqlstate: &str, message: impl Into<String>) -> DdlError {
     DdlError::new(sqlstate, message)
@@ -66,23 +66,24 @@ pub(super) fn unquote(s: &str) -> String {
 /// The sorted index value encoding of a `RANGE` score bound. `None` for a
 /// null bound, which leaves that end of the range open.
 ///
-/// SQL `RANGE(...)` and the native `KvSortedIndexRange` both encode here. The
-/// bound converts to JSON the way a stored row does, then encodes as a stored
-/// field value, so a bound and a row of equal value get equal bytes.
+/// SQL `RANGE(...)` and the native `KvSortedIndexRange` both encode through
+/// [`encode_value`], the same encoder a stored KV row uses, so a bound and a
+/// stored `DECIMAL`, integer, float, or string field produce equal bytes.
 pub(crate) fn encode_score_bound(bound: Value) -> Option<Vec<u8>> {
-    match serde_json::Value::from(bound) {
-        serde_json::Value::Null => None,
-        json => Some(encode_json(&json)),
+    if bound.is_null() {
+        None
+    } else {
+        Some(encode_value(&bound))
     }
 }
 
 /// A SQL `RANGE(...)` score argument, as the value encoding of the index's
 /// leading sort column.
 ///
-/// An integer literal is a number, past i64 too. A decimal literal is a
-/// float. `NULL`, `NONE` and `*` leave the end open. Anything else is a
-/// string. A quoted literal unquotes first, so a bound parameter `'100'` is
-/// the number 100.
+/// An integer or decimal literal is encoded numerically, matching stored
+/// `INT`, `FLOAT`, and `DECIMAL` columns. `NULL`, `NONE` and `*` leave the end
+/// open. Anything else is a string. A quoted literal unquotes first, so a
+/// bound parameter `'100'` is the number 100.
 pub(super) fn parse_score_arg(s: &str) -> Option<Vec<u8>> {
     let t = unquote(s);
     if t.eq_ignore_ascii_case("NULL") || t.eq_ignore_ascii_case("NONE") || t == "*" {
@@ -92,6 +93,8 @@ pub(super) fn parse_score_arg(s: &str) -> Option<Vec<u8>> {
         Value::Integer(v)
     } else if let Ok(v) = t.parse::<u64>() {
         Value::Decimal(rust_decimal::Decimal::from(v))
+    } else if let Ok(v) = t.parse::<rust_decimal::Decimal>() {
+        Value::Decimal(v)
     } else if let Ok(v) = t.parse::<f64>() {
         Value::Float(v)
     } else {

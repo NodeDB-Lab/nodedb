@@ -54,8 +54,16 @@ pub async fn try_dispatch(
     {
         return Some(r);
     }
-    if let Some(r) =
-        string_schema::try_string(state, identity, sql, &upper, database_id, read_only).await
+    if let Some(r) = string_schema::try_string(
+        state,
+        identity,
+        sql,
+        &upper,
+        database_id,
+        txn_ctx,
+        read_only,
+    )
+    .await
     {
         return Some(r);
     }

@@ -23,6 +23,8 @@ fn value_to_decimal(v: &Value) -> Option<Decimal> {
     match v {
         Value::Decimal(d) => Some(*d),
         Value::Integer(i) => Some(Decimal::from(*i)),
+        // A stored numeric arrives as its text.
+        Value::String(s) => Decimal::from_str_exact(s.trim()).ok(),
         _ => None,
     }
 }
@@ -160,8 +162,10 @@ fn sql_or(left: &Value, right: &Value) -> Value {
 }
 
 /// `TIMESTAMP`/`TIMESTAMPTZ` ± microsecond offset (`Integer` or `Duration`),
-/// plus `TIMESTAMP - TIMESTAMP` → `Duration`. Returns `None` for non-temporal pairs.
+/// `TIMESTAMP - TIMESTAMP` → `Duration`, `Duration ± Duration`, and
+/// `Duration * /` numeric scaling. Returns `None` for non-temporal pairs.
 fn datetime_arith(left: &Value, op: BinaryOp, right: &Value) -> Option<Result<Value, EvalError>> {
+    use rust_decimal::prelude::ToPrimitive;
     let shift = |micros: i64, delta: i64, add: bool| -> Result<i64, EvalError> {
         let out = if add {
             micros.checked_add(delta)
@@ -169,6 +173,42 @@ fn datetime_arith(left: &Value, op: BinaryOp, right: &Value) -> Option<Result<Va
             micros.checked_sub(delta)
         };
         out.ok_or(EvalError::OutOfRange(OutOfRange::Bigint))
+    };
+    let scale_f64 = |micros: i64, factor: f64, mul: bool| -> Result<Value, EvalError> {
+        if !mul && factor == 0.0 {
+            return Err(EvalError::DivisionByZero);
+        }
+        let scaled = if mul {
+            (micros as f64) * factor
+        } else {
+            (micros as f64) / factor
+        };
+        if !scaled.is_finite() {
+            return Err(EvalError::OutOfRange(OutOfRange::Bigint));
+        }
+        let rounded = scaled.round();
+        if rounded < i64::MIN as f64 || rounded >= 9_223_372_036_854_775_808.0 {
+            return Err(EvalError::OutOfRange(OutOfRange::Bigint));
+        }
+        Ok(Value::Duration(NdbDuration::from_micros(rounded as i64)))
+    };
+    let scale_decimal = |micros: i64, factor: Decimal, mul: bool| -> Result<Value, EvalError> {
+        if !mul && factor.is_zero() {
+            return Err(EvalError::DivisionByZero);
+        }
+        let m = Decimal::from(micros);
+        let scaled = if mul {
+            m.checked_mul(factor)
+        } else {
+            m.checked_div(factor)
+        };
+        let rounded = scaled
+            .map(|d| {
+                d.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+            })
+            .and_then(|d| d.to_i64())
+            .ok_or(EvalError::OutOfRange(OutOfRange::Bigint))?;
+        Ok(Value::Duration(NdbDuration::from_micros(rounded)))
     };
     let is_add = matches!(op, BinaryOp::Add);
     match (left, op, right) {
@@ -200,12 +240,46 @@ fn datetime_arith(left: &Value, op: BinaryOp, right: &Value) -> Option<Result<Va
                 .map(|r| Value::NaiveDateTime(NdbDateTime::from_micros(r))),
         ),
         (Value::DateTime(a), BinaryOp::Sub, Value::DateTime(b))
+        | (Value::DateTime(a), BinaryOp::Sub, Value::NaiveDateTime(b))
+        | (Value::NaiveDateTime(a), BinaryOp::Sub, Value::DateTime(b))
         | (Value::NaiveDateTime(a), BinaryOp::Sub, Value::NaiveDateTime(b)) => Some(
             a.micros
                 .checked_sub(b.micros)
                 .map(|d| Value::Duration(NdbDuration::from_micros(d)))
                 .ok_or(EvalError::OutOfRange(OutOfRange::Bigint)),
         ),
+        (Value::Duration(a), BinaryOp::Add | BinaryOp::Sub, Value::Duration(b)) => Some(
+            shift(a.micros, b.micros, is_add).map(|r| Value::Duration(NdbDuration::from_micros(r))),
+        ),
+        (Value::Duration(d), BinaryOp::Mul, Value::Integer(n))
+        | (Value::Integer(n), BinaryOp::Mul, Value::Duration(d)) => Some(
+            d.micros
+                .checked_mul(*n)
+                .map(|r| Value::Duration(NdbDuration::from_micros(r)))
+                .ok_or(EvalError::OutOfRange(OutOfRange::Bigint)),
+        ),
+        (Value::Duration(d), BinaryOp::Div, Value::Integer(n)) => Some(if *n == 0 {
+            Err(EvalError::DivisionByZero)
+        } else {
+            d.micros
+                .checked_div(*n)
+                .map(|r| Value::Duration(NdbDuration::from_micros(r)))
+                .ok_or(EvalError::OutOfRange(OutOfRange::Bigint))
+        }),
+        (Value::Duration(d), BinaryOp::Mul, Value::Float(f))
+        | (Value::Float(f), BinaryOp::Mul, Value::Duration(d)) => {
+            Some(scale_f64(d.micros, *f, true))
+        }
+        (Value::Duration(d), BinaryOp::Div, Value::Float(f)) => {
+            Some(scale_f64(d.micros, *f, false))
+        }
+        (Value::Duration(d), BinaryOp::Mul, Value::Decimal(dec))
+        | (Value::Decimal(dec), BinaryOp::Mul, Value::Duration(d)) => {
+            Some(scale_decimal(d.micros, *dec, true))
+        }
+        (Value::Duration(d), BinaryOp::Div, Value::Decimal(dec)) => {
+            Some(scale_decimal(d.micros, *dec, false))
+        }
         _ => None,
     }
 }
@@ -238,6 +312,9 @@ pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value
         // arithmetic. The planner casts a `smallint` or `integer` result to
         // its width, which checks it there.
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            if let Some(res) = datetime_arith(left, op, right) {
+                return res;
+            }
             let any_decimal =
                 matches!(left, Value::Decimal(_)) || matches!(right, Value::Decimal(_));
             let any_float = matches!(left, Value::Float(_)) || matches!(right, Value::Float(_));
@@ -250,11 +327,6 @@ pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value
             if let (Value::Integer(a), Value::Integer(b)) = (left, right) {
                 return integer_arith(*a, op, *b);
             }
-            if matches!(op, BinaryOp::Add | BinaryOp::Sub)
-                && let Some(res) = datetime_arith(left, op, right)
-            {
-                return res;
-            }
             match (value_to_f64(left, true), value_to_f64(right, true)) {
                 (Some(a), Some(b)) => float_arith(a, op, b),
                 _ => Ok(Value::Null),
@@ -262,10 +334,16 @@ pub fn eval_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<Value
         }
         // `||` with an array joins two arrays, or adds one element.
         BinaryOp::Concat if is_array(left) || is_array(right) => Ok(array_concat(left, right)),
-        // `||` on a NULL operand is NULL, as PostgreSQL's text concat.
+        // `||` on a NULL operand is NULL, as PostgreSQL's text/bytea concat.
         BinaryOp::Concat => {
             if left.is_null() || right.is_null() {
                 return Ok(Value::Null);
+            }
+            if let (Value::Bytes(l), Value::Bytes(r)) = (left, right) {
+                let mut out = Vec::with_capacity(l.len() + r.len());
+                out.extend_from_slice(l);
+                out.extend_from_slice(r);
+                return Ok(Value::Bytes(out));
             }
             let ls = value_to_display_string(left);
             let rs = value_to_display_string(right);
@@ -290,6 +368,17 @@ mod tests {
 
     fn dec(text: &str) -> Value {
         Value::Decimal(Decimal::from_str_exact(text).unwrap())
+    }
+
+    /// A numeric stored as text adds exactly to a numeric literal.
+    #[test]
+    fn a_numeric_stored_as_text_adds_to_a_decimal() {
+        let sum = eval_binary_op(
+            &Value::String("123456789012345678.90".into()),
+            BinaryOp::Add,
+            &dec("0.05"),
+        );
+        assert_eq!(sum.unwrap(), dec("123456789012345678.95"));
     }
 
     fn divide(left: Value, right: Value) -> Value {
@@ -603,6 +692,22 @@ mod tests {
             binop(Value::String("a".into()), BinaryOp::Concat, Value::Null),
             Value::Null
         );
+        assert_eq!(
+            binop(
+                Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+                BinaryOp::Concat,
+                Value::Bytes(vec![0x01])
+            ),
+            Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef, 0x01])
+        );
+        assert_eq!(
+            binop(
+                Value::Bytes(vec![0xde, 0xad]),
+                BinaryOp::Concat,
+                Value::Null
+            ),
+            Value::Null
+        );
     }
 
     /// `IS DISTINCT FROM` treats NULL as a value and is never NULL.
@@ -772,6 +877,67 @@ mod tests {
                 &Value::DateTime(NdbDateTime::from_micros(i64::MIN)),
                 BinaryOp::Sub,
                 &Value::Integer(1)
+            ),
+            Err(EvalError::OutOfRange(OutOfRange::Bigint))
+        );
+    }
+
+    #[test]
+    fn duration_arithmetic_add_sub_mul_div() {
+        let one_hour = 3_600_000_000_i64;
+        let h1 = Value::Duration(NdbDuration::from_micros(one_hour));
+        let h2 = Value::Duration(NdbDuration::from_micros(2 * one_hour));
+        let h3 = Value::Duration(NdbDuration::from_micros(3 * one_hour));
+        let half = Value::Duration(NdbDuration::from_micros(one_hour / 2));
+
+        assert_eq!(eval_binary_op(&h1, BinaryOp::Add, &h2), Ok(h3.clone()));
+        assert_eq!(eval_binary_op(&h3, BinaryOp::Sub, &h1), Ok(h2.clone()));
+        assert_eq!(
+            eval_binary_op(&h1, BinaryOp::Mul, &Value::Integer(2)),
+            Ok(h2.clone())
+        );
+        assert_eq!(
+            eval_binary_op(&Value::Integer(3), BinaryOp::Mul, &h1),
+            Ok(h3)
+        );
+        assert_eq!(
+            eval_binary_op(&h2, BinaryOp::Div, &Value::Integer(2)),
+            Ok(h1.clone())
+        );
+        assert_eq!(
+            eval_binary_op(&h1, BinaryOp::Mul, &Value::Float(0.5)),
+            Ok(half.clone())
+        );
+        assert_eq!(
+            eval_binary_op(&h1, BinaryOp::Div, &Value::Float(2.0)),
+            Ok(half.clone())
+        );
+        assert_eq!(
+            eval_binary_op(&h1, BinaryOp::Mul, &dec("0.5")),
+            Ok(half.clone())
+        );
+        assert_eq!(
+            eval_binary_op(&dec("2"), BinaryOp::Mul, &h1),
+            Ok(h2.clone())
+        );
+        assert_eq!(eval_binary_op(&h1, BinaryOp::Div, &dec("2")), Ok(half));
+        assert_eq!(
+            eval_binary_op(&h1, BinaryOp::Div, &Value::Integer(0)),
+            Err(EvalError::DivisionByZero)
+        );
+        assert_eq!(
+            eval_binary_op(&h1, BinaryOp::Div, &Value::Float(0.0)),
+            Err(EvalError::DivisionByZero)
+        );
+        assert_eq!(
+            eval_binary_op(&h1, BinaryOp::Div, &dec("0")),
+            Err(EvalError::DivisionByZero)
+        );
+        assert_eq!(
+            eval_binary_op(
+                &Value::Duration(NdbDuration::from_micros(i64::MAX)),
+                BinaryOp::Mul,
+                &Value::Integer(2)
             ),
             Err(EvalError::OutOfRange(OutOfRange::Bigint))
         );

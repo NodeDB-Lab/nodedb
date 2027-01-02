@@ -449,7 +449,7 @@ mod tests {
             .expect("append");
         assert_eq!(
             mt.get_row(0).expect("read"),
-            Some(vec![Value::Integer(1_500)])
+            Some(vec![Value::Duration(NdbDuration::from_micros(1_500))])
         );
     }
 

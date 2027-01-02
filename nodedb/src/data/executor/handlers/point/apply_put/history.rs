@@ -19,7 +19,8 @@ pub(in crate::data::executor::handlers::point) struct HistoryPut<'a> {
     pub collection: &'a str,
     pub storage_key: &'a StorageKey,
     pub installed: crate::types::SharedInstalledDocument,
-    pub read_projection: serde_json::Value,
+    /// The version, each field in its stored type.
+    pub row: nodedb_types::Value,
     pub slot: HistorySlot,
 }
 
@@ -37,7 +38,7 @@ impl CoreLoop {
             collection,
             storage_key,
             installed,
-            read_projection,
+            row,
             slot,
         } = put;
         let crate::bridge::envelope::RowVersion {
@@ -63,7 +64,7 @@ impl CoreLoop {
         let doc = self
             .maintained_indexes
             .maintains_any(database_id, tid, collection)
-            .then_some(read_projection);
+            .then_some(row);
         let index = self.write_history_index_in_txn(
             txn,
             HistoryIndex {

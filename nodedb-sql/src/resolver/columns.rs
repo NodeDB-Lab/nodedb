@@ -4,14 +4,10 @@
 
 use std::collections::HashMap;
 
-use nodedb_types::DatabaseId;
 use nodedb_types::columnar::schema::TS_AUDIT_COLUMNS;
 
 use crate::error::{Result, SqlError};
-use crate::functions::registry::FunctionRegistry;
-use crate::parser::normalize::table_name_from_factor;
-use crate::temporal::TemporalScope;
-use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlCatalog};
+use crate::types::{CollectionInfo, ColumnInfo};
 
 pub use super::column_naming::{BareColumn, ColumnNaming};
 
@@ -28,25 +24,6 @@ impl ResolvedTable {
     pub fn ref_name(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.name)
     }
-
-    /// The qualifier a join's merged row gives this relation's columns.
-    ///
-    /// A collection or catalog relation's columns are keyed
-    /// `ref_name.column`. An `ARRAY_*` table function's rows keep bare
-    /// column names, so it has none.
-    pub fn row_qualifier(&self) -> Option<&str> {
-        match self.info.engine {
-            EngineType::Array => None,
-            EngineType::DocumentSchemaless
-            | EngineType::DocumentStrict
-            | EngineType::KeyValue
-            | EngineType::Columnar
-            | EngineType::Timeseries
-            | EngineType::Spatial
-            | EngineType::ContinuousAggregate
-            | EngineType::StreamingMaterializedView => Some(self.ref_name()),
-        }
-    }
 }
 
 /// Context built during FROM clause resolution.
@@ -55,11 +32,14 @@ pub struct TableScope {
     /// Tables by reference name (alias or table name).
     pub tables: HashMap<String, ResolvedTable>,
     /// Insertion order for unambiguous column resolution.
-    order: Vec<String>,
+    pub(super) order: Vec<String>,
     /// Names resolvable here that belong to no relation: SELECT output
     /// aliases visible to ORDER BY, GROUP BY, and HAVING, plus the output
     /// names substituted for aggregate calls.
     output_names: Vec<String>,
+    /// Plan-time column types for output columns that belong to no input
+    /// relation (finalized aggregates and computed/aliased GROUP BY keys).
+    output_column_types: HashMap<String, ColumnInfo>,
     /// The enclosing query's scope, for a correlated subquery. A qualifier
     /// naming no relation here resolves there instead. Boxed rather than
     /// borrowed: a lifetime on `TableScope` would ripple through every
@@ -69,7 +49,7 @@ pub struct TableScope {
     /// through their qualifier. A MERGE source and the `excluded` relation of
     /// `ON CONFLICT DO UPDATE` are both qualified-only, so a bare name in a
     /// WHEN or SET clause names the target column.
-    qualified_only: Vec<String>,
+    pub(super) qualified_only: Vec<String>,
     /// Whether the SELECT this scope backs produces the statement's result
     /// rows. Only such a SELECT list may hold a Control-Plane-computed item:
     /// the Control Plane evaluates the statement's output rows and nothing
@@ -86,6 +66,22 @@ pub struct TableScope {
     /// How a column reference to one of this scope's relations names its
     /// field. A scope nested inside this one never inherits it.
     column_naming: ColumnNaming,
+    /// Columns coalesced by `JOIN ... USING (...)` in this FROM clause.
+    pub(super) using_columns: HashMap<String, crate::resolver::using_columns::UsingBinding>,
+    /// What the query text of a derived table says beyond its columns, by
+    /// reference name.
+    derived: HashMap<String, DerivedFacts>,
+}
+
+/// What a scope records of a derived table or CTE beside its relation.
+#[derive(Debug, Default, Clone)]
+struct DerivedFacts {
+    /// The columns a star over it lists, when they differ from the
+    /// relation's columns.
+    star: Option<Vec<ColumnInfo>>,
+    /// Whether its rows mix two open schemas, so no relation is known to hold
+    /// a field that none declares.
+    mixed: bool,
 }
 
 impl TableScope {
@@ -106,6 +102,44 @@ impl TableScope {
         Ok(())
     }
 
+    /// Add a derived table, whose star lists `star`. `mixed` holds when its
+    /// rows hold the fields of two or more relations with an open schema.
+    pub(super) fn add_derived(
+        &mut self,
+        table: ResolvedTable,
+        star: Vec<ColumnInfo>,
+        mixed: bool,
+    ) -> Result<()> {
+        let key = table.ref_name().to_string();
+        self.add(table)?;
+        let star = Some(star);
+        self.derived.insert(key, DerivedFacts { star, mixed });
+        Ok(())
+    }
+
+    /// Record that the rows of the relation referenced as `key` mix two open
+    /// schemas.
+    pub(super) fn mark_mixed(&mut self, key: &str) {
+        self.derived.entry(key.to_string()).or_default().mixed = true;
+    }
+
+    /// The columns a star over `table` lists, when this scope recorded them.
+    pub(super) fn derived_star(&self, table: &ResolvedTable) -> Option<&[ColumnInfo]> {
+        self.derived.get(table.ref_name())?.star.as_deref()
+    }
+
+    /// Whether the rows of `table` mix two open schemas.
+    pub(super) fn is_mixed(&self, table: &ResolvedTable) -> bool {
+        self.derived
+            .get(table.ref_name())
+            .is_some_and(|facts| facts.mixed)
+    }
+
+    /// Whether `column` is a field of `table` whose owner is not known.
+    fn has_no_owner(&self, table: &ResolvedTable, column: &str) -> bool {
+        self.is_mixed(table) && !table.info.columns.iter().any(|c| c.name == column)
+    }
+
     /// Add a relation that only a qualified reference reaches.
     ///
     /// A bare column name skips it, so a name both this relation and a
@@ -117,7 +151,15 @@ impl TableScope {
         Ok(())
     }
 
-    fn column_exists(&self, table: &ResolvedTable, column: &str) -> bool {
+    pub(super) fn table_accepts_column(&self, table: &ResolvedTable, column: &str) -> bool {
+        self.column_exists(table, column)
+    }
+
+    pub(super) fn has_output_name(&self, column: &str) -> bool {
+        self.output_names.iter().any(|n| n == column)
+    }
+
+    pub(super) fn column_exists(&self, table: &ResolvedTable, column: &str) -> bool {
         if table.info.open_schema {
             return true;
         }
@@ -141,7 +183,7 @@ impl TableScope {
         table.info.columns.iter().any(|c| c.name == column)
     }
 
-    fn is_ambiguous_in_table(table: &ResolvedTable, column: &str) -> bool {
+    pub(super) fn is_ambiguous_in_table(table: &ResolvedTable, column: &str) -> bool {
         table
             .info
             .columns
@@ -152,7 +194,7 @@ impl TableScope {
     }
 
     fn validate_column(&self, table: &ResolvedTable, column: &str) -> Result<()> {
-        if Self::is_ambiguous_in_table(table, column) {
+        if Self::is_ambiguous_in_table(table, column) || self.has_no_owner(table, column) {
             return Err(SqlError::AmbiguousColumn {
                 column: column.into(),
             });
@@ -266,6 +308,22 @@ impl TableScope {
         out
     }
 
+    /// A copy of this scope widened with plan-time types for output columns
+    /// such as finalized aggregates and computed GROUP BY keys.
+    pub fn with_typed_output_columns(&self, columns: impl IntoIterator<Item = ColumnInfo>) -> Self {
+        let mut out = self.clone();
+        for column in columns {
+            out.output_column_types
+                .insert(column.name.to_lowercase(), column);
+        }
+        out
+    }
+
+    /// The plan-time type registered for an output column, if any.
+    pub(crate) fn output_column_type(&self, column: &str) -> Option<&ColumnInfo> {
+        self.output_column_types.get(&column.to_lowercase())
+    }
+
     /// A single-relation scope, for the DML planners that resolve one
     /// collection and build no FROM clause.
     pub fn single(table: ResolvedTable) -> Result<Self> {
@@ -306,6 +364,8 @@ impl TableScope {
     ///   an implicit column): it resolves there.
     /// - None declares it and two or more accept any name: refused as
     ///   ambiguous. Picking one would read NULL for a field the other holds.
+    ///   A derived table that selects `*` from two such relations counts as
+    ///   two.
     /// - None accepts it: the enclosing query's scope is tried, else the
     ///   column is unknown.
     pub fn resolve_bare(&self, column: &str) -> Result<BareColumn<'_>> {
@@ -333,6 +393,9 @@ impl TableScope {
             &[table] => return Ok(BareColumn::Relation(table)),
             [] => {}
             _ => {
+                if let Some(table) = self.resolve_using_bare(col, &declared) {
+                    return Ok(BareColumn::Relation(table));
+                }
                 return Err(SqlError::AmbiguousColumn {
                     column: col.to_string(),
                 });
@@ -344,6 +407,9 @@ impl TableScope {
             .filter(|table| self.column_exists(table, col))
             .collect();
         match accepting.as_slice() {
+            &[table] if self.has_no_owner(table, col) => Err(SqlError::AmbiguousColumn {
+                column: col.to_string(),
+            }),
             &[table] => Ok(BareColumn::Relation(table)),
             [] => match &self.outer {
                 Some(outer) => outer.resolve_bare(col).map(|_| BareColumn::Outer),
@@ -356,9 +422,14 @@ impl TableScope {
                     column: col.to_string(),
                 }),
             },
-            _ => Err(SqlError::AmbiguousColumn {
-                column: col.to_string(),
-            }),
+            _ => {
+                if let Some(table) = self.resolve_using_bare(col, &accepting) {
+                    return Ok(BareColumn::Relation(table));
+                }
+                Err(SqlError::AmbiguousColumn {
+                    column: col.to_string(),
+                })
+            }
         }
     }
 
@@ -398,57 +469,6 @@ impl TableScope {
         self.order.first().and_then(|key| self.tables.get(key))
     }
 
-    /// Reject a `USING (column)` key that `right_ref`'s relation or every
-    /// other relation lacks, or that either side declares more than once.
-    pub fn check_using_column(&self, right_ref: Option<&str>, column: &str) -> Result<()> {
-        let col = column;
-        let right_key = right_ref.map(str::to_lowercase);
-        let right = right_key.as_deref().and_then(|key| self.tables.get(key));
-        let carriers: Vec<(&str, &ResolvedTable)> = self
-            .order
-            .iter()
-            .filter(|key| !self.qualified_only.contains(*key))
-            .filter_map(|key| {
-                let table = &self.tables[key];
-                self.column_exists(table, col)
-                    .then_some((key.as_str(), table))
-            })
-            .collect();
-        let has_both = match (right, right_key.as_deref()) {
-            (Some(right), Some(key)) => {
-                if Self::is_ambiguous_in_table(right, col)
-                    || carriers
-                        .iter()
-                        .any(|(k, t)| *k != key && Self::is_ambiguous_in_table(t, col))
-                {
-                    return Err(SqlError::AmbiguousColumn {
-                        column: col.to_string(),
-                    });
-                }
-                self.column_exists(right, col) && carriers.iter().any(|(k, _)| *k != key)
-            }
-            _ => {
-                if carriers
-                    .iter()
-                    .any(|(_, t)| Self::is_ambiguous_in_table(t, col))
-                {
-                    return Err(SqlError::AmbiguousColumn {
-                        column: col.to_string(),
-                    });
-                }
-                carriers.len() >= 2
-            }
-        };
-        if has_both {
-            Ok(())
-        } else {
-            Err(SqlError::UnknownColumn {
-                table: right_key.unwrap_or_else(|| "<unknown>".into()),
-                column: col.to_string(),
-            })
-        }
-    }
-
     /// The resolved tables, in the order the FROM clause introduced them.
     pub fn tables_in_order(&self) -> impl Iterator<Item = &ResolvedTable> {
         self.order.iter().map(|key| &self.tables[key])
@@ -468,25 +488,27 @@ impl TableScope {
         })
     }
 
-    /// The declared column a reference names, when the relation declares it.
+    /// The declared column a reference names, when the relation declares it,
+    /// with the engine of that relation. `None` in place of the engine for a
+    /// column the query computes.
     pub fn declared_column_with_engine(
         &self,
         table_ref: Option<&str>,
         column: &str,
-    ) -> Option<(crate::types::EngineType, &ColumnInfo)> {
+    ) -> Option<(Option<crate::types::EngineType>, &ColumnInfo)> {
         let col = column;
         match table_ref {
             Some(tref) => {
                 let table = self.table_by_ref(tref)?;
                 let info = table.info.columns.iter().find(|c| c.name == col)?;
-                Some((table.info.engine, info))
+                Some((Some(table.info.engine), info))
             }
             None => self.tables_in_order().find_map(|t| {
                 t.info
                     .columns
                     .iter()
                     .find(|c| c.name == col)
-                    .map(|c| (t.info.engine, c))
+                    .map(|c| (Some(t.info.engine), c))
             }),
         }
     }
@@ -494,105 +516,6 @@ impl TableScope {
     pub fn declared_column(&self, table_ref: Option<&str>, column: &str) -> Option<&ColumnInfo> {
         self.declared_column_with_engine(table_ref, column)
             .map(|(_, info)| info)
-    }
-
-    /// Resolve tables from a FROM clause.
-    ///
-    /// A derived-subquery factor is planned here so its relation carries the
-    /// search cells its plan produces; the planner context (`functions`,
-    /// `temporal`) is required for that and for no other arm.
-    pub fn resolve_from(
-        catalog: &dyn SqlCatalog,
-        functions: &FunctionRegistry,
-        temporal: TemporalScope,
-        from: &[sqlparser::ast::TableWithJoins],
-    ) -> Result<Self> {
-        let mut scope = Self::new();
-        let from_names = crate::resolver::derived::from_relation_names(from);
-        let factors = from.iter().flat_map(|twj| {
-            std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
-        });
-        for factor in factors {
-            scope
-                .resolve_table_factor(catalog, functions, temporal, factor)
-                .map_err(|e| {
-                    crate::resolver::derived::refuse_correlated_derived(e, factor, &from_names)
-                })?;
-        }
-        Ok(scope)
-    }
-
-    fn resolve_table_factor(
-        &mut self,
-        catalog: &dyn SqlCatalog,
-        functions: &FunctionRegistry,
-        temporal: TemporalScope,
-        factor: &sqlparser::ast::TableFactor,
-    ) -> Result<()> {
-        // ARRAY_*(...) table-valued function: synthesize a ResolvedTable
-        // from the columns the call's rows carry so equi-join keys against
-        // the TVF's output rows resolve.
-        if let Some(resolved) =
-            crate::resolver::array_tvf::resolve_array_tvf(catalog, factor, temporal)?
-        {
-            self.add(resolved)?;
-            return Ok(());
-        }
-        // Derived subquery, LATERAL or not: register the alias as the relation
-        // its projection list exposes — a column reference on the alias
-        // resolves without a catalog lookup. A non-LATERAL subquery is planned
-        // so its relation carries the search cells the plan produces; a
-        // correlated LATERAL one cannot be planned at scope time, and the
-        // lateral planner routes its shapes without those cells.
-        if let sqlparser::ast::TableFactor::Derived {
-            lateral,
-            subquery,
-            alias: Some(alias),
-            ..
-        } = factor
-        {
-            let alias_str = crate::reserved::check_ast_identifier(&alias.name)?;
-            if !*lateral {
-                crate::resolver::derived::check_materialized_column_aliases(
-                    catalog,
-                    &alias_str,
-                    alias.columns.len(),
-                )?;
-            }
-            let declared: Vec<String> = alias
-                .columns
-                .iter()
-                .map(|column| crate::reserved::check_ast_identifier(&column.name))
-                .collect::<Result<_>>()?;
-            let plan = if *lateral {
-                None
-            } else {
-                Some(crate::planner::select::plan_query(
-                    subquery, catalog, functions, temporal,
-                )?)
-            };
-            let info = crate::resolver::derived::infer_subquery_relation(
-                catalog,
-                &alias_str,
-                subquery,
-                plan.as_ref(),
-                functions,
-                temporal,
-            )?;
-            self.add(ResolvedTable {
-                name: alias_str.clone(),
-                alias: Some(alias_str),
-                info: crate::resolver::derived::rename_output_columns(info, &declared),
-            })?;
-            return Ok(());
-        }
-        if let Some((name, alias)) = table_name_from_factor(factor)? {
-            let info = catalog
-                .resolve_relation(DatabaseId::DEFAULT, &name)?
-                .ok_or_else(|| SqlError::UnknownTable { name: name.clone() })?;
-            self.add(ResolvedTable { name, alias, info })?;
-        }
-        Ok(())
     }
 }
 
@@ -633,7 +556,7 @@ mod tests {
     use super::test_support::open_scope;
     use super::*;
     use crate::types::{CollectionInfo, ColumnInfo, EngineType, SqlDataType};
-    use nodedb_types::PrimaryEngine;
+    use nodedb_types::{DatabaseId, PrimaryEngine};
 
     fn strict_collection(name: &str, columns: Vec<&str>) -> CollectionInfo {
         CollectionInfo {
@@ -830,13 +753,16 @@ mod tests {
     }
 
     #[test]
-    fn array_relation_columns_carry_no_qualifier() {
+    fn array_relation_columns_carry_the_qualifier_of_their_call() {
         let scope = join_scope(vec![
             ("a", strict_collection("articles", vec!["id", "title"])),
             ("g", array_relation("genome", vec!["chrom", "qual"])),
         ]);
-        assert_eq!(scope.bare_column_qualifier("qual").expect("resolves"), None);
-        assert_eq!(scope.qualified_column_qualifier("g"), None);
+        assert_eq!(
+            scope.bare_column_qualifier("qual").expect("resolves"),
+            Some("g".to_string())
+        );
+        assert_eq!(scope.qualified_column_qualifier("g"), Some("g".to_string()));
         assert_eq!(scope.qualified_column_qualifier("a"), Some("a".to_string()));
     }
 
@@ -1008,6 +934,60 @@ mod tests {
         assert!(
             matches!(err, SqlError::AmbiguousColumn { ref column } if column == "id"),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn unsupported_table_factors_return_typed_errors() {
+        use crate::types::{CollectionInfo, SqlCatalog, SqlCatalogError};
+
+        struct EmptyCatalog;
+        impl SqlCatalog for EmptyCatalog {
+            fn get_collection(
+                &self,
+                _database_id: DatabaseId,
+                _name: &str,
+            ) -> std::result::Result<Option<CollectionInfo>, SqlCatalogError> {
+                Ok(None)
+            }
+        }
+
+        let unnest = crate::plan_sql("SELECT * FROM UNNEST(ARRAY[1, 2]) AS u(x)", &EmptyCatalog)
+            .expect_err("UNNEST must be refused");
+        assert!(
+            matches!(unnest, SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported for UNNEST, got {unnest:?}"
+        );
+
+        let tvf = crate::plan_sql("SELECT * FROM generate_series(1, 3) AS g(x)", &EmptyCatalog)
+            .expect_err("unknown TVF must be refused");
+        assert!(
+            matches!(tvf, SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported for TVF, got {tvf:?}"
+        );
+
+        let renamed = crate::plan_sql("SELECT k FROM t AS q(k)", &EmptyCatalog)
+            .expect_err("a column alias list on a table must be refused");
+        assert!(
+            matches!(renamed, SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported for a column alias list, got {renamed:?}"
+        );
+
+        let unaliased = crate::plan_sql("SELECT * FROM (SELECT 1)", &EmptyCatalog)
+            .expect_err("unaliased subquery in FROM must be refused");
+        assert!(
+            matches!(unaliased, SqlError::Unsupported { ref detail } if detail.contains("alias")),
+            "expected Unsupported mentioning alias for unaliased derived table, got {unaliased:?}"
+        );
+
+        let aliased_nested = crate::plan_sql(
+            "SELECT * FROM (a JOIN b ON a.id = b.id) AS j",
+            &EmptyCatalog,
+        )
+        .expect_err("aliased nested join must be refused");
+        assert!(
+            matches!(aliased_nested, SqlError::FeatureNotSupported { .. }),
+            "expected FeatureNotSupported for aliased nested join, got {aliased_nested:?}"
         );
     }
 }

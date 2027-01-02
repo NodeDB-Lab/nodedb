@@ -236,7 +236,23 @@ fn target_names(target_columns: &[String], select: &ast::Select) -> Result<Vec<S
         }
         return Ok(target_columns.to_vec());
     }
-    select.projection.iter().map(output_name).collect()
+    let names = select
+        .projection
+        .iter()
+        .map(output_name)
+        .collect::<Result<Vec<_>>>()?;
+    // Without a target list each item writes the column it is named after,
+    // and one column holds one of two values.
+    let mut seen = std::collections::HashSet::with_capacity(names.len());
+    if let Some(twice) = names.iter().find(|name| !seen.insert(name.as_str())) {
+        return Err(SqlError::DuplicateColumn {
+            detail: format!(
+                "INSERT ... SELECT without a target column list writes column '{twice}' twice; \
+                 name the target columns, or give each item its own alias"
+            ),
+        });
+    }
+    Ok(names)
 }
 
 /// The output name of a projection item: its alias, else the column it names.

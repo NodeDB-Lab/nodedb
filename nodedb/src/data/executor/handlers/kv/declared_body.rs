@@ -47,8 +47,17 @@ pub(crate) fn coerce_kv_body<'a>(
         return Ok(Cow::Borrowed(body));
     }
     // A raw body holds text, so `"1.50"` re-typed to the decimal `1.50`
-    // writes the bytes it read.
-    let fitted = row_to_kv_body(&Value::Object(map), shape)?;
+    // writes the bytes it read. A map upgrades to Native when a coerced field
+    // (such as UUID) loses its type in plain msgpack.
+    let row = Value::Object(map);
+    let shape = if shape == nodedb_query::msgpack_scan::KvBodyShape::Map
+        && !nodedb_types::plain_msgpack_keeps_type(&row)
+    {
+        nodedb_query::msgpack_scan::KvBodyShape::Native
+    } else {
+        shape
+    };
+    let fitted = row_to_kv_body(&row, shape)?;
     if fitted == body {
         return Ok(Cow::Borrowed(body));
     }

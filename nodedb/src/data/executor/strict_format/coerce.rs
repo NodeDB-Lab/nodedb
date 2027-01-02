@@ -2,7 +2,7 @@
 
 //! Value coercion and JSON conversion for strict document columns.
 
-use nodedb_types::columnar::{ColumnDef, ColumnType, FloatWidth, IntWidth};
+use nodedb_types::columnar::{ColumnDef, ColumnType, FloatWidth, IntWidth, StrictSchema};
 use nodedb_types::value::Value;
 
 /// Coerce a `nodedb_types::Value` to the value `column` stores.
@@ -18,6 +18,26 @@ pub fn coerce_value(val: &Value, column: &ColumnDef) -> crate::Result<Value> {
         column.float_width,
         &column.name,
     )
+}
+
+/// Coerce each field of `row` to its column's declared type, as the tuple
+/// encoder stores it. A gate that judges a row before it encodes judges the
+/// stored value: `9.996` in a `DECIMAL(10,2)` column is `10.00`.
+pub(crate) fn coerce_strict_row(
+    row: &mut std::collections::HashMap<String, Value>,
+    schema: &StrictSchema,
+) -> crate::Result<()> {
+    for column in &schema.columns {
+        if nodedb_types::columnar::schema::is_reserved_bitemporal_column(&column.name) {
+            continue;
+        }
+        if let Some(value) = row.get_mut(&column.name)
+            && !value.is_null()
+        {
+            *value = coerce_value(value, column)?;
+        }
+    }
+    Ok(())
 }
 
 /// The declared numeric rule every write path applies: re-type `val` to
@@ -165,13 +185,32 @@ fn coerce_to_type(val: &Value, col_type: &ColumnType, col_name: &str) -> crate::
                 .map_err(|_| invalid_text(col_name, s, "FLOAT")),
             _ => Err(wrong_kind(col_name, val, "FLOAT")),
         },
-        ColumnType::String | ColumnType::Uuid | ColumnType::Ulid | ColumnType::Regex => match val {
+        ColumnType::Uuid => match val {
+            Value::Uuid(s) | Value::String(s) => nodedb_types::id_gen::canonical_uuid(s.trim())
+                .map(Value::Uuid)
+                .ok_or_else(|| invalid_text(col_name, s, "UUID")),
+            other => Err(wrong_kind(col_name, other, "UUID")),
+        },
+        ColumnType::String | ColumnType::Ulid | ColumnType::Regex => match val {
             Value::String(_) | Value::Uuid(_) | Value::Ulid(_) | Value::Regex(_) => Ok(val.clone()),
             Value::Integer(n) => Ok(Value::String(n.to_string())),
             Value::Float(f) => Ok(Value::String(f.to_string())),
             Value::Decimal(d) => Ok(Value::String(d.to_string())),
             Value::Bool(b) => Ok(Value::String(b.to_string())),
-            other => Ok(Value::String(format!("{other:?}"))),
+            Value::DateTime(dt) | Value::NaiveDateTime(dt) => Ok(Value::String(dt.to_iso8601())),
+            Value::Duration(d) => Ok(Value::String(d.to_pg_interval())),
+            Value::Geometry(g) => Ok(Value::String(g.to_string())),
+            // A text column takes any value as its PostgreSQL text.
+            Value::Array(items) if *col_type == ColumnType::String => Ok(Value::String(
+                nodedb_types::pg_array_text::format_pg_array(items),
+            )),
+            Value::Bytes(bytes) if *col_type == ColumnType::String => Ok(Value::String(
+                nodedb_types::bytea_text::format_bytea_hex(bytes),
+            )),
+            Value::Object(_) if *col_type == ColumnType::String => Ok(Value::String(
+                serde_json::Value::from(val.clone()).to_string(),
+            )),
+            other => Err(wrong_kind(col_name, other, "STRING")),
         },
         ColumnType::Bytes => match val {
             Value::Bytes(_) => Ok(val.clone()),
@@ -265,10 +304,15 @@ fn coerce_to_type(val: &Value, col_type: &ColumnType, col_name: &str) -> crate::
         ColumnType::Duration => match val {
             Value::Duration(_) => Ok(val.clone()),
             Value::Integer(n) => Ok(Value::Integer(*n)),
-            Value::String(s) => s
-                .parse::<i64>()
-                .map(Value::Integer)
-                .map_err(|e| int_text_error(col_name, s, "DURATION", &e)),
+            Value::String(s) => {
+                if let Ok(n) = s.parse::<i64>() {
+                    Ok(Value::Integer(n))
+                } else if let Some(d) = nodedb_types::NdbDuration::parse(s) {
+                    Ok(Value::Duration(d))
+                } else {
+                    Err(invalid_text(col_name, s, "DURATION"))
+                }
+            }
             _ => Err(wrong_kind(col_name, val, "DURATION")),
         },
         ColumnType::Json

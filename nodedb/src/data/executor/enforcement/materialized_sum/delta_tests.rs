@@ -15,8 +15,8 @@ fn binding() -> MaterializedSumBinding {
     }
 }
 
-fn row(account: &str, amount: i64) -> serde_json::Value {
-    serde_json::json!({"account_id": account, "amount": amount})
+fn row(account: &str, amount: i64) -> nodedb_types::Value {
+    nodedb_types::Value::from(serde_json::json!({"account_id": account, "amount": amount}))
 }
 
 /// An INSERT credits its target with the row's whole value.
@@ -125,7 +125,7 @@ fn update_that_moves_the_join_key_yields_two_opposite_deltas() {
 /// A row with no join value does not participate in the binding.
 #[test]
 fn a_row_without_the_join_column_contributes_nothing() {
-    let new_doc = serde_json::json!({"amount": 25});
+    let new_doc = nodedb_types::Value::from(serde_json::json!({"amount": 25}));
     let deltas = fold_sum_deltas(
         &binding(),
         &RowImages::Insert { new_doc: &new_doc },
@@ -140,7 +140,7 @@ fn a_row_without_the_join_column_contributes_nothing() {
 #[test]
 fn clearing_the_join_column_reverses_the_old_contribution() {
     let old_doc = row("a1", 25);
-    let new_doc = serde_json::json!({"amount": 25});
+    let new_doc = nodedb_types::Value::from(serde_json::json!({"amount": 25}));
     let deltas = fold_sum_deltas(
         &binding(),
         &RowImages::Update {
@@ -160,29 +160,43 @@ fn clearing_the_join_column_reverses_the_old_contribution() {
 }
 
 #[test]
-fn json_to_decimal_integer() {
-    assert_eq!(json_to_decimal(&serde_json::json!(100)), Some(d("100")));
-}
-
-#[test]
-fn json_to_decimal_float() {
-    assert!(json_to_decimal(&serde_json::json!(99.5)).is_some());
-}
-
-#[test]
-fn json_to_decimal_string() {
+fn value_to_decimal_integer() {
     assert_eq!(
-        json_to_decimal(&serde_json::json!("1500.75")),
+        value_to_decimal(&nodedb_types::Value::Integer(100)),
+        Some(d("100"))
+    );
+}
+
+#[test]
+fn value_to_decimal_float() {
+    assert!(value_to_decimal(&nodedb_types::Value::Float(99.5)).is_some());
+}
+
+#[test]
+fn value_to_decimal_string() {
+    assert_eq!(
+        value_to_decimal(&nodedb_types::Value::String("1500.75".into())),
         Some(d("1500.75"))
     );
 }
 
 #[test]
-fn json_to_decimal_null() {
-    assert_eq!(json_to_decimal(&serde_json::Value::Null), None);
+fn value_to_decimal_decimal() {
+    assert_eq!(
+        value_to_decimal(&nodedb_types::Value::Decimal(d("123456789012345678.95"))),
+        Some(d("123456789012345678.95"))
+    );
 }
 
 #[test]
-fn json_to_decimal_negative() {
-    assert_eq!(json_to_decimal(&serde_json::json!(-250)), Some(d("-250")));
+fn value_to_decimal_null() {
+    assert_eq!(value_to_decimal(&nodedb_types::Value::Null), None);
+}
+
+#[test]
+fn value_to_decimal_negative() {
+    assert_eq!(
+        value_to_decimal(&nodedb_types::Value::Integer(-250)),
+        Some(d("-250"))
+    );
 }

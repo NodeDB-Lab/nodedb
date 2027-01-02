@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use redb::WriteTransaction;
 
 use crate::data::executor::core_loop::CoreLoop;
-use crate::data::executor::handlers::document::read::decode::decode_scanned_document;
+use crate::data::executor::handlers::document::read::decode::decode_scanned_value;
 use crate::data::executor::sparse_body_format::SparseBodyFormatRef;
 use crate::engine::document::predicate::IndexPredicate;
 use crate::engine::document::store::{StorageKey, extract_index_values};
@@ -109,9 +109,9 @@ fn version_values(
     b: &VersionedBackfill<'_>,
     crs: &nodedb_crs::CrsContext<'_>,
 ) -> crate::Result<BTreeSet<String>> {
-    let doc = decode_scanned_document(body, b.body_format)?;
+    let doc = decode_scanned_value(body, b.body_format)?;
     if let Some(predicate) = b.predicate
-        && !predicate.evaluate_json(&doc, crs)
+        && !predicate.evaluate(&doc, crs)
     {
         return Ok(BTreeSet::new());
     }

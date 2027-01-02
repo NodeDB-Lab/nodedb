@@ -196,6 +196,10 @@ impl NdbDuration {
             return None;
         }
 
+        if let Some(parsed) = parse_clock(s) {
+            return Some(parsed);
+        }
+
         let (neg, s) = if let Some(rest) = s.strip_prefix('-') {
             (true, rest)
         } else {
@@ -257,6 +261,57 @@ impl NdbDuration {
     }
 }
 
+/// Parse the form [`NdbDuration::to_pg_interval`] prints: `[±]N day[s]`, then
+/// `[±]HH:MM:SS[.ffffff]`. The day part can be absent, the clock part not.
+fn parse_clock(s: &str) -> Option<NdbDuration> {
+    let (days, clock) = match s.rsplit_once(char::is_whitespace) {
+        None => (0, s),
+        Some((days, clock)) => {
+            let (count, unit) = days.trim_end().split_once(char::is_whitespace)?;
+            let unit = unit.trim();
+            if !(unit.eq_ignore_ascii_case("day") || unit.eq_ignore_ascii_case("days")) {
+                return None;
+            }
+            (count.parse::<i64>().ok()?, clock)
+        }
+    };
+    let (sign, clock) = if let Some(rest) = clock.strip_prefix('-') {
+        (-1, rest)
+    } else if let Some(rest) = clock.strip_prefix('+') {
+        (1, rest)
+    } else {
+        (1, clock)
+    };
+    let mut parts = clock.split(':');
+    let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    if parts.next().is_some()
+        || fraction.is_empty()
+        || fraction.len() > 6
+        || ![hours, minutes, seconds, fraction].into_iter().all(digits)
+    {
+        return None;
+    }
+    let (hours, minutes, seconds): (i64, i64, i64) = (
+        hours.parse().ok()?,
+        minutes.parse().ok()?,
+        seconds.parse().ok()?,
+    );
+    if minutes > 59 || seconds > 59 {
+        return None;
+    }
+    let micros = fraction.parse::<i64>().ok()? * 10_i64.pow(6 - fraction.len() as u32);
+    let clock = hours
+        .checked_mul(3_600)?
+        .checked_add(minutes * 60 + seconds)?
+        .checked_mul(1_000_000)?
+        .checked_add(micros)?;
+    days.checked_mul(86_400_000_000)?
+        .checked_add(sign * clock)
+        .map(NdbDuration::from_micros)
+}
+
 /// Parse SQL-style word-pair intervals such as `"1 hour"`, `"30 minutes"`,
 /// `"2 days 4 hours"`, `"500 ms"`. Returns `None` if `s` has fewer than two
 /// whitespace-separated tokens or any token pair is invalid.
@@ -308,14 +363,46 @@ fn parse_signed_digits(raw: &str, neg: bool) -> Option<i64> {
 }
 
 impl std::fmt::Display for NdbDuration {
+    /// The PostgreSQL interval text. It is exact, so two durations share a
+    /// text only when they are equal: a key and an index entry rely on it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_human())
+        f.write_str(&self.to_pg_interval())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_postgres_text_reads_back() {
+        for micros in [
+            0,
+            1,
+            1_500_000,
+            5_400_000_000,
+            86_400_000_000,
+            95_400_000_000,
+            777_600_000_000,
+            -1,
+            -5_400_000_000,
+            -95_400_000_000,
+            -777_600_000_000,
+        ] {
+            let duration = NdbDuration::from_micros(micros);
+            let text = duration.to_pg_interval();
+            assert_eq!(NdbDuration::parse(&text), Some(duration), "{text}");
+        }
+        for text in [
+            "1:2",
+            "00:60:00",
+            "x day 00:00:01",
+            "00:00:01.1234567",
+            "1 h 00:00:01",
+        ] {
+            assert_eq!(NdbDuration::parse(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn duration_human_format() {
@@ -452,5 +539,55 @@ mod tests {
                 .to_pg_interval(),
             "-1 days -02:30:00"
         );
+    }
+
+    #[test]
+    fn duration_parse_pg_clock_accepts_plus_and_case_insensitive_day() {
+        assert_eq!(
+            NdbDuration::parse("+01:00:00"),
+            Some(NdbDuration::from_micros(3_600_000_000))
+        );
+        assert_eq!(
+            NdbDuration::parse("1 DAY 01:00:00"),
+            Some(NdbDuration::from_micros(90_000_000_000))
+        );
+        assert_eq!(
+            NdbDuration::parse("+2 DAYS +00:30:00.5"),
+            Some(NdbDuration::from_micros(2 * 86_400_000_000 + 1_800_500_000))
+        );
+        assert_eq!(
+            NdbDuration::parse("-1 DAYS -01:00:00"),
+            Some(NdbDuration::from_micros(-90_000_000_000))
+        );
+        for bad in ["++01:00:00", "+-01:00:00", "1 DAY 01:60:00"] {
+            assert!(
+                NdbDuration::parse(bad).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
+    }
+
+    /// `Display` is a key text: it keeps every microsecond and parses back.
+    #[test]
+    fn display_is_exact_and_parses_back() {
+        for micros in [
+            0,
+            1,
+            1_500,
+            1_000_000,
+            1_500_000,
+            5_400_000_000,
+            86_400_000_000,
+            95_400_000_001,
+            -1_500_000,
+            -95_400_000_000,
+        ] {
+            let text = NdbDuration::from_micros(micros).to_string();
+            assert_eq!(
+                NdbDuration::parse(&text).map(|d| d.micros),
+                Some(micros),
+                "{text}"
+            );
+        }
     }
 }

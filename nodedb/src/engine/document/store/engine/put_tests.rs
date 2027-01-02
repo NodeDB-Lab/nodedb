@@ -69,27 +69,27 @@ fn overwrite_moves_the_index_and_keeps_history() {
 
     assert!(
         doc_engine
-            .index_lookup("users", "$.city", "s:oslo", None)
+            .index_lookup("users", "$.city", "s:oslo\x01", None)
             .unwrap()
             .is_empty(),
         "the overwrite tombstones the old value"
     );
     assert_eq!(
         doc_engine
-            .index_lookup("users", "$.city", "s:rome", None)
+            .index_lookup("users", "$.city", "s:rome\x01", None)
             .unwrap(),
         vec![key(1)]
     );
     assert_eq!(
         doc_engine
-            .index_lookup("users", "$.city", "s:oslo", Some(first))
+            .index_lookup("users", "$.city", "s:oslo\x01", Some(first))
             .unwrap(),
         vec![key(1)],
         "a read at the first version's cut sees the old value"
     );
     assert!(
         doc_engine
-            .index_lookup("users", "$.city", "s:rome", Some(first))
+            .index_lookup("users", "$.city", "s:rome\x01", Some(first))
             .unwrap()
             .is_empty()
     );

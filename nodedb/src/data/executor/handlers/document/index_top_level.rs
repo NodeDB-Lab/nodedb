@@ -24,7 +24,7 @@ use redb::WriteTransaction;
 use super::index_maintained_set::FencedStep;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::core_loop::maintained_indexes::PreparedSet;
-use crate::data::executor::handlers::document::read::decode::decode_scanned_document;
+use crate::data::executor::handlers::document::read::decode::decode_scanned_value;
 use crate::data::executor::sparse_body_format::SparseBodyFormatRef;
 use crate::engine::document::store::{StorageKey, extract_index_values};
 use crate::engine::sparse::btree::{
@@ -231,9 +231,9 @@ fn top_level_values(
     set: &MaintainedIndexSet,
     body_format: SparseBodyFormatRef<'_>,
 ) -> crate::Result<BTreeSet<(String, String)>> {
-    let doc = decode_scanned_document(body, body_format)?;
+    let doc = decode_scanned_value(body, body_format)?;
     let mut out = BTreeSet::new();
-    let Some(object) = doc.as_object() else {
+    let nodedb_types::Value::Object(object) = &doc else {
         return Ok(out);
     };
     for key in object.keys() {

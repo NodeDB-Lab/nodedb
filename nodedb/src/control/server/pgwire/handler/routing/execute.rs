@@ -316,11 +316,19 @@ impl NodeDbPgHandler {
                     .await;
             }
 
+            let cross_shard_period_lock =
+                crate::control::planner::period_lock::has_cross_shard_period_lock(
+                    &self.state,
+                    &tasks,
+                )
+                .map_err(|error| sql_error(&error))?;
+
             // Read once, ahead of the gateway gate: an in-block write must never
             // forward here, or it applies durably outside the transaction. A
-            // settled statement commits through Calvin below: a forward applies
-            // its tasks one by one and checks no read.
+            // settled statement or cross-shard period lock commits through Calvin
+            // below: a forward applies its tasks one by one and checks no read.
             if tx_state != TransactionState::InBlock
+                && !cross_shard_period_lock
                 && !crate::control::planner::calvin::ships_balance_delta(&tasks, &sum_target_reads)
                 && let Some(responses) = self
                     .maybe_dispatch_tasks_via_gateway(
@@ -366,7 +374,7 @@ impl NodeDbPgHandler {
                     // writes stay off static Calvin so `clone_write` runs.
                     if tx_state != TransactionState::InBlock
                         && !writes_clone
-                        && !sum_target_reads.is_empty()
+                        && (!sum_target_reads.is_empty() || cross_shard_period_lock)
                     {
                         return self
                             .dispatch_calvin_multishard(
@@ -399,6 +407,7 @@ impl NodeDbPgHandler {
                         let cross_shard_mode = self.sessions.cross_shard_txn_mode(session_id);
                         if cross_shard_mode
                             == crate::control::server::shared::session::cross_shard_mode::CrossShardTxnMode::Strict
+                            || cross_shard_period_lock
                         {
                             return self
                                 .dispatch_calvin_multishard(

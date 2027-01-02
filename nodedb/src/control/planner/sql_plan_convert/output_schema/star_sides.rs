@@ -18,11 +18,11 @@ use nodedb_sql::types::{
 use crate::control::server::response_shape::schema::OutputColumn;
 
 use super::super::aggregate::has_star;
-use super::build::build_output_schema;
 use super::columns::{StarSide, storage_columns_for_scope};
 use super::cte_types::CteTypesCatalog;
 use super::join_types::{emits_right_rows, relation_read};
-use super::lateral_star::{LateralInner, projected_side};
+use super::lateral_star::{LateralInner, LateralRows, push_lateral_sides};
+use super::star_sides_cte::collect_cte_star_sides;
 
 /// Push the closed stored leaves of one join side onto `out`. Returns false
 /// when the side holds any other leaf.
@@ -73,12 +73,17 @@ pub(super) fn collect_star_sides(
             alias,
             projection,
             ..
+        })
+        | SqlPlan::RangeScan(RangeScanPlan {
+            collection,
+            alias,
+            projection,
+            ..
         }) => (collection, alias.as_deref(), projection, false),
         SqlPlan::TimeseriesScan(TimeseriesScanPlan {
             collection, alias, ..
         }) => (collection, alias.as_deref(), &[], false),
-        SqlPlan::RangeScan(RangeScanPlan { collection, .. })
-        | SqlPlan::SpatialScan { collection, .. }
+        SqlPlan::SpatialScan { collection, .. }
         | SqlPlan::VectorSearch { collection, .. }
         | SqlPlan::MultiVectorSearch { collection, .. }
         | SqlPlan::SparseSearch { collection, .. }
@@ -97,7 +102,7 @@ pub(super) fn collect_star_sides(
         // ordered bare column list from the definition body's output schema.
         SqlPlan::Cte(CtePlan { definitions, outer }) => {
             let overlay = CteTypesCatalog::build(catalog, definitions, database_id)?;
-            return collect_cte_star_sides(outer, definitions, &overlay, database_id, out);
+            return collect_cte_star_sides(outer, definitions, &overlay, database_id, false, out);
         }
         // A bare subquery or aggregate carries no FROM-clause alias of its own.
         SqlPlan::ConstantResult { .. }
@@ -207,105 +212,13 @@ fn stored_side_for_scope(
     }))
 }
 
-/// Push the star sides of a `SqlPlan::Cte`'s outer query, resolving any scan
-/// that names a definition in `definitions` to that definition body's ordered
-/// output schema under the outer scan's alias.
-fn collect_cte_star_sides(
-    outer: &SqlPlan,
-    definitions: &[(String, SqlPlan)],
-    overlay: &CteTypesCatalog<'_>,
-    database_id: nodedb_types::DatabaseId,
-    out: &mut Vec<StarSide>,
-) -> Result<bool, SqlError> {
-    match outer {
-        SqlPlan::Join {
-            left,
-            right,
-            join_type,
-            ..
-        } => {
-            let left_closed = collect_cte_star_sides(left, definitions, overlay, database_id, out)?;
-            if !emits_right_rows(*join_type) {
-                return Ok(left_closed);
-            }
-            Ok(left_closed
-                && collect_cte_star_sides(right, definitions, overlay, database_id, out)?)
-        }
-        SqlPlan::Scan {
-            collection,
-            alias,
-            projection,
-            ..
-        } => {
-            if let Some((_, body)) = definitions.iter().find(|(name, _)| name == collection) {
-                let body_schema =
-                    build_output_schema(std::slice::from_ref(body), overlay, database_id, None)?;
-                if body_schema.columns.is_empty() {
-                    return Ok(false);
-                }
-                let qualifier = alias.as_deref().unwrap_or(collection.as_str());
-                let keeps_all = projection.is_empty()
-                    || projection
-                        .iter()
-                        .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
-                let columns: Vec<OutputColumn> = if keeps_all {
-                    body_schema
-                        .columns
-                        .into_iter()
-                        .map(|col| OutputColumn {
-                            lookup_key: format!("{qualifier}.{}", col.display_name),
-                            ..col
-                        })
-                        .collect()
-                } else {
-                    let mut cols = Vec::new();
-                    for p in projection {
-                        let name = match p {
-                            Projection::Column(q) => q.rsplit('.').next().unwrap_or(q.as_str()),
-                            Projection::Computed { alias, .. }
-                            | Projection::CpComputed { alias, .. } => alias.as_str(),
-                            Projection::Star | Projection::QualifiedStar(_) => continue,
-                        };
-                        if let Some(col) =
-                            body_schema.columns.iter().find(|c| c.display_name == name)
-                        {
-                            cols.push(OutputColumn {
-                                lookup_key: format!("{qualifier}.{}", col.display_name),
-                                ..col.clone()
-                            });
-                        }
-                    }
-                    cols
-                };
-                out.push(StarSide {
-                    names: vec![qualifier.to_string()],
-                    qualifier: Some(qualifier.to_string()),
-                    unlisted_keys: true,
-                    columns,
-                    closed: true,
-                });
-                return Ok(true);
-            }
-            collect_star_sides(outer, overlay, database_id, out)
-        }
-        SqlPlan::Cte(CtePlan {
-            definitions: inner_defs,
-            outer: inner_outer,
-        }) => {
-            let inner_overlay = CteTypesCatalog::build(overlay, inner_defs, database_id)?;
-            collect_cte_star_sides(inner_outer, inner_defs, &inner_overlay, database_id, out)
-        }
-        _ => collect_star_sides(outer, overlay, database_id, out),
-    }
-}
-
 /// The side of a read of one relation that accepts undeclared columns, or
 /// `None` for any other plan.
 ///
 /// Its star reads its columns from the rows, so the side is not closed. It
 /// still reaches only the keys `<alias>.<column>` and shows their bare
 /// names, as a star over that relation alone does.
-pub(super) fn open_relation_side(
+fn open_relation_side(
     plan: &SqlPlan,
     catalog: &dyn SqlCatalog,
     database_id: nodedb_types::DatabaseId,
@@ -319,7 +232,7 @@ pub(super) fn open_relation_side(
 /// The open star side of `collection`, read under `alias`. Its columns are
 /// the relation's declared columns, and its star reaches every key under
 /// its qualifier.
-fn open_side(
+pub(super) fn open_side(
     catalog: &dyn SqlCatalog,
     database_id: nodedb_types::DatabaseId,
     collection: &str,
@@ -346,7 +259,7 @@ fn open_side(
 
 /// The star side of `collection` read under `alias`: closed when the
 /// relation accepts no undeclared column, else open.
-fn relation_side(
+pub(super) fn relation_side(
     catalog: &dyn SqlCatalog,
     database_id: nodedb_types::DatabaseId,
     collection: &str,
@@ -358,12 +271,12 @@ fn relation_side(
     }
 }
 
-/// The sides of the outer rows a scalar cross join reads, left first, or
-/// `None` when a side reads no single relation.
+/// The sides of the outer rows a join reads, left first, or `None` when a
+/// side reads no identifiable relation.
 ///
-/// The join attaches the scalar's value to each outer row, so the star
-/// lists these sides and never the value. A side that accepts undeclared
-/// columns still bounds the star to the keys under its qualifier.
+/// Closed sides keep their declared column order and open sides remain open
+/// under their own qualifier, so one open side never demotes a closed sibling
+/// side to row-key order.
 pub(super) fn outer_star_sides(
     plan: &SqlPlan,
     catalog: &dyn SqlCatalog,
@@ -374,8 +287,8 @@ pub(super) fn outer_star_sides(
 }
 
 /// Push the sides of the rows `plan` emits onto `out`. Returns false when a
-/// side reads no single relation.
-fn push_outer_sides(
+/// side reads no identifiable relation.
+pub(super) fn push_outer_sides(
     plan: &SqlPlan,
     catalog: &dyn SqlCatalog,
     database_id: nodedb_types::DatabaseId,
@@ -395,6 +308,22 @@ fn push_outer_sides(
             return Ok(true);
         }
         return push_outer_sides(right, catalog, database_id, out);
+    }
+    // A tail that only filters, orders or limits emits its input's columns.
+    if let SqlPlan::Subquery {
+        input,
+        projection,
+        window_functions,
+        ..
+    } = plan
+        && projection.iter().all(|p| matches!(p, Projection::Star))
+        && window_functions.is_empty()
+    {
+        return push_outer_sides(input, catalog, database_id, out);
+    }
+    if let SqlPlan::Cte(CtePlan { definitions, outer }) = plan {
+        let overlay = CteTypesCatalog::build(catalog, definitions, database_id)?;
+        return collect_cte_star_sides(outer, definitions, &overlay, database_id, true, out);
     }
     if let SqlPlan::LateralTopK(LateralTopKPlan {
         outer,
@@ -443,52 +372,4 @@ fn push_outer_sides(
         }
         None => Ok(false),
     }
-}
-
-/// The two sides of a LATERAL join's rows.
-struct LateralRows<'a> {
-    outer: &'a SqlPlan,
-    outer_alias: Option<&'a str>,
-    inner: Option<LateralInner<'a>>,
-    lateral_alias: &'a str,
-}
-
-/// Push the outer side, then the inner side, of a LATERAL join's rows.
-///
-/// A read of one relation as the outer side writes its keys under the
-/// outer alias, else the collection name. Any other outer plan writes the
-/// keys its own rows carry. The inner side writes its keys under the
-/// lateral alias.
-fn push_lateral_sides(
-    lateral: LateralRows<'_>,
-    catalog: &dyn SqlCatalog,
-    database_id: nodedb_types::DatabaseId,
-    out: &mut Vec<StarSide>,
-) -> Result<bool, SqlError> {
-    let LateralRows {
-        outer,
-        outer_alias,
-        inner,
-        lateral_alias,
-    } = lateral;
-    if let Some(collection) = super::super::lateral::collection_name_from_plan(outer) {
-        let alias = outer_alias.unwrap_or(collection.as_str());
-        out.push(relation_side(
-            catalog,
-            database_id,
-            &collection,
-            Some(alias),
-        )?);
-    } else if !push_outer_sides(outer, catalog, database_id, out)? {
-        return Ok(false);
-    }
-    let Some(inner) = inner else {
-        return Ok(false);
-    };
-    let side = match projected_side(&inner, lateral_alias, catalog, database_id)? {
-        Some(side) => side,
-        None => open_side(catalog, database_id, inner.collection, Some(lateral_alias))?,
-    };
-    out.push(side);
-    Ok(true)
 }

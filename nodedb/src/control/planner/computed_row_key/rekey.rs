@@ -2,6 +2,7 @@
 
 //! Rekey the evaluated entries of one SELECT list beside a star.
 
+use nodedb_query::expr::is_relation_row_key;
 use nodedb_sql::types::plan::referenced_columns;
 use nodedb_sql::types::{JoinType, Projection, SortKey, SqlExpr, SqlPlan, WindowSpec};
 
@@ -20,7 +21,8 @@ pub(super) type RowKeys = Vec<(String, String)>;
 /// `SELECT a + b AS a, a AS z` reads the stored `a` beside the value `a`.
 ///
 /// A renamed column (`a AS x`) reads its source column and writes nothing,
-/// so it keeps its alias. A window spec that names a rekeyed alias follows
+/// so it keeps its alias. An entry under the row key of a relation's column
+/// keeps that key, which no other entry has. A window spec that names a rekeyed alias follows
 /// it, and so does a bare sort key on that window's alias.
 ///
 /// A bare sort key on any other name reads a field the rows carry. The
@@ -49,6 +51,9 @@ pub(super) fn rekey_projection(
             | Projection::QualifiedStar(_) => continue,
             Projection::Computed { alias, .. } | Projection::CpComputed { alias, .. } => alias,
         };
+        if is_relation_row_key(alias) {
+            continue;
+        }
         let key = computed_row_key(position, alias);
         let old = std::mem::replace(alias, key.clone());
         renamed.push((old, key));
@@ -77,8 +82,15 @@ pub(super) fn rekey_projection(
 }
 
 /// Whether an evaluated entry of `projection` shows the output name of
-/// another entry.
+/// another entry. The row key of a relation's column is a name of its own.
 fn shares_an_output_name(projection: &[Projection]) -> bool {
+    let shown_name = |alias: &str| {
+        if is_relation_row_key(alias) {
+            alias.to_string()
+        } else {
+            computed_display_name(alias).into_owned()
+        }
+    };
     let shown: Vec<(String, bool)> = projection
         .iter()
         .filter_map(|entry| match entry {
@@ -93,9 +105,9 @@ fn shares_an_output_name(projection: &[Projection]) -> bool {
             Projection::Computed {
                 expr: SqlExpr::Column { .. },
                 alias,
-            } => Some((computed_display_name(alias).into_owned(), false)),
+            } => Some((shown_name(alias), false)),
             Projection::Computed { alias, .. } | Projection::CpComputed { alias, .. } => {
-                Some((computed_display_name(alias).into_owned(), true))
+                Some((shown_name(alias), true))
             }
             Projection::Star | Projection::QualifiedStar(_) => None,
         })

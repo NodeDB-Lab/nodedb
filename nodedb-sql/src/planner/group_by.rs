@@ -10,6 +10,7 @@ use sqlparser::ast::{self, GroupByExpr};
 
 use crate::error::Result;
 use crate::parser::normalize::normalize_ident;
+use crate::planner::agg_naming::group_key_row_name;
 use crate::planner::group_key_bind::GroupKeyColumns;
 use crate::resolver::ColumnScope;
 use crate::resolver::columns::TableScope;
@@ -48,7 +49,9 @@ pub fn convert_group_by_with_projection(
     let key_scope = scope.with_output_names(
         crate::planner::select::select_output_aliases(projection)
             .into_iter()
-            .filter(|alias| !is_self_alias(projection, alias)),
+            .filter(|alias| {
+                !is_self_alias(projection, alias) && !names_aggregate(projection, alias)
+            }),
     );
     let key_scope = ColumnScope::Relations(&key_scope);
     match group_by {
@@ -70,6 +73,21 @@ pub fn convert_group_by_with_projection(
             })
             .collect(),
     }
+}
+
+fn is_aggregate(expr: &ast::Expr) -> bool {
+    crate::aggregate_walk::contains_aggregate(
+        expr,
+        &crate::functions::registry::FunctionRegistry::new(),
+    )
+}
+
+/// Whether `alias` names a SELECT item that evaluates an aggregate.
+fn names_aggregate(projection: &[ast::SelectItem], alias: &str) -> bool {
+    projection.iter().any(|item| {
+        matches!(item, ast::SelectItem::ExprWithAlias { expr, alias: name }
+            if normalize_ident(name) == alias && is_aggregate(expr))
+    })
 }
 
 /// Whether `alias` is the output name of a SELECT item `col AS col` that
@@ -147,6 +165,9 @@ fn resolve_output_alias<'a>(
     projection.iter().find_map(|item| match item {
         ast::SelectItem::ExprWithAlias { expr, alias }
             if normalize_ident(alias) == needle
+                // An aggregate is no group key, so the name is a column of
+                // the input, declared or not.
+                && !is_aggregate(expr)
                 // `SELECT col AS col` resolves to itself; leaving it alone
                 // keeps the key a plain column reference.
                 && !matches!(expr, ast::Expr::Identifier(i) if normalize_ident(i) == needle) =>
@@ -173,21 +194,33 @@ pub fn group_by_output_aliases(
     scope: &TableScope,
 ) -> Vec<Option<String>> {
     let keys = GroupKeyColumns::new(group_by, scope);
-    (0..group_by.len())
-        .map(|index| projection_alias_for_key(projection, &keys, index))
+    group_by
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let row_name = group_key_row_name(group_by, index);
+            let computed = !matches!(key, SqlExpr::Column { name, .. } if *name == row_name);
+            projection_alias_for_key(projection, &keys, index, computed)
+        })
         .collect()
 }
 
 /// The explicit alias of the projection item whose expression equals the
-/// computed GROUP BY key at `index`.
+/// GROUP BY key at `index`. A column the row does not hold under its own name
+/// (`computed`) takes that name as its alias: a coalesced `USING` key, or a
+/// key whose name another relation's key shares.
 fn projection_alias_for_key(
     projection: &[ast::SelectItem],
     keys: &GroupKeyColumns<'_>,
     index: usize,
+    computed: bool,
 ) -> Option<String> {
     projection.iter().find_map(|item| match item {
         ast::SelectItem::ExprWithAlias { expr, alias } if keys.is_key(expr, index) => {
             Some(normalize_ident(alias))
+        }
+        ast::SelectItem::UnnamedExpr(expr) if computed && keys.is_key(expr, index) => {
+            expr_column_name(expr)
         }
         ast::SelectItem::ExprWithAlias { .. }
         | ast::SelectItem::UnnamedExpr(_)

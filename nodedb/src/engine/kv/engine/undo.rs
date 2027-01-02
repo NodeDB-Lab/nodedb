@@ -11,7 +11,7 @@
 use super::KvEngine;
 use super::reads::{KvEntryImage, KvKeyRef};
 use crate::engine::kv::engine_helpers::{
-    decode_document, expiry_key, extract_all_field_values_from_msgpack, table_key,
+    decode_document_value, expiry_key, extract_all_field_values_from_msgpack, table_key,
 };
 use crate::engine::kv::entry::NO_EXPIRY;
 use crate::engine::kv::hash_table::LiveVersion;
@@ -97,8 +97,9 @@ impl KvEngine {
                 self.sorted_indexes.on_delete(tkey, key);
             }
             if let Some(prior) = prior {
-                let document = decode_document(&prior.value);
-                self.sorted_indexes.on_put(tkey, key, document.as_ref());
+                let document = decode_document_value(&prior.value);
+                self.sorted_indexes
+                    .on_put_value(tkey, key, document.as_ref());
             }
         }
         Ok(())

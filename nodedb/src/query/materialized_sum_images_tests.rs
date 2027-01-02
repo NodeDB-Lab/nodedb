@@ -324,3 +324,57 @@ fn a_conflict_assignment_can_move_the_join_key() {
         ]
     );
 }
+
+#[test]
+fn typed_decimal_update_and_conflict_assignments_keep_exact_delta() {
+    use std::collections::HashMap;
+
+    let old_amount = d("123456789012345678.95");
+    let step = d("0.05");
+    let mut fields = HashMap::new();
+    fields.insert(
+        "account_id".to_string(),
+        nodedb_types::Value::String("a1".to_string()),
+    );
+    fields.insert(
+        "amount".to_string(),
+        nodedb_types::Value::Decimal(old_amount),
+    );
+    let stored = nodedb_types::Value::Object(fields);
+
+    let updates = vec![(
+        "amount".to_string(),
+        UpdateValue::Expr(nodedb_query::expr::SqlExpr::BinaryOp {
+            left: Box::new(nodedb_query::expr::SqlExpr::Column("amount".to_string())),
+            op: nodedb_query::expr::BinaryOp::Add,
+            right: Box::new(nodedb_query::expr::SqlExpr::Literal(
+                nodedb_types::Value::Decimal(step),
+            )),
+        }),
+    )];
+    let crs = nodedb_crs::CrsContext::builtin_only();
+    let post = apply_update_assignments_value(&stored, &updates, &crs).expect("assign");
+    let deltas =
+        binding_image_deltas_value(&binding(), Some(&stored), Some(&post), &crs).expect("fold");
+    assert_eq!(
+        deltas,
+        vec![BindingDelta {
+            join_value: "a1".to_string(),
+            delta: d("0.05"),
+        }]
+    );
+
+    let submitted = nodedb_types::Value::Object(HashMap::new());
+    let conflict_post =
+        apply_conflict_assignments_value(&stored, &submitted, &updates, &crs).expect("conflict");
+    let conflict_deltas =
+        binding_image_deltas_value(&binding(), Some(&stored), Some(&conflict_post), &crs)
+            .expect("conflict fold");
+    assert_eq!(
+        conflict_deltas,
+        vec![BindingDelta {
+            join_value: "a1".to_string(),
+            delta: d("0.05"),
+        }]
+    );
+}
