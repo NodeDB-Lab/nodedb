@@ -82,6 +82,32 @@ fn for_cores_zero_treated_as_one() {
 }
 
 #[test]
+fn for_cores_with_limit_scales_for_small_containers_and_large_hosts() {
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+
+    // 128 MiB container, 1 core -> 10% = 12.8 MiB (must not inflate to 32 MiB or 1 GiB).
+    let b128 = SlabBudget::for_cores_with_limit(1, 128 * MIB);
+    assert_eq!(b128.limit(), (128 * MIB as u64) / 10);
+
+    // 512 MiB container, 4 cores -> 10% / 4 = 12.8 MiB per core.
+    let b512 = SlabBudget::for_cores_with_limit(4, 512 * MIB);
+    assert_eq!(b512.limit(), (512 * MIB as u64) / 10 / 4);
+
+    // 4 GiB, 4 cores -> 10% / 4 = 102.4 MiB per core.
+    let b4g = SlabBudget::for_cores_with_limit(4, 4 * GIB);
+    assert_eq!(b4g.limit(), (4 * GIB as u64) / 10 / 4);
+
+    // 64 GiB, 4 cores -> capped at 1 GiB per core.
+    let b64g = SlabBudget::for_cores_with_limit(4, 64 * GIB);
+    assert_eq!(b64g.limit(), MAX_BUDGET_PER_CORE);
+
+    // Zero cores treated as one without division by zero.
+    let b0 = SlabBudget::for_cores_with_limit(0, 512 * MIB);
+    assert_eq!(b0.limit(), (512 * MIB as u64) / 10);
+}
+
+#[test]
 fn detect_system_memory() {
     // On Linux, /proc/meminfo should exist and return > 0.
     if cfg!(target_os = "linux") {

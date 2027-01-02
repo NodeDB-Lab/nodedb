@@ -126,6 +126,35 @@ impl SlabBudget {
         }
     }
 
+    /// Create a slab budget auto-tuned from a configured memory limit.
+    ///
+    /// Allocates `SLAB_MEMORY_FRACTION` (10%) of `memory_limit_bytes`, divided
+    /// evenly across `num_cores.max(1)`. Caps at [`MAX_BUDGET_PER_CORE`] (1 GB)
+    /// and never rounds a small container above its 10% share.
+    pub fn for_cores_with_limit(num_cores: usize, memory_limit_bytes: usize) -> Self {
+        let cores = num_cores.max(1) as u64;
+        let limit = if memory_limit_bytes == 0 {
+            FALLBACK_BUDGET_PER_CORE
+        } else {
+            let total_slab = ((memory_limit_bytes as u128) * 10 / 100) as u64;
+            let per_core = total_slab / cores;
+            let effective_min = MIN_BUDGET_PER_CORE.min(per_core).max(1);
+            per_core.clamp(effective_min, MAX_BUDGET_PER_CORE)
+        };
+
+        tracing::info!(
+            limit_mb = limit / (1024 * 1024),
+            memory_limit_mb = memory_limit_bytes / (1024 * 1024),
+            num_cores,
+            "slab budget auto-tuned from configured memory limit"
+        );
+
+        Self {
+            limit,
+            total_sheds: AtomicU64::new(0),
+        }
+    }
+
     /// Create a slab budget auto-tuned from system memory.
     ///
     /// Allocates `SLAB_MEMORY_FRACTION` (10%) of total system RAM, divided
