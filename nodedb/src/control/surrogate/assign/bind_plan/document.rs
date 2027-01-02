@@ -138,19 +138,25 @@ pub(super) fn bind(binder: &IdentityBinder<'_>, op: &mut DocumentOp) -> crate::R
                         collection,
                         document_id,
                         surrogate,
-                        ..
-                    }
-                    | DocumentResolvedMutation::Delete {
-                        collection,
-                        document_id,
-                        surrogate,
+                        precondition: None,
                         ..
                     } => slots.push(BindSlot::keyed(
                         binder.plan_key(collection.as_str())?,
                         document_id.as_bytes(),
                         surrogate,
                     )),
+                    // Existing-row updates (`precondition: Some(_)`) and
+                    // deletes mutate rows whose identities are already bound
+                    // in the catalog; never register a new key for them (#792).
+                    DocumentResolvedMutation::Put {
+                        precondition: Some(_),
+                        ..
+                    }
+                    | DocumentResolvedMutation::Delete { .. } => {}
                 }
+            }
+            if slots.is_empty() {
+                return Ok(());
             }
             binder.resolve_slots_in_place(slots)
         }

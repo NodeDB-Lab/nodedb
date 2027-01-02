@@ -140,16 +140,21 @@ impl CoreLoop {
             let surrogate = storage_key.surrogate();
             let precondition_valid_time =
                 self.doc_resolve_valid_time(&ctx, collection, &storage_key)?;
-            // Rendered once here — `ResolvedPut::document_id` is the one `&str`
-            // API downstream that still needs the storage key as text.
-            let doc_id = storage_key.to_string();
+            // Carry the logical user identity, never the hex `StorageKey`:
+            // `ResolvedWrite` binds `document_id` into the surrogate catalog
+            // on new-row puts, and existing-row mutations must not register
+            // the hex storage key as a second primary key (#792).
+            let value_bytes = doc_format::encode_to_msgpack(&doc);
+            let doc_value = nodedb_types::Value::from(doc);
+            let doc_identity =
+                RowIdentity::of_row_value(&doc_value, Some(&ctx.identity_column), storage_key);
             mutations.push(put_mutation(
                 task.request.database_id,
                 ResolvedPut {
                     collection,
-                    document_id: &doc_id,
+                    document_id: doc_identity.as_str(),
                     surrogate,
-                    value: doc_format::encode_to_msgpack(&doc),
+                    value: value_bytes,
                     precondition: Some(current_bytes),
                     precondition_valid_time,
                     resolved_sum_targets,
@@ -157,7 +162,7 @@ impl CoreLoop {
                 },
             )?);
             if returning.is_some() {
-                returned_docs.push(nodedb_types::Value::from(doc));
+                returned_docs.push(doc_value);
             }
         }
 
@@ -207,9 +212,16 @@ impl CoreLoop {
         let mut mutations = Vec::with_capacity(matched.len());
         let mut rows: Vec<(RowIdentity, Vec<u8>)> = Vec::new();
         for (key, stored) in matched {
-            // `RETURNING` reports the row's client-visible identity, never
-            // the storage key.
-            let identity = key.to_identity();
+            // `RETURNING` and resolved mutations carry the row's logical
+            // identity, never the hex storage key (#792).
+            let identity = match &ctx.strict_schema {
+                Some(schema) => {
+                    crate::data::executor::strict_format::binary_tuple_to_msgpack(&stored, schema)
+                        .map(|mp| RowIdentity::of_stored_row(&mp, Some(&ctx.identity_column), key))
+                        .unwrap_or_else(|| key.to_identity())
+                }
+                None => RowIdentity::of_stored_row(&stored, Some(&ctx.identity_column), key),
+            };
             rls_write_gate::admit_stored_row(
                 rls_write_check,
                 rls_write_gate::GatedRow {
@@ -225,12 +237,12 @@ impl CoreLoop {
             .map_err(ErrorCode::from)?;
             let surrogate = key.surrogate();
             let precondition_valid_time = self.doc_resolve_valid_time(&ctx, collection, &key)?;
-            let doc_id = key.to_string();
+            let doc_id = identity.as_str();
             mutations.push(delete_mutation(
                 task.request.database_id,
                 ResolvedDelete {
                     collection,
-                    document_id: &doc_id,
+                    document_id: doc_id,
                     surrogate,
                     precondition: Some(stored.clone()),
                     precondition_valid_time,
