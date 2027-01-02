@@ -33,6 +33,9 @@ pub(super) fn tail_schema(
     body: OutputSchema,
     merged: bool,
 ) -> OutputSchema {
+    // A body that is rewritten once holds `t.* AS *` for its side star, and a
+    // CTE read by a join passes here a second time.
+    let projection = &*nodedb_sql::planner::select::with_side_stars(projection);
     let mut types = HashMap::new();
     for column in &body.columns {
         types

@@ -20,6 +20,7 @@ fn point_get(name: &str) -> PhysicalPlan {
 fn post_processing_takes_the_footprint_of_its_input() {
     let post = PhysicalPlan::Query(QueryOp::PostProcess {
         input: Box::new(point_get("a")),
+        input_rows: Default::default(),
         filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),

@@ -78,6 +78,16 @@ pub(crate) fn body_under_column_list(
         // The rows hold each column by its name, or by its key when two
         // columns share the name.
         let keys = row_keys(columns.iter().map(|column| column.name.as_str()));
+        // A branch that reads undeclared fields keeps whole rows, which hold
+        // one value under a shared name.
+        let shares_a_name = || {
+            keys.iter()
+                .zip(columns)
+                .any(|(key, column)| *key != column.name)
+        };
+        if output.open && shares_a_name() {
+            return Err(one_value_for_both(name));
+        }
         if keys == names && !evaluates_later(&body) {
             return Ok(body);
         }
@@ -110,12 +120,7 @@ pub(crate) fn body_under_column_list(
     // Any other body, such as an aggregate or a set operation, keeps its rows.
     // A tail over it reads them by their keys and writes the names.
     let Some(reads) = tail_reads_of(&body, output) else {
-        return Err(SqlError::Unsupported {
-            detail: format!(
-                "relation '{name}' gives two columns one name, and its rows keep one value for \
-                 both. Alias one of them in the body SELECT"
-            ),
-        });
+        return list_in_a_tail(body, &names).ok_or_else(|| one_value_for_both(name));
     };
     let projection = reads
         .into_iter()
@@ -123,6 +128,30 @@ pub(crate) fn body_under_column_list(
         .map(|(expr, alias)| Projection::Computed { expr, alias })
         .collect();
     Ok(tail(body, projection))
+}
+
+/// `body`, a timeseries read of plain rows, with its SELECT list moved into a
+/// tail that writes `names`. The scan keys its columns by name, so its own
+/// list holds one value under a shared name.
+fn list_in_a_tail(body: SqlPlan, names: &[String]) -> Option<SqlPlan> {
+    let SqlPlan::TimeseriesScan(mut scan) = body else {
+        return None;
+    };
+    if !scan.aggregates.is_empty() || !scan.group_by.is_empty() || !scan.output.is_empty() {
+        return None;
+    }
+    let renamed = rename_projection_items(&scan.projection, names)?;
+    scan.projection.clear();
+    Some(tail(SqlPlan::TimeseriesScan(scan), renamed))
+}
+
+fn one_value_for_both(name: &str) -> SqlError {
+    SqlError::Unsupported {
+        detail: format!(
+            "relation '{name}' gives two columns one name, and its rows keep one value for \
+             both. Alias one of them in the body SELECT"
+        ),
+    }
 }
 
 /// Whether `body` returns the rows of a set operation as they are.

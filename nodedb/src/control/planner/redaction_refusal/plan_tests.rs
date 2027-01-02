@@ -165,6 +165,7 @@ fn aggregate_under_post_process_is_refused() {
     let store = store_with_rule("users", "support", "ssn");
     let plan = PhysicalPlan::Query(QueryOp::PostProcess {
         input: Box::new(aggregate_plan("users", vec![agg_spec("min", "ssn")])),
+        input_rows: Default::default(),
         filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
@@ -445,6 +446,7 @@ fn an_aggregate_over_a_post_processed_join_is_refused() {
         aggregate_over(
             PhysicalPlan::Query(QueryOp::PostProcess {
                 input: Box::new(hash_join(None)),
+                input_rows: Default::default(),
                 filters: Vec::new(),
                 projection: Vec::new(),
                 computed_columns: Vec::new(),

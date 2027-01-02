@@ -42,6 +42,7 @@ fn tail(input: PhysicalPlan, renames: &[(&str, &str)]) -> PhysicalPlan {
     };
     PhysicalPlan::Query(QueryOp::PostProcess {
         input: Box::new(input),
+        input_rows: Default::default(),
         filters: Vec::new(),
         projection: Vec::new(),
         computed_columns,

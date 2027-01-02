@@ -62,6 +62,36 @@ fn single_source_matches_qualified_keys_by_column() {
     assert_eq!(r["a.name"], "Alice");
 }
 
+/// A named relation over a self-join keeps two columns of one name under an
+/// internal key each. Both copies are masked beside another source, and a
+/// column of that source with the same name is not.
+#[test]
+fn a_shared_name_of_a_named_relation_is_masked_beside_another_source() {
+    use nodedb_query::expr::relation_row_key;
+
+    let store = store_with("users", "support", vec![mask("ssn", "***")]);
+    let (first, second) = (relation_row_key(0, "ssn"), relation_row_key(1, "ssn"));
+    let mut r = Map::new();
+    for key in [
+        format!("x.{first}"),
+        format!("x.{second}"),
+        format!("x.{}", relation_row_key(0, "name")),
+        format!("c.{first}"),
+    ] {
+        r.insert(key, json!("clear"));
+    }
+    store.apply_flat_row(
+        1,
+        &["support".into()],
+        &[("x".into(), "users".into()), ("c".into(), "orders".into())],
+        &mut r,
+    );
+    assert_eq!(r[&format!("x.{first}")], "***");
+    assert_eq!(r[&format!("x.{second}")], "***");
+    assert_eq!(r[&format!("x.{}", relation_row_key(0, "name"))], "clear");
+    assert_eq!(r[&format!("c.{first}")], "clear");
+}
+
 #[test]
 fn role_without_the_policy_sees_the_clear_value() {
     let store = store_with("users", "support", vec![mask("email", "***")]);

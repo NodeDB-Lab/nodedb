@@ -87,9 +87,29 @@ pub fn reads_cte_body_unchanged(plan: &SqlPlan, cte_name: &str, body: &SqlPlan) 
     }
 }
 
+/// `body` as a tail around its relation reads it. A body that can emit the
+/// rows of a join states that the name of the relation ends their qualifiers.
+pub(super) fn body_of_named_relation(body: SqlPlan) -> SqlPlan {
+    match body {
+        SqlPlan::Join { .. }
+        | SqlPlan::LateralTopK(_)
+        | SqlPlan::LateralLoop(_)
+        | SqlPlan::Union { .. }
+        | SqlPlan::Intersect { .. }
+        | SqlPlan::Except { .. }
+        | SqlPlan::Subquery { .. }
+        | SqlPlan::Cte(_) => crate::planner::select::named_rows(body),
+        body => body,
+    }
+}
+
 /// Wrap `input` in a `Subquery` post-processor carrying the outer
 /// constraints that `input` has no slot for.
+///
+/// `input` is the body of a named relation, and the outer query reads its
+/// columns without the qualifiers of a join inside it.
 fn wrap_in_subquery(input: SqlPlan, filters: Vec<Filter>, outer: ScanRef<'_>) -> SqlPlan {
+    let input = body_of_named_relation(input);
     SqlPlan::Subquery {
         input: Box::new(input),
         filters,

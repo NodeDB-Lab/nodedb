@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! The switchable probe: each name a node reads must be a key its input
-//! writes.
+//! writes, and each column of the answer a key the plan writes.
 
 use nodedb_physical::physical_plan::PhysicalPlan;
 
-use super::emitted::emitted;
+use super::emitted::{RowKeys, emitted};
 use super::reads::reads_of;
 use crate::control::planner::computed_row_key::computed_display_name;
 use crate::control::planner::plan_children::children;
+use crate::control::server::response_shape::schema::OutputSchema;
 
 /// What the probe does with a read that no key answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,33 +71,73 @@ pub fn probe_plan(plan: &PhysicalPlan, mode: ProbeMode) -> crate::Result<()> {
     for reads in reads_of(plan) {
         let keys = emitted(reads.input);
         for name in reads.names.iter().filter(|name| !keys.answers(name)) {
-            let shown = computed_display_name(name);
-            let written: Vec<_> = keys
-                .listed
-                .iter()
-                .flatten()
-                .map(|key| computed_display_name(key))
-                .collect();
-            tracing::error!(
-                node = reads.node,
-                column = %shown,
-                ?written,
-                bare_names = keys.bare_names,
-                "row key probe: the plan reads a column that its input does not write"
-            );
-            if mode == ProbeMode::Refuse {
-                return Err(crate::Error::Internal {
-                    detail: format!(
-                        "row key probe: the {} reads column '{shown}', which its input does not \
-                         write. Written: {written:?}. Report this statement, or run \
-                         SET nodedb.row_key_probe = 'off'",
-                        reads.node
-                    ),
-                });
-            }
+            report(reads.node, name, &keys, mode)?;
         }
     }
     children(plan)
         .into_iter()
         .try_for_each(|child| probe_plan(child, mode))
+}
+
+/// Compare the columns of the answer with the keys `plan` writes.
+///
+/// The answer finds a cell by the column's key, by the part after its last
+/// dot, or by its name. A column of an open star comes from the rows, and the
+/// Control Plane writes a computed one.
+pub fn probe_answer(
+    plan: &PhysicalPlan,
+    schema: &OutputSchema,
+    mode: ProbeMode,
+) -> crate::Result<()> {
+    if mode == ProbeMode::Off {
+        return Ok(());
+    }
+    let keys = emitted(plan);
+    let from_rows = |index: &usize| {
+        !schema.star.expanded && schema.star.spans.iter().any(|s| s.columns.contains(index))
+    };
+    for (index, column) in schema.columns.iter().enumerate() {
+        let computed = schema
+            .cp_computed
+            .iter()
+            .any(|entry| entry.alias == column.display_name || entry.alias == column.lookup_key);
+        let key = column.lookup_key.as_str();
+        let last = key.rsplit_once('.').map_or(key, |(_, last)| last);
+        let found = [key, last, column.display_name.as_str()]
+            .iter()
+            .any(|name| keys.holds(name));
+        if !computed && !from_rows(&index) && !found {
+            report("answer", key, &keys, mode)?;
+        }
+    }
+    Ok(())
+}
+
+/// Log a read of `name` that no key of `keys` answers, and end the statement
+/// in the mode `refuse`.
+fn report(node: &str, name: &str, keys: &RowKeys, mode: ProbeMode) -> crate::Result<()> {
+    let shown = computed_display_name(name);
+    let written: Vec<_> = keys
+        .listed
+        .iter()
+        .flatten()
+        .map(|key| computed_display_name(key))
+        .collect();
+    tracing::error!(
+        node,
+        column = %shown,
+        ?written,
+        bare_names = keys.bare_names,
+        "row key probe: the plan reads a column that its input does not write"
+    );
+    if mode == ProbeMode::Refuse {
+        return Err(crate::Error::Internal {
+            detail: format!(
+                "row key probe: the {node} reads column '{shown}', which its input does not \
+                 write. Written: {written:?}. Report this statement, or run \
+                 SET nodedb.row_key_probe = 'off'"
+            ),
+        });
+    }
+    Ok(())
 }

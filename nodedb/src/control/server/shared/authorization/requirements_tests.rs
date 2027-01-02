@@ -148,6 +148,7 @@ fn gathered_rows_require_their_sources() {
 fn wrappers_over_an_input_delegate_to_it() {
     let post_process = crate::bridge::envelope::PhysicalPlan::Query(QueryOp::PostProcess {
         input: Box::new(provider_scan(Some("orders"))),
+        input_rows: Default::default(),
         filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),
@@ -181,6 +182,7 @@ fn wrappers_over_an_input_delegate_to_it() {
     assert_eq!(plan_requirements(&aggregate), orders);
     let constant = crate::bridge::envelope::PhysicalPlan::Query(QueryOp::PostProcess {
         input: Box::new(provider_scan(None)),
+        input_rows: Default::default(),
         filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),

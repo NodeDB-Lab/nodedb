@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use nodedb_physical::physical_plan::RenamedColumn;
-use nodedb_query::expr::COMPUTED_KEY_MARK;
+use nodedb_query::expr::{COMPUTED_KEY_MARK, is_relation_row_key};
 use nodedb_types::Value;
 use serde_json::{Map, Value as JsonValue};
 
@@ -314,12 +314,35 @@ impl RedactionStore {
                 row.redact_key(&format!("{qualifier}.{}", rule.field), &rule.mode);
             }
         }
+        // Two columns of one name in a named relation take an internal key
+        // each, and the rule names the column inside that key.
+        let shared: Vec<(String, RedactionMode)> = row
+            .keys()
+            .filter_map(|key| {
+                let mode = sources.iter().find_map(|(qualifier, rules)| {
+                    let column = key.strip_prefix(qualifier)?.strip_prefix('.')?;
+                    if !is_relation_row_key(column) {
+                        return None;
+                    }
+                    let shown = computed_display_name(column);
+                    rules
+                        .iter()
+                        .find(|rule| rule.field == shown.as_ref())
+                        .map(|rule| rule.mode.clone())
+                })?;
+                Some((key.to_owned(), mode))
+            })
+            .collect();
+        for (key, mode) in &shared {
+            row.redact_key(key, mode);
+        }
 
         // Fail-closed pass over the keys no single source owns.
         let unattributed: Vec<String> = row
             .keys()
             .filter(|key| attribution_count(key, &sources) != 1)
             .filter(|key| !has_known_source(key, renames))
+            .filter(|key| !shared.iter().any(|(masked, _)| masked == key))
             .map(str::to_owned)
             .collect();
         for key in unattributed {

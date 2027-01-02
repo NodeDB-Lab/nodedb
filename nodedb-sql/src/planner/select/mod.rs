@@ -46,8 +46,8 @@ mod window_placement;
 
 pub(crate) use body_names::emits_merged_star;
 pub(crate) use cte_catalog::CteCatalog;
-pub(crate) use derived_output::{body_under_column_list, rekey_join_output};
-pub use derived_output::{side_star_body, side_star_entries, with_side_stars};
+pub(crate) use derived_output::{body_under_column_list, named_rows, rekey_join_output};
+pub use derived_output::{named_rows_body, side_star_body, side_star_entries, with_side_stars};
 pub(crate) use entry::plan_nested_arm;
 pub use entry::{plan_query, plan_statement_query};
 pub(crate) use grouped_scalars::{GroupedScalars, plan_grouped_scalars};

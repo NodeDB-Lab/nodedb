@@ -5,7 +5,7 @@
 //!
 //! [`merged_join_sides`] states which qualifiers the rows of a plan carry.
 
-use nodedb_physical::physical_plan::{GatheredSource, PhysicalPlan, QueryOp};
+use nodedb_physical::physical_plan::{GatheredSource, PhysicalPlan, QueryOp, SideRows};
 use nodedb_types::id::QualifiedCollection;
 
 pub(in crate::control::server::exchange::resolve) use crate::control::planner::row_keys::merged_join_sides;
@@ -25,6 +25,17 @@ pub(in crate::control::server::exchange::resolve) fn record_join_sides(
     }
 }
 
+/// Where the columns of merged join rows come from.
+#[derive(Debug, Default)]
+pub(in crate::control::server::exchange::resolve) struct SideOrigins {
+    /// The bare stored collection of each side qualifier, for a side that is
+    /// one direct collection.
+    pub collections: std::collections::HashMap<String, String>,
+    /// Whether redaction has run on the rows. A set operation masks the rows
+    /// of its branches, and a second hash of a cell is another value.
+    pub masked: bool,
+}
+
 /// Map each join side qualifier to its bare stored collection name when that
 /// side is a single direct collection (not a nested body).
 ///
@@ -32,10 +43,25 @@ pub(in crate::control::server::exchange::resolve) fn record_join_sides(
 /// rules of its own side's collection only (R7).
 pub(in crate::control::server::exchange::resolve) fn merged_join_side_collections(
     plan: &PhysicalPlan,
-) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    collect_side_collections(plan, &mut out);
-    out
+) -> SideOrigins {
+    let mut collections = std::collections::HashMap::new();
+    collect_side_collections(plan, &mut collections);
+    SideOrigins {
+        collections,
+        masked: is_set_operation(plan),
+    }
+}
+
+/// Whether the rows of `plan` are those of a set operation.
+fn is_set_operation(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Query(QueryOp::SetOp { .. }) => true,
+        PhysicalPlan::Query(QueryOp::Exchange(exchange)) => is_set_operation(&exchange.child),
+        PhysicalPlan::Query(QueryOp::PostProcess {
+            input, projection, ..
+        }) if projection.is_empty() => is_set_operation(input),
+        _ => false,
+    }
 }
 
 fn collect_side_collections(
@@ -48,6 +74,10 @@ fn collect_side_collections(
     match op {
         QueryOp::Exchange(exchange) => collect_side_collections(&exchange.child, out),
         QueryOp::UnbudgetedScan(inner) => collect_side_collections(inner, out),
+        QueryOp::PostProcess {
+            input_rows: SideRows::Derived,
+            ..
+        } => {}
         QueryOp::PostProcess {
             input, projection, ..
         } if projection.is_empty() => collect_side_collections(input, out),

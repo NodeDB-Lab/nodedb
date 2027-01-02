@@ -444,6 +444,7 @@ mod tests {
         let store = store_with_read_policy("docs");
         let mut plan = PhysicalPlan::Query(QueryOp::PostProcess {
             input: Box::new(rag_fusion("docs")),
+            input_rows: Default::default(),
             filters: Vec::new(),
             projection: Vec::new(),
             computed_columns: Vec::new(),

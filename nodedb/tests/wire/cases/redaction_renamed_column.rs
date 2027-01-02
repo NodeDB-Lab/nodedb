@@ -12,7 +12,7 @@ const PASSWORD: &str = "redact-rename-secret-1";
 const SSN: &str = "123-45-6789";
 
 /// Statements that return `ssn` under another name, over `{c}`.
-const RENAMED: [&str; 17] = [
+const RENAMED: [&str; 19] = [
     "SELECT ssn AS s FROM {c}",
     "SELECT ssn AS s FROM {c} ORDER BY name",
     "SELECT ssn AS a, ssn AS b FROM {c}",
@@ -33,7 +33,15 @@ const RENAMED: [&str; 17] = [
      SELECT d.* FROM {c} x CROSS JOIN d",
     "SELECT o.* FROM {c} y CROSS JOIN (SELECT d.*, x.name AS v FROM {c} x CROSS JOIN \
      (SELECT t.*, b.name AS w FROM {c} t JOIN {c} b ON t.name = b.name) d) o",
+    "SELECT x.*, y.name AS v FROM (SELECT * FROM {c} t JOIN {c} b ON t.name = b.name) x \
+     CROSS JOIN {c} y",
+    "SELECT x.* FROM {c} y, LATERAL (SELECT * FROM {c} t JOIN {c} b ON t.name = b.name) x",
 ];
+
+/// A star over a self-join under two more relations. A tail that lists the
+/// renamed column is refused, and rows that hold undeclared fields are masked.
+const NESTED_STAR: &str = "SELECT x.*, y.name AS v FROM (SELECT q.*, 1 AS z FROM \
+     (SELECT * FROM {c} t JOIN {c} b ON t.name = b.name) q) x CROSS JOIN {c} y";
 
 /// Statements that aggregate `ssn` under another name, over `{c}`.
 const AGGREGATED: [&str; 6] = [
@@ -95,6 +103,20 @@ async fn assert_masked_under_every_name(ddl: &str, collection: &str, insert: &st
             cells.iter().any(|cell| cell == "***"),
             "{sql}: the mask is missing: {cells:?}"
         );
+    }
+
+    let sql = NESTED_STAR.replace("{c}", collection);
+    match client.simple_query(&sql).await {
+        Ok(_) => {
+            let cells: Vec<String> = text_of(&client, &sql).await.concat();
+            assert!(!cells.iter().any(|cell| cell == SSN), "{sql}: {cells:?}");
+            assert!(cells.iter().any(|cell| cell == "***"), "{sql}: {cells:?}");
+        }
+        Err(error) => assert_eq!(
+            error.code().map(|code| code.code()),
+            Some("42501"),
+            "{sql}: {error:?}"
+        ),
     }
 
     // The rule covers one column. A rename of another column stays readable.

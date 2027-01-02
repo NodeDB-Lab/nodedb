@@ -12,7 +12,9 @@
 //! projection and limit in one tail. The tail also carries every post-process
 //! layer above the scan. It runs once, over the full merged set.
 
-use nodedb_physical::physical_plan::{ExchangeOp, KvOp, PhysicalPlan, QueryOp, SortKeySpec};
+use nodedb_physical::physical_plan::{
+    ExchangeOp, KvOp, PhysicalPlan, QueryOp, SideRows, SortKeySpec,
+};
 use nodedb_physical::physical_task::PhysicalTask;
 use nodedb_query::msgpack_scan;
 
@@ -31,6 +33,7 @@ pub(super) struct KvScanTail {
 
 /// The fields of one `QueryOp::PostProcess` node above the scan.
 struct PostProcessLayer {
+    input_rows: SideRows,
     filters: Vec<u8>,
     projection: Vec<String>,
     computed_columns: Vec<u8>,
@@ -109,6 +112,7 @@ pub(super) fn split_kv_scan(
         }
         PhysicalPlan::Query(QueryOp::PostProcess {
             input,
+            input_rows,
             filters,
             projection,
             computed_columns,
@@ -122,6 +126,7 @@ pub(super) fn split_kv_scan(
                 return Ok(None);
             };
             tail.layers.push(PostProcessLayer {
+                input_rows: *input_rows,
                 filters: filters.clone(),
                 projection: projection.clone(),
                 computed_columns: computed_columns.clone(),
@@ -243,6 +248,7 @@ impl KvScanTail {
         for layer in self.layers {
             plan = PhysicalPlan::Query(QueryOp::PostProcess {
                 input: Box::new(plan),
+                input_rows: layer.input_rows,
                 filters: layer.filters,
                 projection: layer.projection,
                 computed_columns: layer.computed_columns,

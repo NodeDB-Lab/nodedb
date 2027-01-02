@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use nodedb_types::Value;
 
-use super::{ProbeMode, RowKeys, match_side_prefix, rekey_rows};
+use super::{ProbeMode, RowKeys, match_side_prefix, probe_answer, rekey_rows};
 
 fn keys(listed: &[&str], bare_names: bool) -> RowKeys {
     RowKeys {
@@ -75,4 +75,51 @@ fn a_field_name_keeps_its_own_dots() {
     assert_eq!(match_side_prefix("t.a.b", &sides), Some((0, "a.b")));
     assert_eq!(match_side_prefix("t.u.g", &sides), Some((1, "g")));
     assert_eq!(match_side_prefix("x.g", &sides), None);
+}
+
+/// A tail that passes `t.id` through holds no key `id`. The answer then shows
+/// NULL, and no node of the plan names the column.
+#[test]
+fn an_announced_column_needs_a_key_of_the_plan() {
+    use nodedb_physical::physical_plan::{PhysicalPlan, QueryOp};
+
+    use crate::control::server::response_shape::schema::{OutputColumn, OutputSchema};
+    use crate::control::server::response_shape::types::DdlColType;
+
+    let tail = |key: &str| {
+        PhysicalPlan::Query(QueryOp::PostProcess {
+            input: Box::new(PhysicalPlan::Query(QueryOp::FacetCounts {
+                collection: nodedb_types::id::QualifiedCollection::new(
+                    nodedb_types::DatabaseId::DEFAULT,
+                    "t",
+                ),
+                filters: Vec::new(),
+                rls_filters: Vec::new(),
+                fields: Vec::new(),
+                limit_per_facet: 0,
+                system_time: Default::default(),
+            })),
+            input_rows: Default::default(),
+            filters: Vec::new(),
+            projection: vec![key.to_string()],
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            sort_keys: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+        })
+    };
+    let schema = OutputSchema {
+        columns: vec![OutputColumn {
+            display_name: "id".into(),
+            lookup_key: "id".into(),
+            ty: DdlColType::Text,
+        }],
+        ..OutputSchema::default()
+    };
+    assert!(probe_answer(&tail("id"), &schema, ProbeMode::Refuse).is_ok());
+    let error = probe_answer(&tail("t.id"), &schema, ProbeMode::Refuse).expect_err("no key `id`");
+    assert!(error.to_string().contains("the answer reads column 'id'"));
+    assert!(probe_answer(&tail("t.id"), &schema, ProbeMode::Off).is_ok());
 }

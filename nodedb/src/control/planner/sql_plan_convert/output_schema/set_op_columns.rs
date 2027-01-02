@@ -28,11 +28,12 @@ use nodedb_sql::SqlError;
 use nodedb_sql::catalog::{SqlCatalog, SqlCatalogError};
 use nodedb_sql::types::{
     CollectionInfo, CtePlan, DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan,
-    RangeScanPlan, RecursiveScanPlan, SqlPlan, TextSearchPlan, TimeseriesScanPlan,
+    JoinType, RangeScanPlan, RecursiveScanPlan, SqlPlan, TextSearchPlan, TimeseriesScanPlan,
 };
 
 use super::build::{build_output_schema, whole_row_schema};
 use super::cte_types::{CteTypesCatalog, runnable_branch};
+use crate::control::planner::computed_row_key::computed_display_name;
 use crate::control::server::response_shape::schema::{CpComputedColumn, OutputSchema};
 
 /// A catalog that resolves no collection, for a converter that holds no
@@ -60,13 +61,28 @@ pub struct SetOpBranch<'p> {
     pub beside_star: Vec<String>,
     /// The Control-Plane computed columns of the SELECT list, in its order.
     pub computed: Vec<CpComputedColumn>,
+    /// What a branch shows that returns the whole rows of a join with a
+    /// schemaless side. Those rows keep each field under `relation.column`.
+    /// `None` for every other branch.
+    pub join_sides: Option<JoinRows>,
+}
+
+/// The whole rows of a join, as a branch shows them. Two branches pair when
+/// these are equal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinRows {
+    /// The joined relations in SELECT-list order.
+    sides: Vec<String>,
+    /// The row keys of the computed entries beside the stars, in order.
+    beside: Vec<String>,
 }
 
 /// `branch` as a set operation reads it. A catalog lookup error is returned.
 ///
 /// A star of one schemaless join side beside a column of the same name is
 /// refused: with no positions the operation pairs such rows by name, and one
-/// name holds one of the two values.
+/// name holds one of the two values. A branch of stars alone over every side
+/// keeps its rows, and [`check_join_sides`] decides if the branches pair.
 pub fn set_op_branch<'p>(
     branch: &'p SqlPlan,
     catalog: &dyn SqlCatalog,
@@ -74,13 +90,11 @@ pub fn set_op_branch<'p>(
 ) -> Result<SetOpBranch<'p>, SqlError> {
     let (plan, schema) = runnable_branch(catalog, branch, database_id)?;
     let ordered = positions_known(branch, &schema, catalog, database_id)?;
-    if !ordered && !holds_one_name_per_column(&plan, &schema) {
-        return Err(SqlError::FeatureNotSupported {
-            detail: "a UNION, INTERSECT or EXCEPT branch selects `t.*` of a schemaless relation \
-                     beside another column of the same name. List the columns by name"
-                .into(),
-        });
-    }
+    let join_sides = if !ordered && !holds_one_name_per_column(&plan, &schema) {
+        Some(whole_join_sides(&plan, &schema).ok_or_else(unpaired_join_star)?)
+    } else {
+        None
+    };
     let (columns, beside_star) = if ordered {
         let keys = schema.columns.into_iter().map(|c| c.lookup_key);
         (keys.collect(), Vec::new())
@@ -98,7 +112,91 @@ pub fn set_op_branch<'p>(
         columns,
         beside_star,
         computed: schema.cp_computed,
+        join_sides,
     })
+}
+
+fn unpaired_join_star() -> SqlError {
+    SqlError::FeatureNotSupported {
+        detail: "a UNION, INTERSECT or EXCEPT branch selects `t.*` of a schemaless relation \
+                 beside another column of the same name. List the columns by name"
+            .into(),
+    }
+}
+
+/// The joined relations `plan` shows, and the computed entries beside them.
+/// `None` unless its stars show every joined relation once.
+///
+/// With every relation shown, the rows hold no column that the branch leaves
+/// out. An entry beside the stars has a key of its own, so it is computed and
+/// shares its name with no column of a star.
+fn whole_join_sides(plan: &SqlPlan, schema: &OutputSchema) -> Option<JoinRows> {
+    let starred = |index: &usize| {
+        let mut spans = schema.star.spans.iter();
+        spans.any(|span| span.columns.contains(index))
+    };
+    let (shown, entries): (Vec<_>, Vec<_>) = schema
+        .columns
+        .iter()
+        .enumerate()
+        .partition(|(index, _)| starred(index));
+    let mut beside: Vec<String> = Vec::with_capacity(entries.len());
+    for (_, entry) in entries {
+        let name = &entry.display_name;
+        let taken = shown.iter().any(|(_, column)| column.display_name == *name)
+            || beside.contains(&entry.lookup_key);
+        // A computed entry is keyed by its alias, or by the internal key that
+        // shows it. A renamed column is keyed by its source.
+        if taken || computed_display_name(&entry.lookup_key) != name.as_str() {
+            return None;
+        }
+        beside.push(entry.lookup_key.clone());
+    }
+    let sides = schema.star.spans.iter().flat_map(|span| &span.sides);
+    let sides: Vec<String> = sides
+        .map(|side| side.qualifier.clone())
+        .collect::<Option<_>>()?;
+    let each_once = sides
+        .iter()
+        .enumerate()
+        .all(|(index, side)| !sides[..index].contains(side));
+    (each_once && joined_relations(plan) == Some(sides.len())).then_some(JoinRows { sides, beside })
+}
+
+/// How many relations of a FROM clause `plan` joins. `None` when the join
+/// reads a subquery of another clause, or a LATERAL one.
+fn joined_relations(plan: &SqlPlan) -> Option<usize> {
+    match plan {
+        SqlPlan::Join {
+            left,
+            right,
+            join_type:
+                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Cross,
+            ..
+        } => Some(joined_relations(left)? + joined_relations(right)?),
+        SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_) => None,
+        SqlPlan::Subquery { input, .. } if matches!(**input, SqlPlan::Join { .. }) => {
+            joined_relations(input)
+        }
+        _ => Some(1),
+    }
+}
+
+/// Refuse branches that return whole join rows and do not pair.
+///
+/// Such rows pair by `relation.column`, so every branch shows the same
+/// relations in the same order. `nested` refuses the rows for a reader that
+/// takes them by key and has no name for the relation: a tail of the operation
+/// itself, or another set operation.
+pub fn check_join_sides(sides: &[Option<JoinRows>], nested: bool) -> Result<(), SqlError> {
+    if sides.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let pairs = sides.iter().all(|other| other == &sides[0]);
+    if nested || !pairs {
+        return Err(unpaired_join_star());
+    }
+    Ok(())
 }
 
 /// Whether the columns of `schema`, the schema of `branch`, stand in SELECT

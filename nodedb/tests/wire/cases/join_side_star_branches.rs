@@ -116,3 +116,51 @@ async fn a_star_of_one_side_names_its_columns_in_branches_and_tails() {
         }
     }
 }
+
+/// Branches that star one join of schemaless relations pair by relation and
+/// column, so the statement shows every value. Another order of the relations
+/// does not pair. No catalog says which relation holds the undeclared `n`, so
+/// a read by that name is ambiguous, and the error names the repair.
+#[tokio::test]
+async fn whole_rows_of_one_schemaless_join_pair_across_branches() {
+    let server = TestServer::start().await;
+    for sql in [
+        "CREATE COLLECTION wj_t",
+        "CREATE COLLECTION wj_r",
+        "INSERT INTO wj_t (id, g, n) VALUES ('1', 'x', 3), ('2', 'x', 5)",
+        "INSERT INTO wj_r (id, g) VALUES ('10', 'x')",
+    ] {
+        server.exec(sql).await.expect(sql);
+    }
+    let join = "SELECT * FROM wj_t t JOIN wj_r r ON r.g = t.g";
+    for (sql, rows) in [
+        (format!("{join} UNION ALL {join}"), 4),
+        (format!("{join} UNION {join}"), 2),
+        (format!("{join} INTERSECT {join}"), 2),
+        (format!("{join} EXCEPT {join} WHERE t.n = 3"), 1),
+    ] {
+        let found = server.query_rows(&sql).await.expect(&sql);
+        assert_eq!(found.len(), rows, "{sql}: {found:?}");
+        for row in &found {
+            assert_eq!(row.len(), 5, "{sql}: {row:?}");
+            assert!(row.iter().any(|value| value == "10"), "{sql}: {row:?}");
+        }
+    }
+    let turned = "SELECT * FROM wj_r r JOIN wj_t t ON r.g = t.g";
+    let sql = format!("{join} UNION ALL {turned}");
+    let error = server.query_rows(&sql).await.expect_err(&sql);
+    assert!(error.contains("0A000"), "{sql}: {error}");
+
+    let sql = format!("SELECT q.n FROM ({join} UNION ALL {join}) q");
+    let error = server.query_rows(&sql).await.expect_err(&sql);
+    assert!(error.contains("42702"), "{sql}: {error}");
+    assert!(error.contains("SELECT t.n AS n"), "{sql}: {error}");
+
+    let named = "SELECT t.n AS n FROM wj_t t JOIN wj_r r ON r.g = t.g";
+    let sql = format!("SELECT q.n FROM ({named} UNION ALL {named}) q WHERE q.n = 5");
+    assert_eq!(
+        server.query_rows(&sql).await.expect(&sql),
+        vec![vec!["5"], vec!["5"]],
+        "{sql}"
+    );
+}

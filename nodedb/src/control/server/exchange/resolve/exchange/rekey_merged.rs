@@ -26,6 +26,7 @@ use nodedb_query::expr::relation_row_key;
 use nodedb_query::msgpack_scan;
 use nodedb_types::object_msgpack::{ObjectFormat, ObjectView};
 
+use super::join_sides::SideOrigins;
 use crate::control::planner::row_keys::match_side_prefix;
 
 /// Sentinel owner marking a column seen on two or more distinct sides.
@@ -135,7 +136,7 @@ fn record_rekeyed_sources(
     key_map: &HashMap<String, String>,
     sides: &[String],
     owners: &HashMap<String, usize>,
-    side_collections: &HashMap<String, String>,
+    origins: &SideOrigins,
 ) {
     for source in sources.iter_mut() {
         let GatheredSource::Renamed(renamed) = source else {
@@ -155,7 +156,7 @@ fn record_rekeyed_sources(
             };
         }
     }
-    if rekeyed_keys.is_empty() {
+    if origins.masked || rekeyed_keys.is_empty() {
         return;
     }
     let all_collections: Vec<String> = sources
@@ -166,7 +167,7 @@ fn record_rekeyed_sources(
         })
         .collect();
     for (idx, output_key, shown, multi) in rekeyed_keys {
-        let known = sides.get(*idx).and_then(|s| side_collections.get(s));
+        let known = sides.get(*idx).and_then(|s| origins.collections.get(s));
         let targets: &[String] = match known {
             Some(coll) => std::slice::from_ref(coll),
             None => &all_collections,
@@ -208,7 +209,7 @@ fn merged_sides(sources: &[GatheredSource]) -> Option<Vec<String>> {
 pub(in crate::control::server::exchange::resolve) fn rekey_inline_if_merged(
     rows: Vec<u8>,
     sources: &mut Vec<GatheredSource>,
-    side_collections: &HashMap<String, String>,
+    origins: &SideOrigins,
 ) -> crate::Result<Vec<u8>> {
     let Some(sides) = merged_sides(sources) else {
         return Ok(rows);
@@ -239,14 +240,7 @@ pub(in crate::control::server::exchange::resolve) fn rekey_inline_if_merged(
             &mut key_map,
         )?);
     }
-    record_rekeyed_sources(
-        sources,
-        &rekeyed_keys,
-        &key_map,
-        &sides,
-        &owners,
-        side_collections,
-    );
+    record_rekeyed_sources(sources, &rekeyed_keys, &key_map, &sides, &owners, origins);
     let mut out = Vec::with_capacity(rows.len() + rekeyed.len() * 8);
     msgpack_scan::write_array_header(&mut out, rekeyed.len());
     for row in &rekeyed {
@@ -261,7 +255,7 @@ pub(in crate::control::server::exchange::resolve) fn rekey_inline_if_merged(
 pub(in crate::control::server::exchange::resolve) fn rekey_spill_if_merged(
     path: &Path,
     sources: &mut Vec<GatheredSource>,
-    side_collections: &HashMap<String, String>,
+    origins: &SideOrigins,
 ) -> crate::Result<()> {
     let Some(sides) = merged_sides(sources) else {
         return Ok(());
@@ -322,14 +316,7 @@ pub(in crate::control::server::exchange::resolve) fn rekey_spill_if_merged(
         return Err(err);
     }
     std::fs::rename(&tmp, path).map_err(crate::Error::Io)?;
-    record_rekeyed_sources(
-        sources,
-        &rekeyed_keys,
-        &key_map,
-        &sides,
-        &owners,
-        side_collections,
-    );
+    record_rekeyed_sources(sources, &rekeyed_keys, &key_map, &sides, &owners, origins);
     Ok(())
 }
 

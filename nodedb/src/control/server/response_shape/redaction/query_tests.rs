@@ -339,6 +339,7 @@ fn a_set_operation_adds_no_mask_source() {
 
     let tail = PhysicalPlan::Query(QueryOp::PostProcess {
         input: Box::new(set_op),
+        input_rows: Default::default(),
         filters: Vec::new(),
         projection: Vec::new(),
         computed_columns: Vec::new(),

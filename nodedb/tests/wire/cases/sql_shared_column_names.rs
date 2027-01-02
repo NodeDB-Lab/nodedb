@@ -176,3 +176,94 @@ async fn a_star_over_a_join_shows_a_field_with_a_dot() {
     assert_eq!(names, ["id", "k", "a.b", "sid", "sg"]);
     assert_eq!(prepared[0].get::<_, &str>(2), "dot");
 }
+
+/// A body with a `WITH` or a derived table of its own, over a join, writes
+/// each column under its output name. `SELECT q.*` beside a column reads it
+/// by that name.
+#[tokio::test]
+async fn a_body_with_its_own_relations_over_a_join_keeps_its_values() {
+    let server = seeded().await;
+    for engine in ["document_strict", "columnar", "document_schemaless"] {
+        let t = format!("sn_n_{engine}");
+        for sql in [
+            format!(
+                "CREATE COLLECTION {t} (id INT PRIMARY KEY, g TEXT, n INT) WITH (engine='{engine}')"
+            ),
+            format!("INSERT INTO {t} (id, g, n) VALUES (1, 'x', 3)"),
+        ] {
+            server.exec(&sql).await.expect(&sql);
+        }
+        let inner = format!("(SELECT * FROM {t}) t");
+        for (body, expected) in [
+            (
+                format!(
+                    "SELECT t.id, upper(t.g) AS m FROM {inner} \
+                     WHERE EXISTS (SELECT 1 FROM sn_r r WHERE r.rg = t.g)"
+                ),
+                vec!["1", "X", "7"],
+            ),
+            (
+                format!(
+                    "SELECT t.id, t.n + 1 AS m FROM {inner} \
+                     WHERE t.n > (SELECT count(*) FROM sn_r)"
+                ),
+                vec!["1", "4", "7"],
+            ),
+            (
+                format!(
+                    "WITH a AS (SELECT id, g FROM {t}), b AS (SELECT id, rg FROM sn_r) \
+                     SELECT a.g, b.id FROM a JOIN b ON a.g = b.rg"
+                ),
+                vec!["x", "10", "7"],
+            ),
+            (
+                format!(
+                    "WITH a AS (SELECT id, g FROM {t}), b AS (SELECT id, rg FROM sn_r) \
+                     SELECT a.id, b.id FROM a JOIN b ON a.g = b.rg"
+                ),
+                vec!["1", "10", "7"],
+            ),
+        ] {
+            let sql = format!("SELECT q.*, 7 AS z FROM ({body}) q");
+            let rows = server.query_rows(&sql).await.expect(&sql);
+            assert_eq!(rows, vec![expected], "{engine}: {sql}");
+        }
+    }
+}
+
+/// The middle relation of three joined ones keeps its columns when the star
+/// over them is one side of another join. Its undeclared names are ambiguous
+/// until the body names them.
+#[tokio::test]
+async fn each_relation_of_a_schemaless_chain_reaches_an_outer_join() {
+    let server = TestServer::start().await;
+    for sql in [
+        "CREATE COLLECTION ch_t",
+        "CREATE COLLECTION ch_r",
+        "CREATE COLLECTION ch_s",
+        "INSERT INTO ch_t (id, g) VALUES ('1', 'x')",
+        "INSERT INTO ch_r (rid, rg, name) VALUES ('10', 'x', 'mid')",
+        "INSERT INTO ch_s (sid, sg, w) VALUES ('5', 'x', 'last')",
+    ] {
+        server.exec(sql).await.expect(sql);
+    }
+    let chain = "SELECT * FROM ch_t t JOIN ch_r r ON r.rg = t.g JOIN ch_s s ON s.sg = t.g";
+    let sql = format!("SELECT q.* FROM ({chain}) q CROSS JOIN ch_r z");
+    let rows = server.query_rows(&sql).await.expect(&sql);
+    assert_eq!(rows.len(), 1, "{sql}: {rows:?}");
+    for value in ["x", "mid", "last"] {
+        assert!(rows[0].iter().any(|cell| cell == value), "{sql}: {rows:?}");
+    }
+
+    let sql = format!("SELECT q.name, z.rid FROM ({chain}) q CROSS JOIN ch_r z");
+    let error = server.query_rows(&sql).await.expect_err(&sql);
+    assert!(error.contains("42702"), "{sql}: {error}");
+
+    let named = chain.replacen('*', "t.g, r.name, s.w", 1);
+    let sql = format!("SELECT q.g, q.name, q.w, z.rid FROM ({named}) q CROSS JOIN ch_r z");
+    assert_eq!(
+        server.query_rows(&sql).await.expect(&sql),
+        vec![vec!["x", "mid", "last", "10"]],
+        "{sql}"
+    );
+}

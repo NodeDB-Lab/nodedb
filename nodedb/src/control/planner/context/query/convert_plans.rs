@@ -10,8 +10,9 @@ use nodedb_physical::physical_task::PhysicalTask;
 use nodedb_sql::types::SqlPlan;
 
 use super::QueryContext;
-use crate::control::planner::row_keys::{ProbeMode, probe_plan};
+use crate::control::planner::row_keys::{ProbeMode, probe_answer, probe_plan};
 use crate::control::planner::sql_plan_convert::{ConvertContext, PlanningPurpose, convert_bound};
+use crate::control::server::response_shape::schema::OutputSchema;
 
 impl QueryContext {
     /// The conversion context for one plan batch, read from this context's
@@ -56,10 +57,26 @@ impl QueryContext {
     ) -> crate::Result<Vec<PhysicalTask>> {
         let mut ctx = self.convert_context(purpose, database_id, tenant_id);
         let tasks = convert_bound(plans, tenant_id, &mut ctx).await?;
-        let mode = ProbeMode::from_u8(self.row_key_probe.load(Ordering::Relaxed));
         for task in &tasks {
-            probe_plan(&task.plan, mode)?;
+            probe_plan(&task.plan, self.probe_mode())?;
         }
         Ok(tasks)
+    }
+
+    fn probe_mode(&self) -> ProbeMode {
+        ProbeMode::from_u8(self.row_key_probe.load(Ordering::Relaxed))
+    }
+
+    /// Compare the announced columns with the keys the statement's one task
+    /// writes. A statement of several tasks has no one plan that answers it.
+    pub(super) fn probe_statement(
+        &self,
+        tasks: &[PhysicalTask],
+        schema: &OutputSchema,
+    ) -> crate::Result<()> {
+        match tasks {
+            [task] => probe_answer(&task.plan, schema, self.probe_mode()),
+            _ => Ok(()),
+        }
     }
 }

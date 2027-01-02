@@ -4,8 +4,8 @@
 //! coordinator once, then lower to a `ProviderScan` for the relational tail.
 
 use nodedb_physical::physical_plan::{
-    ExchangeMode, ExchangeOp, GatheredSource, PhysicalPlan, QueryOp, SortKeySpec, TextOp, VectorOp,
-    plan_contains_cluster_partitioned_leaf,
+    ExchangeMode, ExchangeOp, GatheredSource, PhysicalPlan, QueryOp, SideRows, SortKeySpec, TextOp,
+    VectorOp, plan_contains_cluster_partitioned_leaf,
 };
 use nodedb_types::Surrogate;
 
@@ -37,6 +37,7 @@ use super::entry::Resolved;
 /// as one value instead of as individually threaded arguments.
 pub(super) struct PostProcessFields {
     pub input: Box<PhysicalPlan>,
+    pub input_rows: SideRows,
     pub filters: Vec<u8>,
     pub projection: Vec<String>,
     pub computed_columns: Vec<u8>,
@@ -435,6 +436,7 @@ pub(super) async fn resolve_post_process(
 ) -> crate::Result<Resolved> {
     let PostProcessFields {
         input,
+        input_rows,
         filters,
         projection,
         computed_columns,
@@ -446,9 +448,18 @@ pub(super) async fn resolve_post_process(
     } = fields;
 
     let join_sides = super::join_sides::merged_join_sides(&input);
+    let origins = super::join_sides::merged_join_side_collections(&input);
     let ChildRows { rows, mut sources } =
         materialize_child_rows(state, ctx, captures, *input).await?;
     super::join_sides::record_join_sides(&mut sources, join_sides);
+    // The rows of a named relation take their bare names, and each renamed
+    // column keeps the collection its redaction rules come from.
+    let rows = match input_rows {
+        SideRows::Derived => {
+            super::rekey_merged::rekey_inline_if_merged(rows, &mut sources, &origins)?
+        }
+        SideRows::Plain | SideRows::Chain => rows,
+    };
     Ok(Resolved::Plan(
         Box::new(PhysicalPlan::Query(QueryOp::ProviderScan {
             provider: None,

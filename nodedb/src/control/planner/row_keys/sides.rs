@@ -6,7 +6,7 @@
 //! join holds no key of the missing side, so the gathered rows alone cannot
 //! say which qualifiers are join sides. The plan can.
 
-use nodedb_physical::physical_plan::{JoinProjection, PhysicalPlan, QueryOp};
+use nodedb_physical::physical_plan::{JoinProjection, PhysicalPlan, QueryOp, SideRows};
 use nodedb_query::expr::{ComputedColumn, SqlExpr};
 use nodedb_types::id::QualifiedCollection;
 
@@ -21,6 +21,11 @@ pub(crate) fn merged_join_sides(plan: &PhysicalPlan) -> Option<Vec<String>> {
     match op {
         QueryOp::Exchange(exchange) => return merged_join_sides(&exchange.child),
         QueryOp::UnbudgetedScan(inner) => return merged_join_sides(inner),
+        // The bare names of a named relation end the sides of its body.
+        QueryOp::PostProcess {
+            input_rows: SideRows::Derived,
+            ..
+        } => return None,
         QueryOp::PostProcess {
             input, projection, ..
         } if projection.is_empty() => return merged_join_sides(input),
@@ -82,6 +87,18 @@ pub(crate) fn merged_join_sides(plan: &PhysicalPlan) -> Option<Vec<String>> {
                 add_name(&mut sides, outer_alias);
             }
             add_name(&mut sides, lateral_alias);
+        }
+        // Branches with no column positions keep the keys of their rows. They
+        // pair by key, so each of them joins the same sides.
+        QueryOp::SetOp {
+            inputs, columns, ..
+        } if columns.iter().all(Vec::is_empty) => {
+            let (first, rest) = inputs.split_first()?;
+            let first = merged_join_sides(first)?;
+            return rest
+                .iter()
+                .all(|branch| merged_join_sides(branch).as_ref() == Some(&first))
+                .then_some(first);
         }
         _ => return None,
     }

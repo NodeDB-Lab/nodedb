@@ -109,6 +109,12 @@ pub(crate) fn rekey_join_output(body: SqlPlan) -> SqlPlan {
             right: Box::new(rekey_branch(*right)),
             all,
         },
+        // The rows of a body with definitions of its own are those of its
+        // outer query.
+        SqlPlan::Cte(CtePlan { definitions, outer }) => SqlPlan::Cte(CtePlan {
+            definitions,
+            outer: Box::new(rekey_join_output(*outer)),
+        }),
         other => other,
     }
 }
@@ -117,6 +123,15 @@ pub(crate) fn rekey_join_output(body: SqlPlan) -> SqlPlan {
 /// its columns by position, so a join that emits two columns of one name
 /// keeps its qualified keys: one bare key holds one of the two values.
 fn rekey_branch(branch: SqlPlan) -> SqlPlan {
+    let branch = match branch {
+        SqlPlan::Cte(CtePlan { definitions, outer }) => {
+            return SqlPlan::Cte(CtePlan {
+                definitions,
+                outer: Box::new(rekey_branch(*outer)),
+            });
+        }
+        branch => branch,
+    };
     let projection = match &branch {
         SqlPlan::Join { projection, .. } => projection,
         SqlPlan::Subquery {
@@ -348,6 +363,42 @@ pub(super) fn tail(input: SqlPlan, projection: Vec<Projection>) -> SqlPlan {
         offset: 0,
         distinct: false,
         limit: None,
+    }
+}
+
+/// The rows of a named relation, read whole: the renamed star `* AS *`, which
+/// no SELECT list spells.
+///
+/// The name of the relation ends the qualifiers inside its body. A join body
+/// keys its rows `side.column`, and the query around it reads `column`. The
+/// converter takes this tail off and states the rows of the input instead.
+pub(crate) fn named_rows(body: SqlPlan) -> SqlPlan {
+    let whole = Projection::Computed {
+        expr: SqlExpr::Column {
+            table: None,
+            name: "*".to_string(),
+        },
+        alias: "*".to_string(),
+    };
+    tail(body, vec![whole])
+}
+
+/// The body under a [`named_rows`] tail. `None` for any other plan.
+pub fn named_rows_body(plan: &SqlPlan) -> Option<&SqlPlan> {
+    let SqlPlan::Subquery {
+        input, projection, ..
+    } = plan
+    else {
+        return None;
+    };
+    match projection.as_slice() {
+        [
+            Projection::Computed {
+                expr: SqlExpr::Column { table: None, name },
+                alias,
+            },
+        ] if name == "*" && alias == "*" => Some(input),
+        _ => None,
     }
 }
 

@@ -161,6 +161,7 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
         // gathered here, so the relational tail never runs per-shard.
         PhysicalPlan::Query(QueryOp::PostProcess {
             input,
+            input_rows,
             filters,
             projection,
             computed_columns,
@@ -176,6 +177,7 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_exchange(
                 captures,
                 PostProcessFields {
                     input,
+                    input_rows,
                     filters,
                     projection,
                     computed_columns,

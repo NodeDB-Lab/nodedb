@@ -288,6 +288,7 @@ impl QueryContext {
             self.convert_prefetched(&plans, purpose, database_id, tenant_id)
                 .await?
         };
+        self.probe_statement(&tasks, &output_schema)?;
         self.apply_task_policy(&mut tasks, sec, tenant_id, &mut version_set)
             .await?;
         let cache_eligibility = self
@@ -379,6 +380,7 @@ impl QueryContext {
         let mut tasks = self
             .convert_prefetched(&plans, PlanningPurpose::Execute, database_id, tenant_id)
             .await?;
+        self.probe_statement(&tasks, &output_schema)?;
         self.apply_task_policy(&mut tasks, sec, tenant_id, &mut version_set)
             .await?;
         // A parameterized plan never enters a plan cache, so its verdict

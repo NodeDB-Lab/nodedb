@@ -60,8 +60,12 @@ fn single_owner_stays_bare_and_multi_owner_uses_internal_keys_with_masking() {
         GatheredSource::Collection("r".into()),
         GatheredSource::MergedJoin(vec!["t".into(), "r".into()]),
     ];
-    let out = rekey_inline_if_merged(encode_flat(&[row1, row2]), &mut sources, &HashMap::new())
-        .expect("rekey");
+    let out = rekey_inline_if_merged(
+        encode_flat(&[row1, row2]),
+        &mut sources,
+        &SideOrigins::default(),
+    )
+    .expect("rekey");
     let keys = decode_flat_keys(&out);
     assert_eq!(keys.len(), 2);
 
@@ -98,8 +102,8 @@ fn nested_internal_mark_is_stripped_before_applying_new_mark() {
         GatheredSource::Collection("s".into()),
         GatheredSource::MergedJoin(vec!["q".into(), "s".into()]),
     ];
-    let out =
-        rekey_inline_if_merged(encode_flat(&[row1]), &mut sources, &HashMap::new()).expect("rekey");
+    let out = rekey_inline_if_merged(encode_flat(&[row1]), &mut sources, &SideOrigins::default())
+        .expect("rekey");
     let keys = decode_flat_keys(&out);
     assert!(keys[0].contains(&"\u{0}r0:g".to_string()), "{keys:?}");
     assert!(keys[0].contains(&"\u{0}r1:g".to_string()), "{keys:?}");
@@ -125,8 +129,8 @@ fn renamed_column_follows_single_owner_rekey() {
         }),
         GatheredSource::MergedJoin(vec!["xx".into(), "d".into()]),
     ];
-    let out =
-        rekey_inline_if_merged(encode_flat(&[row1]), &mut sources, &HashMap::new()).expect("rekey");
+    let out = rekey_inline_if_merged(encode_flat(&[row1]), &mut sources, &SideOrigins::default())
+        .expect("rekey");
     let keys = decode_flat_keys(&out);
     assert!(keys[0].contains(&"m".to_string()), "{keys:?}");
     assert!(
@@ -158,8 +162,8 @@ fn renamed_column_follows_duplicate_and_nested_rekey() {
         }),
         GatheredSource::MergedJoin(vec!["xx".into(), "d".into()]),
     ];
-    let _ =
-        rekey_inline_if_merged(encode_flat(&[row1]), &mut sources, &HashMap::new()).expect("rekey");
+    let _ = rekey_inline_if_merged(encode_flat(&[row1]), &mut sources, &SideOrigins::default())
+        .expect("rekey");
     assert!(
         sources.iter().any(|s| matches!(
             s,
@@ -193,7 +197,7 @@ fn renamed_column_follows_spill_rekey() {
         }),
         GatheredSource::MergedJoin(vec!["xx".into(), "d".into()]),
     ];
-    rekey_spill_if_merged(&path, &mut sources, &HashMap::new()).expect("rekey spill");
+    rekey_spill_if_merged(&path, &mut sources, &SideOrigins::default()).expect("rekey spill");
     assert!(
         sources.iter().any(|s| matches!(
             s,
@@ -210,7 +214,7 @@ fn truncated_spill_frame_header_returns_error() {
     let path = dir.path().join("trunc.frames");
     std::fs::write(&path, [0x01u8, 0x02u8]).expect("write");
     let mut sources = vec![GatheredSource::MergedJoin(vec!["t".into(), "r".into()])];
-    assert!(rekey_spill_if_merged(&path, &mut sources, &HashMap::new()).is_err());
+    assert!(rekey_spill_if_merged(&path, &mut sources, &SideOrigins::default()).is_err());
 }
 
 /// R7: when side `t` belongs to `t_r7` and side `r` belongs to `r_r7`, each
@@ -227,12 +231,15 @@ fn rekeyed_duplicate_column_takes_only_its_own_side_collection() {
         GatheredSource::Collection("r_r7".into()),
         GatheredSource::MergedJoin(vec!["t".into(), "r".into()]),
     ];
-    let side_collections = HashMap::from([
+    let collections = HashMap::from([
         ("t".to_string(), "t_r7".to_string()),
         ("r".to_string(), "r_r7".to_string()),
     ]);
-    let _ = rekey_inline_if_merged(encode_flat(&[row1]), &mut sources, &side_collections)
-        .expect("rekey");
+    let origins = SideOrigins {
+        collections,
+        masked: false,
+    };
+    let _ = rekey_inline_if_merged(encode_flat(&[row1]), &mut sources, &origins).expect("rekey");
     assert!(sources.iter().any(|s| matches!(
         s,
         GatheredSource::Renamed(r)
@@ -257,4 +264,35 @@ fn rekeyed_duplicate_column_takes_only_its_own_side_collection() {
         )),
         "multi-owner ssn must not emit bare ssn entry: {sources:?}"
     );
+}
+
+/// The rows of a set operation are masked. A record of their renamed cells
+/// would mask each cell a second time.
+#[test]
+fn rows_that_redaction_ran_on_record_no_renamed_cell() {
+    let row = nodedb_types::value_to_msgpack(&Value::Object(HashMap::from([
+        ("t.g".into(), Value::String("***".into())),
+        ("r.name".into(), Value::Integer(1)),
+    ])))
+    .expect("encode");
+    for (masked, renamed) in [(false, true), (true, false)] {
+        let mut sources = vec![
+            GatheredSource::Collection("t".into()),
+            GatheredSource::MergedJoin(vec!["t".into(), "r".into()]),
+        ];
+        let origins = SideOrigins {
+            masked,
+            ..SideOrigins::default()
+        };
+        rekey_inline_if_merged(
+            encode_flat(std::slice::from_ref(&row)),
+            &mut sources,
+            &origins,
+        )
+        .expect("rekey");
+        let recorded = sources
+            .iter()
+            .any(|source| matches!(source, GatheredSource::Renamed(_)));
+        assert_eq!(recorded, renamed, "masked: {masked}");
+    }
 }

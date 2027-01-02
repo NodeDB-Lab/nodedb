@@ -337,14 +337,75 @@ pub(super) fn first_branch(body: &SqlPlan) -> &SqlPlan {
 /// Whether the rows of `plan` are a join's merged rows, which key each field
 /// `qualifier.column`.
 fn returns_merged_rows(plan: &SqlPlan) -> bool {
+    let passes_rows = match plan {
+        SqlPlan::Subquery { projection, .. } => {
+            projection.is_empty() || projection.iter().any(is_star)
+        }
+        _ => true,
+    };
+    passes_rows
+        && match plan {
+            SqlPlan::Subquery { input, .. } => returns_merged_rows(input),
+            plan => reads_join_rows(plan),
+        }
+}
+
+/// Whether the SELECT list of `plan` reads the rows of a join, which key each
+/// column `qualifier.column`.
+///
+/// Every plan has an arm, so a new one does not compile until it answers.
+fn reads_join_rows(plan: &SqlPlan) -> bool {
     match plan {
         SqlPlan::Join { .. } | SqlPlan::LateralTopK(_) | SqlPlan::LateralLoop(_) => true,
-        SqlPlan::Subquery {
-            input, projection, ..
-        } => {
-            (projection.is_empty() || projection.iter().any(is_star)) && returns_merged_rows(input)
-        }
-        _ => false,
+        SqlPlan::Subquery { input, .. } => reads_join_rows(input),
+        SqlPlan::Cte(CtePlan { outer, .. }) => reads_join_rows(outer),
+        // The arms of a set operation write row keys, and an aggregate names
+        // its own rows.
+        SqlPlan::Union { .. }
+        | SqlPlan::Intersect { .. }
+        | SqlPlan::Except { .. }
+        | SqlPlan::Aggregate { .. }
+        | SqlPlan::ConstantResult { .. }
+        | SqlPlan::Scan { .. }
+        | SqlPlan::PointGet { .. }
+        | SqlPlan::DocumentIndexLookup(_)
+        | SqlPlan::RangeScan(_)
+        | SqlPlan::TimeseriesScan(_)
+        | SqlPlan::VectorSearch { .. }
+        | SqlPlan::MultiVectorSearch { .. }
+        | SqlPlan::SparseSearch { .. }
+        | SqlPlan::TextSearch(_)
+        | SqlPlan::HybridSearch(_)
+        | SqlPlan::HybridSearchTriple(_)
+        | SqlPlan::SpatialScan { .. }
+        | SqlPlan::RecursiveScan(_)
+        | SqlPlan::RecursiveValue { .. }
+        | SqlPlan::ArraySlice { .. }
+        | SqlPlan::ArrayAgg { .. }
+        | SqlPlan::ArrayElementwise { .. }
+        | SqlPlan::Insert { .. }
+        | SqlPlan::KvInsert { .. }
+        | SqlPlan::Upsert { .. }
+        | SqlPlan::InsertSelect { .. }
+        | SqlPlan::Update { .. }
+        | SqlPlan::UpdateFrom { .. }
+        | SqlPlan::Delete { .. }
+        | SqlPlan::Truncate { .. }
+        | SqlPlan::Merge { .. }
+        | SqlPlan::TimeseriesIngest { .. }
+        | SqlPlan::VectorPrimaryInsert { .. }
+        | SqlPlan::VectorPrimaryDelete { .. }
+        | SqlPlan::VectorPrimaryUpdate { .. }
+        | SqlPlan::VectorPrimaryTruncate { .. }
+        | SqlPlan::CreateArray { .. }
+        | SqlPlan::DropArray { .. }
+        | SqlPlan::AlterArray { .. }
+        | SqlPlan::InsertArray { .. }
+        | SqlPlan::DeleteArray { .. }
+        | SqlPlan::ArrayFlush { .. }
+        | SqlPlan::ArrayCompact { .. }
+        | SqlPlan::CreateIndex { .. }
+        | SqlPlan::DropIndex { .. } => false,
     }
 }
 
@@ -364,6 +425,10 @@ pub(super) fn emits_exactly(body: &SqlPlan, names: &[String]) -> bool {
 
 /// The key each output column of `body` is emitted under, in order. `None`
 /// for a body with no SELECT list of its own, or with a star in it.
+///
+/// This is the key the rows hold and not the name the query gives. A body
+/// whose keys are not its output names is renamed by its caller, so this one
+/// answer decides what every reader finds.
 ///
 /// An unaliased expression is keyed by its text over the relation, `n + 1`,
 /// while the output column is named by its text as written, `x.n + 1`. An
@@ -387,10 +452,18 @@ pub(super) fn emitted_names(body: &SqlPlan) -> Option<Vec<String>> {
             .iter()
             .map(|column| Some(column.key_and_name(&scan.aggregates)?.1))
             .collect(),
-        plan => super::post_process::body_projection_mut(&mut plan.clone())
-            .filter(|list| !list.is_empty())?
-            .iter()
-            .map(|item| output_name(item).map(str::to_string))
-            .collect(),
+        plan => {
+            let joined = reads_join_rows(plan);
+            super::post_process::body_projection_mut(&mut plan.clone())
+                .filter(|list| !list.is_empty())?
+                .iter()
+                .map(|item| match item {
+                    // A join keys a column by its relation, and a tail over
+                    // the join passes that key on.
+                    Projection::Column(key) if joined => Some(key.clone()),
+                    item => output_name(item).map(str::to_string),
+                })
+                .collect()
+        }
     }
 }

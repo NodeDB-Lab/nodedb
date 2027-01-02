@@ -15,7 +15,7 @@ mod rows;
 mod sides;
 mod split;
 
-pub use probe::{ProbeMode, probe_plan};
+pub use probe::{ProbeMode, probe_answer, probe_plan};
 pub(crate) use rows::StatedKeys;
 pub(crate) use sides::merged_join_sides;
 pub(crate) use split::{match_side_prefix, rekey_rows};

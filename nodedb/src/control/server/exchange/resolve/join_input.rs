@@ -3,7 +3,6 @@
 //! HashJoin input-slot resolution: embed Broadcast/Gather children as inline
 //! `ProviderScan`s and gather cross-node build sides on the coordinator.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use nodedb_physical::physical_plan::{
@@ -28,7 +27,7 @@ use super::capture::{
     DistributedReadCapture, push_collection_capture, unmaterialized_probe_collection,
 };
 use super::exchange::{
-    ChildRows, Resolved, TxnRewrite, emits_search_hits, materialize_child_rows,
+    ChildRows, Resolved, SideOrigins, TxnRewrite, emits_search_hits, materialize_child_rows,
     merged_join_side_collections, merged_join_sides, provider_scan_of_rows, provider_scan_of_spill,
     record_join_sides, rekey_inline_if_merged, rekey_spill_if_merged, resolve_exchange,
     txn_aggregate,
@@ -51,19 +50,19 @@ pub(in crate::control::server::exchange::resolve) struct JoinInputSpill {
 struct EmbedOpts<'a> {
     can_spill: bool,
     rekey_merged: bool,
-    side_collections: &'a HashMap<String, String>,
+    origins: &'a SideOrigins,
 }
 
 fn finish_gathered_input(
     gathered: GatheredJoinPayload,
     mut sources: Vec<GatheredSource>,
     rekey_merged: bool,
-    side_collections: &HashMap<String, String>,
+    origins: &SideOrigins,
 ) -> crate::Result<(PhysicalPlan, crate::types::ReadShards)> {
     match gathered {
         GatheredJoinPayload::Inline { rows, read_vshards } => {
             let rows = if rekey_merged {
-                rekey_inline_if_merged(rows, &mut sources, side_collections)?
+                rekey_inline_if_merged(rows, &mut sources, origins)?
             } else {
                 rows
             };
@@ -74,7 +73,7 @@ fn finish_gathered_input(
             read_vshards,
         } => {
             if rekey_merged {
-                rekey_spill_if_merged(&spill_path, &mut sources, side_collections)?;
+                rekey_spill_if_merged(&spill_path, &mut sources, origins)?;
             }
             Ok((provider_scan_of_spill(spill_path, sources), read_vshards))
         }
@@ -181,13 +180,15 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_join_input(
             | QueryOp::PostProcess { .. }
             | QueryOp::SetOp { .. },
         ) => {
-            let side_collections = merged_join_side_collections(&side);
-            let ChildRows { rows, sources } =
+            let origins = merged_join_side_collections(&side);
+            let sides = merged_join_sides(&side);
+            let ChildRows { rows, mut sources } =
                 Box::pin(materialize_child_rows(state, scope, captures, side)).await?;
+            record_join_sides(&mut sources, sides);
             let opts = EmbedOpts {
                 can_spill,
                 rekey_merged: spill.rekey_merged,
-                side_collections: &side_collections,
+                origins: &origins,
             };
             embed_materialized_rows(state, scope, rows, sources, opts).await
         }
@@ -212,7 +213,7 @@ pub(in crate::control::server::exchange::resolve) async fn resolve_join_input(
 
 struct OrigChildShape {
     sources: Vec<GatheredSource>,
-    side_collections: HashMap<String, String>,
+    origins: SideOrigins,
     array_rows: bool,
     row_context: RowContext,
 }
@@ -226,10 +227,29 @@ impl OrigChildShape {
         record_join_sides(&mut sources, merged_join_sides(plan));
         Ok(Self {
             sources,
-            side_collections: merged_join_side_collections(plan),
+            origins: merged_join_side_collections(plan),
             array_rows: is_cluster_array_read(plan),
             row_context: describe_row_context(plan),
         })
+    }
+
+    /// The shape of `resolved`, the plan this shape was read from with its
+    /// nested inputs turned into rows. Those inputs no longer name their join
+    /// sides, so the sides stay as the whole plan stated them.
+    fn of_resolved(
+        self,
+        resolved: &PhysicalPlan,
+        database_id: crate::types::DatabaseId,
+    ) -> crate::Result<Self> {
+        let is_sides = |source: &GatheredSource| matches!(source, GatheredSource::MergedJoin(_));
+        let mut shape = Self::from_plan(resolved, database_id)?;
+        shape.sources.retain(|source| !is_sides(source));
+        shape
+            .sources
+            .extend(self.sources.into_iter().filter(is_sides));
+        shape.origins.collections.extend(self.origins.collections);
+        shape.origins.masked |= self.origins.masked;
+        Ok(shape)
     }
 }
 
@@ -286,7 +306,7 @@ async fn embed_ready_resolved(
     let opts = EmbedOpts {
         can_spill,
         rekey_merged,
-        side_collections: &orig.side_collections,
+        origins: &orig.origins,
     };
     embed_materialized_rows(state, scope, rows, orig.sources, opts).await
 }
@@ -322,7 +342,7 @@ async fn resolve_and_gather_join_child(
         }
     };
     let _spill_guard = PlanSpillGuard::from_plan(Arc::clone(&state.spill_quota), &resolved_child);
-    let shape = OrigChildShape::from_plan(&resolved_child, scope.database_id)?;
+    let shape = orig.of_resolved(&resolved_child, scope.database_id)?;
     let probe_collection = scope
         .txn_id
         .is_some()
@@ -339,12 +359,8 @@ async fn resolve_and_gather_join_child(
             opts.unbudgeted,
         ))
         .await?;
-        let (plan, read_vshards) = finish_gathered_input(
-            gathered,
-            shape.sources,
-            opts.rekey_merged,
-            &shape.side_collections,
-        )?;
+        let (plan, read_vshards) =
+            finish_gathered_input(gathered, shape.sources, opts.rekey_merged, &shape.origins)?;
         push_collection_capture(
             state,
             scope,
@@ -366,7 +382,7 @@ async fn resolve_and_gather_join_child(
         let embed = EmbedOpts {
             can_spill: opts.can_spill,
             rekey_merged: opts.rekey_merged,
-            side_collections: &shape.side_collections,
+            origins: &shape.origins,
         };
         embed_materialized_rows(state, scope, rows, shape.sources, embed).await
     }
@@ -397,7 +413,7 @@ async fn embed_materialized_rows(
     opts: EmbedOpts<'_>,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
     let rows = if opts.rekey_merged {
-        rekey_inline_if_merged(rows, &mut sources, opts.side_collections)?
+        rekey_inline_if_merged(rows, &mut sources, opts.origins)?
     } else {
         rows
     };
@@ -419,13 +435,13 @@ async fn search_hits_input(
     can_spill: bool,
     rekey_merged: bool,
 ) -> crate::Result<Option<Box<PhysicalPlan>>> {
-    let side_collections = merged_join_side_collections(&child);
+    let origins = merged_join_side_collections(&child);
     let ChildRows { rows, sources } =
         Box::pin(materialize_child_rows(state, scope, captures, child)).await?;
     let opts = EmbedOpts {
         can_spill,
         rekey_merged,
-        side_collections: &side_collections,
+        origins: &origins,
     };
     embed_materialized_rows(state, scope, rows, sources, opts).await
 }
@@ -471,7 +487,8 @@ pub(in crate::control::server::exchange::resolve) async fn gather_join_build_sid
         spill.grace_eligible,
     ))
     .await?;
-    let (plan, read_vshards) = finish_gathered_input(gathered, sources, false, &HashMap::new())?;
+    let (plan, read_vshards) =
+        finish_gathered_input(gathered, sources, false, &SideOrigins::default())?;
 
     if let Some(scan_plan) = capture_plan {
         captures.push(DistributedReadCapture {

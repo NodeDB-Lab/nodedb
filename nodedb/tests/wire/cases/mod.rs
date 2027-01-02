@@ -399,6 +399,7 @@ mod missing_vector_index_error_587;
 mod mixed_number_branches_binary;
 mod move_tenant_idempotent;
 mod move_tenant_round_trip;
+mod named_join_tail;
 mod native_api_key_dropped_user;
 mod native_cluster_array;
 mod native_index_ddl_restart;

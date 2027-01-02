@@ -11,7 +11,8 @@ use nodedb_physical::physical_plan::{ExchangeMode, ExchangeOp, QueryOp, SetOpKin
 
 use super::convert::{ConvertContext, convert_one};
 use super::output_schema::{
-    NoCollectionCatalog, SetOpBranch, check_set_op_arity, check_set_op_names, set_op_branch,
+    NoCollectionCatalog, SetOpBranch, check_join_sides, check_set_op_arity, check_set_op_names,
+    set_op_branch,
 };
 
 /// Lower a derived-table body to ONE physical relation for a post-processor
@@ -31,6 +32,28 @@ pub(super) fn convert_body_to_single_plan(
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<PhysicalPlan> {
+    convert_body(input, SetOpReader::Relation, tenant_id, ctx)
+}
+
+/// Who reads the rows of a set operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SetOpReader {
+    /// The client: the operation is the statement.
+    Client,
+    /// A query or a write, which reads the columns of a named relation. The
+    /// rows of a join in the branches take their bare names there.
+    Relation,
+    /// A tail of the operation itself, or another set operation.
+    Operation,
+}
+
+/// [`convert_body_to_single_plan`] for a set operation that `reader` reads.
+pub(super) fn convert_body(
+    input: &SqlPlan,
+    reader: SetOpReader,
+    tenant_id: TenantId,
+    ctx: &ConvertContext,
+) -> crate::Result<PhysicalPlan> {
     match input {
         SqlPlan::Union { inputs, distinct } => {
             let op = if *distinct {
@@ -42,7 +65,7 @@ pub(super) fn convert_body_to_single_plan(
                 inputs,
                 columns,
                 computed,
-            } = branch_shapes(inputs.iter(), tenant_id, ctx)?;
+            } = branch_shapes(inputs.iter(), reader, tenant_id, ctx)?;
             Ok(PhysicalPlan::Query(QueryOp::SetOp {
                 inputs,
                 op,
@@ -56,7 +79,7 @@ pub(super) fn convert_body_to_single_plan(
             } else {
                 SetOpKind::Intersect
             };
-            convert_binary_set_op(left, right, op, tenant_id, ctx)
+            convert_binary_set_op(left, right, op, reader, tenant_id, ctx)
         }
         SqlPlan::Except { left, right, all } => {
             let op = if *all {
@@ -64,7 +87,7 @@ pub(super) fn convert_body_to_single_plan(
             } else {
                 SetOpKind::Except
             };
-            convert_binary_set_op(left, right, op, tenant_id, ctx)
+            convert_binary_set_op(left, right, op, reader, tenant_id, ctx)
         }
         // Every other body lowers through the ordinary converter. Listed in
         // full so a new `SqlPlan` variant forces a decision here.
@@ -137,6 +160,7 @@ fn convert_binary_set_op(
     left: &SqlPlan,
     right: &SqlPlan,
     op: SetOpKind,
+    reader: SetOpReader,
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<PhysicalPlan> {
@@ -144,7 +168,7 @@ fn convert_binary_set_op(
         inputs,
         columns,
         computed,
-    } = branch_shapes([left, right], tenant_id, ctx)?;
+    } = branch_shapes([left, right], reader, tenant_id, ctx)?;
     Ok(PhysicalPlan::Query(QueryOp::SetOp {
         inputs,
         op,
@@ -195,6 +219,7 @@ pub(super) fn stored_catalog(
 /// response shaper cannot evaluate them for the other branches.
 fn branch_shapes<'a>(
     branches: impl IntoIterator<Item = &'a SqlPlan>,
+    reader: SetOpReader,
     tenant_id: TenantId,
     ctx: &ConvertContext,
 ) -> crate::Result<BranchShapes> {
@@ -208,16 +233,19 @@ fn branch_shapes<'a>(
     let mut columns = Vec::new();
     let mut named = Vec::new();
     let mut computed = Vec::new();
+    let mut sides = Vec::new();
     for branch in branches {
         let SetOpBranch {
             plan,
             columns: positions,
             beside_star,
             computed: evaluated,
+            join_sides,
         } = set_op_branch(branch, catalog, ctx.database_id).map_err(map)?;
-        inputs.push(convert_body_to_single_plan(&plan, tenant_id, ctx)?);
+        inputs.push(convert_body(&plan, SetOpReader::Operation, tenant_id, ctx)?);
         columns.push(positions);
         named.push(beside_star);
+        sides.push(join_sides);
         let branch_computed = evaluated
             .into_iter()
             .map(|column| crate::bridge::expr_eval::ComputedColumn {
@@ -233,6 +261,7 @@ fn branch_shapes<'a>(
             })?
         });
     }
+    check_join_sides(&sides, reader == SetOpReader::Operation).map_err(map)?;
     check_set_op_arity(&columns).map_err(map)?;
     check_set_op_names(&named, &columns).map_err(map)?;
     Ok(BranchShapes {

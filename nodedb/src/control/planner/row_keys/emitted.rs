@@ -2,7 +2,7 @@
 
 //! The keys a plan writes, read from the plan alone.
 
-use nodedb_physical::physical_plan::{JoinProjection, PhysicalPlan, QueryOp};
+use nodedb_physical::physical_plan::{JoinProjection, PhysicalPlan, QueryOp, SideRows};
 use nodedb_query::expr::ComputedColumn;
 
 use super::sides::merged_join_sides;
@@ -31,6 +31,23 @@ impl RowKeys {
             listed: Some(listed),
             bare_names,
         }
+    }
+
+    /// The keys once a named relation ends the qualifiers of a join.
+    fn under_bare_names(self) -> Self {
+        Self {
+            listed: self
+                .listed
+                .map(|keys| keys.iter().map(|key| column_of(key).to_string()).collect()),
+            bare_names: false,
+        }
+    }
+
+    /// Whether a row holds the key `name` itself. An open row answers yes.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.listed
+            .as_ref()
+            .is_none_or(|listed| listed.iter().any(|key| key == name))
     }
 
     /// Whether a read of `name` finds a key. An open row answers yes.
@@ -67,12 +84,16 @@ pub(crate) fn emitted(plan: &PhysicalPlan) -> RowKeys {
         QueryOp::UnbudgetedScan(inner) => emitted(inner),
         QueryOp::PostProcess {
             input,
+            input_rows,
             projection,
             computed_columns,
             window_functions,
             ..
         } => tail_keys(
-            emitted(input),
+            match input_rows {
+                SideRows::Derived => emitted(input).under_bare_names(),
+                SideRows::Plain | SideRows::Chain => emitted(input),
+            },
             projection,
             computed_columns,
             window_functions,

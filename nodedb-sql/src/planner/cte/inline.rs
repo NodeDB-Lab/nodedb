@@ -4,7 +4,9 @@
 //! CTE's body. Pure `SqlPlan` → `SqlPlan`, shared by every executor that
 //! lowers a `SqlPlan::Cte`.
 
-use super::inline_scan::{ScanRef, has_computed_projection, inline_cte_scan_ref};
+use super::inline_scan::{
+    ScanRef, body_of_named_relation, has_computed_projection, inline_cte_scan_ref,
+};
 use crate::types::{CtePlan, SqlPlan};
 
 /// Replace scans on `cte_name` with the CTE's actual subquery plan.
@@ -176,7 +178,7 @@ pub fn inline_cte(plan: &SqlPlan, cte_name: &str, cte_plan: &SqlPlan) -> SqlPlan
             distinct,
             limit,
         } => SqlPlan::Subquery {
-            input: Box::new(inline_cte(input, cte_name, cte_plan)),
+            input: Box::new(inline_cte_tail_input(plan, input, cte_name, cte_plan)),
             filters: filters.clone(),
             projection: projection.clone(),
             window_functions: window_functions.clone(),
@@ -301,6 +303,26 @@ pub fn inline_cte(plan: &SqlPlan, cte_name: &str, cte_plan: &SqlPlan) -> SqlPlan
         | SqlPlan::VectorPrimaryTruncate(_)
         | SqlPlan::CreateIndex(_)
         | SqlPlan::DropIndex(_) => plan.clone(),
+    }
+}
+
+/// The input of `tail`, with `cte_name` resolved.
+///
+/// A tail around a scan of the CTE reads the columns of that relation, so the
+/// body states where the qualifiers of a join inside it end. A tail that is
+/// that statement already takes the body as it is.
+fn inline_cte_tail_input(
+    tail: &SqlPlan,
+    input: &SqlPlan,
+    cte_name: &str,
+    cte_plan: &SqlPlan,
+) -> SqlPlan {
+    let inlined = inline_cte(input, cte_name, cte_plan);
+    let reads_cte = matches!(input, SqlPlan::Scan { collection, .. } if collection == cte_name);
+    if reads_cte && crate::planner::select::named_rows_body(tail).is_none() {
+        body_of_named_relation(inlined)
+    } else {
+        inlined
     }
 }
 

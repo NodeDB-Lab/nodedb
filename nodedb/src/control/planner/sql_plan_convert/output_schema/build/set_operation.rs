@@ -44,10 +44,16 @@ pub(super) fn set_operation_schema<'p>(
             let paired = if by_position {
                 Some(index)
             } else {
-                other
-                    .columns
+                // Two sides of a join can share a name, and their keys differ.
+                let columns = &other.columns;
+                let keyed = columns
                     .iter()
-                    .position(|c| c.display_name == column.display_name)
+                    .position(|c| c.lookup_key == column.lookup_key);
+                keyed.or_else(|| {
+                    columns
+                        .iter()
+                        .position(|c| c.display_name == column.display_name)
+                })
             };
             let Some((position, beside)) =
                 paired.and_then(|position| Some((position, other.columns.get(position)?)))

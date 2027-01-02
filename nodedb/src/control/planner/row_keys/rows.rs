@@ -87,7 +87,8 @@ impl StatedKeys {
     }
 }
 
-/// Whether the rows of `plan` are those of a join.
+/// Whether the rows of `plan` are those of a join. A tail with no list passes
+/// the rows of its input on.
 fn is_join(plan: &PhysicalPlan) -> bool {
     let PhysicalPlan::Query(op) = plan else {
         return false;
@@ -95,6 +96,9 @@ fn is_join(plan: &PhysicalPlan) -> bool {
     match op {
         QueryOp::Exchange(exchange) => is_join(&exchange.child),
         QueryOp::UnbudgetedScan(inner) => is_join(inner),
+        QueryOp::PostProcess {
+            input, projection, ..
+        } if projection.is_empty() => is_join(input),
         QueryOp::HashJoin { .. } | QueryOp::LateralTopK { .. } | QueryOp::LateralLoop { .. } => {
             true
         }

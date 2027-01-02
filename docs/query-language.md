@@ -1404,6 +1404,7 @@ SET TENANT = DEFAULT;
 
 A diagnostic for a query that returns an unexpected `NULL`. It compares the
 columns each step of a plan reads with the columns the step below it writes.
+It also compares the columns of the answer with the columns the last step writes.
 
 | `SET nodedb.row_key_probe` | Effect |
 |---|---|
