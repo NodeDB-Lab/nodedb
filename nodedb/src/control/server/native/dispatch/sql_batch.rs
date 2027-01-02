@@ -149,14 +149,25 @@ async fn execute_one_session_stmt(
     seq: u64,
     sql_raw: &str,
 ) -> NativeResponse {
-    let sql_trimmed = trim_leading_comments(sql_raw);
-    if sql_trimmed.is_empty() {
+    let cleaned = match nodedb_sql::parser::preprocess::lex::without_comments_checked(sql_raw) {
+        Ok(c) => c,
+        Err(_) => {
+            return crate::control::server::native::sqlstate_code::sqlstate_error(
+                seq,
+                nodedb_types::error::sqlstate::SYNTAX_ERROR,
+                "unterminated /* comment",
+            );
+        }
+    };
+    let sql_cleaned = cleaned.trim();
+    if sql_cleaned.is_empty() {
         return NativeResponse::ok(seq);
     }
+    let sql_trimmed = trim_leading_comments(sql_raw);
     let _audit = AuditScope::statement(ctx.identity, sql_trimmed);
-    let upper = sql_trimmed.to_uppercase();
+    let upper = sql_cleaned.to_uppercase();
 
-    if let Some(control) = classify_txn_control(sql_trimmed) {
+    if let Some(control) = classify_txn_control(sql_cleaned) {
         return handle_txn_control(ctx, seq, control).await;
     }
 
@@ -165,10 +176,10 @@ async fn execute_one_session_stmt(
     }
 
     if upper.starts_with("SET ") {
-        return handle_set_sql(ctx, seq, sql_trimmed);
+        return handle_set_sql(ctx, seq, sql_cleaned);
     }
-    if let Some(rest) = nodedb_types::strip_prefix_ascii_case_insensitive(sql_trimmed, "RESET ") {
-        return handle_reset(ctx, seq, rest.trim());
+    if let Some(param) = crate::control::server::shared::session::parse_reset_command(sql_cleaned) {
+        return handle_reset(ctx, seq, &param);
     }
     if let Some(target) = nodedb_sql::classify_discard(sql_trimmed) {
         return super::sql::handle_discard(ctx, seq, target);
@@ -200,7 +211,7 @@ async fn execute_one_session_stmt(
     }
 
     if upper.starts_with("SHOW ") && is_session_show(&upper) {
-        return handle_show_sql(ctx, seq, sql_trimmed);
+        return handle_show_sql(ctx, seq, sql_cleaned);
     }
 
     if let Err(e) = ctx.state.check_tenant_quota(ctx.tenant_id()) {

@@ -3,7 +3,7 @@
 //! Session parameter methods (SET/SHOW) on SessionStore.
 
 use super::connection::SessionId;
-use nodedb_sql::parser::preprocess::lex::find_ascii_case_insensitive;
+use nodedb_sql::parser::preprocess::lex::{find_ascii_case_insensitive, without_comments_checked};
 use nodedb_types::strip_prefix_ascii_case_insensitive;
 
 use super::store::SessionStore;
@@ -97,11 +97,13 @@ impl SessionStore {
 
 /// Parse a SET command: `SET [SESSION|LOCAL] key = value` or `SET key TO value`.
 ///
-/// Returns (key, value) on success, or None if not a valid SET command.
+/// Strips SQL comments outside literals/identifiers and returns `None` on
+/// unterminated block comments or invalid syntax.
 pub fn parse_set_command(sql: &str) -> Option<(String, String)> {
-    let trimmed = sql.trim();
+    let cleaned = without_comments_checked(sql).ok()?;
+    let trimmed = cleaned.trim();
 
-    // Strip SET prefix while retaining a suffix of the unchanged SQL text.
+    // Strip SET prefix while retaining a suffix of the comment-blanked SQL text.
     let rest = strip_prefix_ascii_case_insensitive(trimmed, "SET SESSION ")
         .or_else(|| strip_prefix_ascii_case_insensitive(trimmed, "SET LOCAL "))
         .or_else(|| strip_prefix_ascii_case_insensitive(trimmed, "SET "))?;
@@ -125,10 +127,18 @@ pub fn parse_set_command(sql: &str) -> Option<(String, String)> {
         return None;
     }
 
-    // Strip quotes from value.
-    let value = value.trim_matches('\'').trim_matches('"').to_string();
-
+    let value = strip_matching_quotes(value);
     Some((key.to_lowercase(), value))
+}
+
+fn strip_matching_quotes(value: &str) -> String {
+    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        return value[1..value.len() - 1].replace("''", "'");
+    }
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        return value[1..value.len() - 1].replace("\"\"", "\"");
+    }
+    value.to_string()
 }
 
 /// Known PostgreSQL runtime parameters that `SHOW <name>` is allowed to
@@ -271,10 +281,29 @@ pub fn is_known_pg_runtime_parameter(name: &str) -> bool {
 
 /// Parse a SHOW command: `SHOW <parameter>` or `SHOW ALL`.
 ///
-/// Returns the parameter name, or "all" for SHOW ALL.
+/// Strips SQL comments outside literals/identifiers and returns the lowercased
+/// parameter name (or `"all"` for `SHOW ALL`).
 pub fn parse_show_command(sql: &str) -> Option<String> {
-    let trimmed = sql.trim();
+    let cleaned = without_comments_checked(sql).ok()?;
+    let trimmed = cleaned.trim();
     let param = strip_prefix_ascii_case_insensitive(trimmed, "SHOW ")?
+        .trim()
+        .to_lowercase();
+    if param.is_empty() {
+        return None;
+    }
+
+    Some(param)
+}
+
+/// Parse a RESET command: `RESET <parameter>` or `RESET ALL`.
+///
+/// Strips SQL comments outside literals/identifiers and returns the lowercased
+/// parameter name (or `"all"` for `RESET ALL`).
+pub fn parse_reset_command(sql: &str) -> Option<String> {
+    let cleaned = without_comments_checked(sql).ok()?;
+    let trimmed = cleaned.trim();
+    let param = strip_prefix_ascii_case_insensitive(trimmed, "RESET ")?
         .trim()
         .to_lowercase();
     if param.is_empty() {
@@ -401,5 +430,32 @@ mod tests {
         );
         assert_eq!(parse_show_command("SHOW ALL"), Some("all".into()));
         assert_eq!(parse_show_command("SHOW"), None);
+    }
+
+    #[test]
+    fn parse_session_commands_strip_comments_and_keep_literals() {
+        assert_eq!(
+            parse_set_command("-- lead\nSET search_path /* mid */ = /* v */ 'public' -- tail"),
+            Some(("search_path".into(), "public".into()))
+        );
+        assert_eq!(
+            parse_set_command("SET/*c*/search_path/*c*/TO/*c*/public"),
+            Some(("search_path".into(), "public".into()))
+        );
+        assert_eq!(
+            parse_set_command("SET application_name = 'a /* b */ -- c' -- tail"),
+            Some(("application_name".into(), "a /* b */ -- c".into()))
+        );
+        assert_eq!(
+            parse_show_command("/* outer /* inner */ still */ SHOW search_path -- tail"),
+            Some("search_path".into())
+        );
+        assert_eq!(
+            parse_reset_command("/* c */ RESET /* mid */ search_path /* tail */"),
+            Some("search_path".into())
+        );
+        assert_eq!(parse_show_command("/* unterminated SHOW search_path"), None);
+        assert_eq!(parse_set_command("/* unterminated SET a = 1"), None);
+        assert_eq!(parse_reset_command("/* unterminated RESET a"), None);
     }
 }

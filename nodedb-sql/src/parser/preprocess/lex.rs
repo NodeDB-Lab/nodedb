@@ -335,6 +335,11 @@ pub fn keyword_positions_outside_literals(sql: &str, kw: &str) -> Vec<usize> {
     positions
 }
 
+/// Returned when a block comment (`/* ...`) reaches EOF before closing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("unterminated /* comment")]
+pub struct UnterminatedBlockComment;
+
 /// `sql` with one space in place of each comment. Literals and quoted
 /// identifiers keep their text.
 pub fn without_comments(sql: &str) -> String {
@@ -347,6 +352,46 @@ pub fn without_comments(sql: &str) -> String {
             SqlSegment::LineComment(_) | SqlSegment::BlockComment(_) => " ",
         })
         .collect()
+}
+
+/// Like [`without_comments`], but returns [`UnterminatedBlockComment`] when a
+/// block comment (`/* ...`, nestable) reaches EOF without closing.
+pub fn without_comments_checked(sql: &str) -> Result<String, UnterminatedBlockComment> {
+    let segs = segments(sql);
+    let mut out = String::with_capacity(sql.len());
+    for segment in segs {
+        match segment {
+            SqlSegment::Text(text)
+            | SqlSegment::SingleQuotedString(text)
+            | SqlSegment::QuotedIdent(text) => out.push_str(text),
+            SqlSegment::LineComment(_) => out.push(' '),
+            SqlSegment::BlockComment(text) => {
+                if !block_comment_closed(text) {
+                    return Err(UnterminatedBlockComment);
+                }
+                out.push(' ');
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn block_comment_closed(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            depth = depth.saturating_sub(1);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    depth == 0
 }
 
 #[cfg(test)]

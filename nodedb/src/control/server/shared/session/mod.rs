@@ -79,7 +79,7 @@ pub use self::deadline::{
     statement_total_budget,
 };
 pub use self::outcome::{AbortReason, CommitOutcome, TxnDataPlane};
-pub use self::params::{parse_set_command, parse_show_command};
+pub use self::params::{parse_reset_command, parse_set_command, parse_show_command};
 pub use self::read_set::{
     EngineTag, ReadCapture, ReadKey, ReadPoint, ReadSetEntry, record_read_set,
 };
