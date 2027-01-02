@@ -33,6 +33,7 @@ impl From<ErrorCode> for DataPlaneErrorCode {
     fn from(code: ErrorCode) -> Self {
         match code {
             ErrorCode::DeadlineExceeded => Self::DeadlineExceeded,
+            ErrorCode::QueryCancelled => Self::QueryCancelled,
             ErrorCode::RejectedConstraint { constraint, detail } => {
                 Self::RejectedConstraint { constraint, detail }
             }
@@ -196,6 +197,7 @@ impl From<DataPlaneErrorCode> for ErrorCode {
     fn from(code: DataPlaneErrorCode) -> Self {
         match code {
             DataPlaneErrorCode::DeadlineExceeded => Self::DeadlineExceeded,
+            DataPlaneErrorCode::QueryCancelled => Self::QueryCancelled,
             DataPlaneErrorCode::RejectedConstraint { constraint, detail } => {
                 Self::RejectedConstraint { constraint, detail }
             }

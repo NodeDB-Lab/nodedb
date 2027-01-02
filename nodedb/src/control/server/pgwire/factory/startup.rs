@@ -190,6 +190,20 @@ fn bind_connection<C: ClientInfo>(
     Ok(())
 }
 
+fn backend_pid_for_session(session_id: SessionId) -> i32 {
+    let raw = match session_id {
+        SessionId::Connection(id) => id.get(),
+        SessionId::LegacySocket(addr) => u64::from(addr.port()).max(1),
+    };
+    ((raw.saturating_sub(1)) % (i32::MAX as u64) + 1) as i32
+}
+
+fn secret_key_i32() -> i32 {
+    let mut bytes = [0u8; 4];
+    let _ = getrandom::fill(&mut bytes);
+    i32::from_be_bytes(bytes)
+}
+
 /// pgwire refusal for an exhausted connection cap.
 ///
 /// `FATAL` closes the connection. The SQLSTATE and the message are the ones the
@@ -251,9 +265,21 @@ impl StartupHandler for AuthStartup {
                     // AuthenticationOk, for the same reason.
                     admit_connection(handler, &identity)?;
                     bind_connection(client, handler, &identity)?;
+                    let username_for_cancel = identity.username.clone();
                     // Stored only once the session is open: a statement runs
                     // for a trust connection that has a stored identity.
                     handler.sessions.set_identity(handler.session_id, identity);
+                    let pid = backend_pid_for_session(handler.session_id);
+                    let secret = secret_key_i32();
+                    client.set_pid_and_secret_key(
+                        pid,
+                        pgwire::messages::startup::SecretKey::I32(secret),
+                    );
+                    handler.sessions.set_backend_pid(handler.session_id, pid);
+                    handler
+                        .state
+                        .cancel_registry
+                        .register(pid, secret, username_for_cancel);
                     pgwire::api::auth::finish_authentication(
                         client,
                         &super::provider::nodedb_parameter_provider(),
@@ -333,6 +359,13 @@ impl StartupHandler for AuthStartup {
                             })?;
                             admit_connection(handler, &identity)?;
                             bind_connection(gate.inner(), handler, &identity)?;
+                            let pid = backend_pid_for_session(handler.session_id);
+                            let secret = secret_key_i32();
+                            gate.set_backend_key_data(pid, secret);
+                            handler.sessions.set_backend_pid(handler.session_id, pid);
+                            state
+                                .cancel_registry
+                                .register(pid, secret, identity.username.clone());
                             Ok(())
                         })();
                         match post_auth {

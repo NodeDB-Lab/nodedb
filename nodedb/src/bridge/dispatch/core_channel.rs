@@ -75,6 +75,10 @@ pub struct CoreChannel {
     /// Origins on this core whose parts are durable. The next push hands
     /// them to the core, which drops their stored write sets.
     pub settled_write_sets: Vec<Lsn>,
+
+    /// Optional cooperative cancellation flag per queued request id.
+    /// Popped in `flush_wfq` when the request enters the SPSC ring.
+    pub cancel_flags: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl CoreChannel {
@@ -116,10 +120,12 @@ impl CoreChannel {
                 group: self.journals.remove(&req_id),
                 settled: std::mem::take(&mut self.settled_write_sets),
             };
+            let cancel_flag = self.cancel_flags.remove(&req_id);
             match self.request_tx.try_push(BridgeRequest {
                 inner: req,
                 outcome_floor,
                 journal,
+                cancel_flag,
             }) {
                 Ok(()) => {
                     flushed += 1;

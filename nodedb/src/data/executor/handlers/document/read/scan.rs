@@ -190,7 +190,9 @@ impl CoreLoop {
                 // them would hand the client a truncated result set that looks
                 // complete.
                 if fetched.deadline_expired {
-                    return self.response_error(task, ErrorCode::DeadlineExceeded);
+                    let check = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+                    let _ = check.expired_now();
+                    return self.response_error(task, check.error_code());
                 }
                 // The fetch has already folded this transaction's staged
                 // writes in, applied the prefilter and the filters, and
@@ -282,8 +284,9 @@ impl CoreLoop {
                 // grows with the row count, and it has just finished. Nothing
                 // has been emitted yet, so stopping here costs the client
                 // nothing but the error.
-                if crate::data::executor::deadline::DeadlineCheck::for_task(task).expired_now() {
-                    return self.response_error(task, ErrorCode::DeadlineExceeded);
+                let sort_deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+                if sort_deadline.expired_now() {
+                    return self.response_error(task, sort_deadline.error_code());
                 }
 
                 let stream_chunk_size = self.query_tuning.stream_chunk_size;

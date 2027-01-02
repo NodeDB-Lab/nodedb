@@ -61,7 +61,6 @@ use super::hash::{
     probe_hash_index, probe_rows_into,
 };
 use super::merge_join_docs_binary;
-use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::spill::SpillLease;
@@ -321,7 +320,7 @@ impl PartitionedSpiller {
 
         while let Some(item) = queue.pop() {
             if deadline.expired_now() {
-                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                return Err(crate::Error::DataPlane(deadline.error_code()));
             }
             if budget_passed() {
                 break;
@@ -471,7 +470,7 @@ fn probe_partition_streaming(
                 (FrameStreamReader::open(&path)?, Vec::new(), 0usize);
             while let Some(row) = reader.next_row()? {
                 if base.deadline.expired_now() {
-                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                    return Err(crate::Error::DataPlane(base.deadline.error_code()));
                 }
                 bytes = bytes.saturating_add(row.len());
                 batch.push((String::new(), row));

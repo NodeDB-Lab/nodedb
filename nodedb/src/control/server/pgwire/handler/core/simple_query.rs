@@ -53,13 +53,33 @@ impl NodeDbPgHandler {
             Some(handle) => Some(handle.start_query().await),
             None => None,
         };
-        let resp = if let Some(cancel_rx) = cancel_rx {
-            match select(self.do_query(client, &query_string), cancel_rx).await {
-                Either::Left((result, _)) => result,
-                Either::Right(_) => Err(PgWireError::QueryCanceled),
+        let cancel_entry = self
+            .sessions
+            .backend_pid(self.session_id)
+            .map(|pid| self.state.cancel_registry.start_query(pid));
+        let resp = match (cancel_entry, cancel_rx) {
+            (Some((flag, _guard)), Some(cancel_rx)) => {
+                let query_fut = Box::pin(
+                    crate::bridge::dispatch::ACTIVE_CANCEL_FLAG
+                        .scope(flag, self.do_query(client, &query_string)),
+                );
+                match select(query_fut, cancel_rx).await {
+                    Either::Left((result, _)) => result,
+                    Either::Right(_) => Err(PgWireError::QueryCanceled),
+                }
             }
-        } else {
-            self.do_query(client, &query_string).await
+            (Some((flag, _guard)), None) => {
+                crate::bridge::dispatch::ACTIVE_CANCEL_FLAG
+                    .scope(flag, self.do_query(client, &query_string))
+                    .await
+            }
+            (None, Some(cancel_rx)) => {
+                match select(self.do_query(client, &query_string), cancel_rx).await {
+                    Either::Left((result, _)) => result,
+                    Either::Right(_) => Err(PgWireError::QueryCanceled),
+                }
+            }
+            (None, None) => self.do_query(client, &query_string).await,
         }?;
 
         for r in resp {

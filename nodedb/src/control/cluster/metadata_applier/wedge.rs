@@ -73,6 +73,7 @@ pub fn classify(error: &crate::Error) -> ApplyFailureClass {
         | crate::Error::RejectedAuthz { .. }
         | crate::Error::OffsetRegression { .. }
         | crate::Error::DeadlineExceeded { .. }
+        | crate::Error::QueryCancelled { .. }
         | crate::Error::ConflictRetry { .. }
         | crate::Error::CalvinSerializationConflict
         | crate::Error::CalvinParticipantError

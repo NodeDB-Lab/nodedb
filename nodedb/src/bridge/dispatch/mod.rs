@@ -18,8 +18,8 @@ pub(crate) mod test_requests;
 pub use capacity_metrics::DispatchCapacityMetrics;
 pub use core_channel::{CoreChannel, CoreChannelDataSide};
 pub use dispatcher::{
-    BridgeRequest, BridgeResponse, DATA_PLANE_QUEUE_CAPACITY, DatabasePriorityResolver,
-    DefaultPriorityResolver, Dispatcher,
+    ACTIVE_CANCEL_FLAG, BridgeRequest, BridgeResponse, DATA_PLANE_QUEUE_CAPACITY,
+    DatabasePriorityResolver, DefaultPriorityResolver, Dispatcher,
 };
 pub use drain::CorePending;
 pub use journal::{JournalGroup, WriteSetJournal};

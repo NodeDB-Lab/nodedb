@@ -265,7 +265,7 @@ impl CoreLoop {
         // bytes, strict `>`).
         let build_res = build_source.for_each(self, |id, bytes| {
             if deadline.expired() {
-                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                return Err(crate::Error::DataPlane(deadline.error_code()));
             }
             // Append this row to the active side. When a buffering side crosses
             // budget, `mem::take` the buffered rows out (leaving the buffer empty)
@@ -360,7 +360,7 @@ impl CoreLoop {
                 let probe_result = (|| -> crate::Result<Vec<Vec<u8>>> {
                     probe_source.for_each(self, |_id, bytes| {
                         if deadline.expired() {
-                            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                            return Err(crate::Error::DataPlane(deadline.error_code()));
                         }
                         spiller.push_probe(bytes)
                     })?;

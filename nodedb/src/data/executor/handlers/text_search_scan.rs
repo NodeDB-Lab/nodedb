@@ -110,7 +110,7 @@ impl CoreLoop {
             self.text_eligible_rows(task, p.tid, p.collection, &gate, cut)?,
         );
         if deadline.expired_now() {
-            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            return Err(crate::Error::DataPlane(deadline.error_code()));
         }
         let staged = self.text_staged_view(task, p.tid, index, cut)?;
         // The phrase is analyzed once, with the collection's analyzer. Both
@@ -146,7 +146,7 @@ impl CoreLoop {
         }
 
         if deadline.expired_now() {
-            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            return Err(crate::Error::DataPlane(deadline.error_code()));
         }
         let scores =
             self.text_score_columns(task, p.tid, p.collection, p.scores, eligible.as_ref(), cut)?;
@@ -239,7 +239,7 @@ impl CoreLoop {
                         txn_id: Option<crate::types::TxnId>|
          -> crate::Result<ControlFlow<()>> {
             if deadline.expired() {
-                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                return Err(crate::Error::DataPlane(deadline.error_code()));
             }
             if eligible
                 .as_ref()
@@ -286,7 +286,7 @@ impl CoreLoop {
                     cut.at,
                 )? {
                     if deadline.expired() {
-                        return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                        return Err(crate::Error::DataPlane(deadline.error_code()));
                     }
                     let key = StorageKey::for_surrogate(surrogate);
                     if staged_row(&key)? {
@@ -306,9 +306,7 @@ impl CoreLoop {
                             p.collection,
                             |key, bytes| {
                                 if deadline.expired() {
-                                    return Err(crate::Error::DataPlane(
-                                        ErrorCode::DeadlineExceeded,
-                                    ));
+                                    return Err(crate::Error::DataPlane(deadline.error_code()));
                                 }
                                 if staged_row(key)? {
                                     return Ok(ControlFlow::Continue(()));
@@ -334,11 +332,11 @@ impl CoreLoop {
                             &|| deadline.expired(),
                         )?;
                         if deadline.tripped() {
-                            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                            return Err(crate::Error::DataPlane(deadline.error_code()));
                         }
                         for (key, bytes) in &rows {
                             if deadline.expired() {
-                                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                                return Err(crate::Error::DataPlane(deadline.error_code()));
                             }
                             if staged_row(key)? {
                                 continue;
@@ -358,7 +356,7 @@ impl CoreLoop {
             let staged_txn = task.request.txn_id.filter(|_| cut.merge_overlay);
             for item in rows.overlay.iter_for_collection(&coll_key) {
                 if deadline.expired() {
-                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                    return Err(crate::Error::DataPlane(deadline.error_code()));
                 }
                 let (surrogate, staged) = item?;
                 let Staged::Put(body) = &*staged else {

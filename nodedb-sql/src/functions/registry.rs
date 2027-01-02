@@ -514,6 +514,7 @@ mod tests {
                 "current_database",
                 "current_schema",
                 "pg_client_encoding",
+                "pg_backend_pid",
                 "jwt_claim",
                 "pg_encoding_to_char",
                 "format_type",

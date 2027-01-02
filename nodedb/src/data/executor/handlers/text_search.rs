@@ -134,7 +134,7 @@ impl CoreLoop {
             self.text_eligible_rows(task, p.tid, p.collection, &gate, cut)?,
         );
         if deadline.expired_now() {
-            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            return Err(crate::Error::DataPlane(deadline.error_code()));
         }
         let staged = self.text_staged_view(task, p.tid, index, cut)?;
         let hits = self.inverted.search_staged(
@@ -152,7 +152,7 @@ impl CoreLoop {
         )?;
 
         if deadline.expired_now() {
-            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            return Err(crate::Error::DataPlane(deadline.error_code()));
         }
         let scores =
             self.text_score_columns(task, p.tid, p.collection, p.scores, eligible.as_ref(), cut)?;
@@ -241,7 +241,7 @@ impl CoreLoop {
         let mut surrogates: Vec<Surrogate> = Vec::new();
         for (surrogate, score, fuzzy) in hits {
             if deadline.expired() {
-                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                return Err(crate::Error::DataPlane(deadline.error_code()));
             }
             let storage_key = nodedb_types::StorageKey::for_surrogate(surrogate);
             let read = match &staged_rows {

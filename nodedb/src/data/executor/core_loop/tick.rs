@@ -35,7 +35,8 @@ impl CoreLoop {
                 .applied_prefix
                 .observe_outcome_floor(br.outcome_floor);
             self.keep_write_set_journal(br.inner.request_id.as_u64(), br.journal);
-            self.task_queue.push(ExecutionTask::new(br.inner));
+            self.task_queue
+                .push(ExecutionTask::with_cancel_flag(br.inner, br.cancel_flag));
         }
     }
 

@@ -65,6 +65,10 @@ impl CoreLoop {
         let max_depth =
             max_depth.min(crate::engine::graph::traversal_options::MAX_GRAPH_TRAVERSAL_DEPTH);
         debug!(core = self.core_id, tid, %src, %dst, ?edge_labels, max_depth, "graph path");
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let database_id = task.request.database_id.as_u64();
         // Read-your-own-writes: fold this transaction's staged edges/tombstones
         // into the bidirectional search, including a path that must pass
@@ -78,6 +82,9 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
         let label_filter: Vec<&str> = edge_labels.iter().map(String::as_str).collect();
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         // A tenant with no CSR partition still searches its staged edges.
         let path = CsrIndex::shortest_path_on(
             csr,
@@ -131,6 +138,10 @@ impl CoreLoop {
             "graph subgraph"
         );
         let database_id = task.request.database_id.as_u64();
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let depth = depth.min(crate::engine::graph::traversal_options::MAX_GRAPH_TRAVERSAL_DEPTH);
         let refs: Vec<&str> = start_nodes.iter().map(String::as_str).collect();
         // A subgraph plan is the out-edge closure of its start nodes.
@@ -146,6 +157,9 @@ impl CoreLoop {
             Err(e) => return self.response_error(task, e),
         };
         let labels: Vec<&str> = edge_labels.iter().map(String::as_str).collect();
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         // A tenant with no CSR partition still walks its staged edges.
         let edges: Vec<(String, String, String, String)> = CsrIndex::subgraph_with_ids_on(
             csr,

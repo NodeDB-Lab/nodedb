@@ -275,7 +275,17 @@ impl ExtendedQueryHandler for NodeDbPgHandler {
         let _read_scope =
             crate::control::server::shared::session::read_scope::enter(&self.sessions, session_id);
 
-        let result = self.execute_prepared(client, portal, max_rows).await;
+        let cancel_entry = self
+            .sessions
+            .backend_pid(self.session_id)
+            .map(|pid| self.state.cancel_registry.start_query(pid));
+        let result = if let Some((flag, _guard)) = cancel_entry {
+            crate::bridge::dispatch::ACTIVE_CANCEL_FLAG
+                .scope(flag, self.execute_prepared(client, portal, max_rows))
+                .await
+        } else {
+            self.execute_prepared(client, portal, max_rows).await
+        };
         // Mirror the simple-query path: surface any queued NOTICE messages
         // (e.g. `truncated_before_horizon`), shaped or raised below the
         // shaper, before returning.

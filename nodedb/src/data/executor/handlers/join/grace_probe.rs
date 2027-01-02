@@ -18,7 +18,6 @@ use super::grace_partitioner::GraceSpec;
 use super::hash::{HashIndex, ProbeParams, emit_unmatched_right_into, probe_rows_into};
 use super::row_source::RowSource;
 use super::scalar_left::JoinProbeFault;
-use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::deadline::DeadlineCheck;
 use crate::data::executor::handlers::scan_budget::{RowBudget, budget_exceeded};
@@ -101,7 +100,7 @@ impl CoreLoop {
 
         probe_source.for_each(self, |id, bytes| {
             if deadline.expired() {
-                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                return Err(crate::Error::DataPlane(deadline.error_code()));
             }
             batch_bytes = batch_bytes
                 .saturating_add(bytes.len())

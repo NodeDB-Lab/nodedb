@@ -341,3 +341,38 @@ fn the_scan_refuses_all_versions() {
     let resp = scan_at(&mut h, &aid, nodedb_types::SystemTimeScope::AllVersions);
     assert_eq!(resp.status, Status::Error, "all-versions must be refused");
 }
+
+#[test]
+fn surrogate_scan_aborts_on_expired_deadline() {
+    let mut h = Harness::new();
+    let s = schema_2d_f64("sbs_deadline");
+    let aid = ArrayId::new(TenantId::new(1), "sbs_deadline");
+    h.open(&aid, &s, 0xC4);
+
+    let slice = ArraySlice::new(vec![
+        Some(DimRange::new(DomainBound::Int64(0), DomainBound::Int64(15))),
+        Some(DimRange::new(DomainBound::Int64(0), DomainBound::Int64(15))),
+    ]);
+    let slice_bytes = zerompk::to_msgpack_vec(&slice).expect("encode slice");
+    let mut req = make_request(
+        PhysicalPlan::Array(ArrayOp::SurrogateBitmapScan {
+            array_id: aid.clone(),
+            slice_msgpack: slice_bytes.clone(),
+            system_time: nodedb_types::SystemTimeScope::Current,
+        }),
+        99,
+    );
+    req.deadline = Instant::now() - Duration::from_secs(1);
+    let task = crate::data::executor::task::ExecutionTask::new(req);
+    let resp = h.core.dispatch_array_surrogate_bitmap_scan(
+        &task,
+        &aid,
+        &slice_bytes,
+        nodedb_types::SystemTimeScope::Current,
+    );
+    assert_eq!(resp.status, Status::Error);
+    assert!(matches!(
+        resp.error_code.as_deref(),
+        Some(ErrorCode::DeadlineExceeded)
+    ));
+}

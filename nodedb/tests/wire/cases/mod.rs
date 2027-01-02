@@ -433,6 +433,7 @@ mod procedure_sync_triggers;
 mod procedure_with_options;
 mod quantified_subquery_556;
 mod quantified_subquery_564;
+mod query_cancel;
 mod query_function_authorization;
 mod query_function_engine_gate;
 mod query_function_recognition;

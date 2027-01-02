@@ -96,7 +96,7 @@ fn grouping_set_rows(
     let mut all_rows: Vec<Value> = Vec::new();
     for set in grouping_sets {
         if deadline.expired_now() {
-            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            return Err(crate::Error::DataPlane(deadline.error_code()));
         }
         let grouping_id = grouping_bitmask(set, group_by.len())?;
         // The active keys in GROUP BY order, so the group key's slots follow
@@ -109,7 +109,7 @@ fn grouping_set_rows(
         let mut groups: HashMap<String, GroupState> = HashMap::new();
         for (seq, raw) in rows.iter().enumerate() {
             if deadline.expired() {
-                return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                return Err(crate::Error::DataPlane(deadline.error_code()));
             }
             let (key, values) = msgpack_scan::build_group_key_values(raw, &active_specs, crs)?;
             let state = match groups.entry(key) {
@@ -174,7 +174,7 @@ fn matching_rows<'d>(
     let mut rows = Vec::with_capacity(docs.len());
     for (_, raw) in docs {
         if deadline.expired() {
-            return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+            return Err(crate::Error::DataPlane(deadline.error_code()));
         }
         if ScanFilter::rls_then_where_binary(rls, filters, raw, crs)? {
             rows.push(raw.as_slice());

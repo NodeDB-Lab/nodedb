@@ -41,6 +41,7 @@ pub(super) fn compensation_hint_for_dispatch_error(e: &crate::Error) -> Compensa
         },
         // Never judged the write: re-push it.
         crate::Error::DeadlineExceeded { .. }
+        | crate::Error::QueryCancelled { .. }
         | crate::Error::ConflictRetry { .. }
         | crate::Error::CalvinSerializationConflict
         | crate::Error::CalvinParticipantError
@@ -209,6 +210,7 @@ fn compensation_hint_for_code(code: &ErrorCode) -> CompensationHint {
         },
         // Never judged the write: re-push it.
         ErrorCode::DeadlineExceeded
+        | ErrorCode::QueryCancelled
         | ErrorCode::ExpiredBeforeExecution
         | ErrorCode::ResourcesExhausted
         | ErrorCode::Backpressure { .. }

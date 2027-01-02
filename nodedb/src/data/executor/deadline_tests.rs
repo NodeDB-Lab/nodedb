@@ -4,8 +4,10 @@ use std::time::Duration;
 fn check_at(deadline: Instant) -> DeadlineCheck {
     DeadlineCheck {
         deadline: Some(deadline),
+        cancel_flag: None,
         countdown: Cell::new(1),
         tripped: Cell::new(false),
+        cancelled_by_user: Cell::new(false),
     }
 }
 
@@ -94,4 +96,35 @@ fn stride_bounds_clock_reads() {
     assert_eq!(check.countdown.get(), STRIDE);
     assert!(!check.expired());
     assert_eq!(check.countdown.get(), STRIDE - 1);
+}
+
+#[test]
+fn cancel_flag_trips_before_deadline_and_reports_query_cancelled() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut task = past_deadline_task(crate::bridge::envelope::Admission::Admitted);
+    task.request.deadline = Instant::now() + Duration::from_secs(3600);
+    task.cancel_flag = Some(Arc::clone(&flag));
+
+    let check = DeadlineCheck::for_task(&task);
+    assert!(!check.expired_now());
+    flag.store(true, Ordering::Relaxed);
+    assert!(check.expired_now());
+    assert!(check.tripped());
+    assert_eq!(check.error_code(), ErrorCode::QueryCancelled);
+}
+
+#[test]
+fn already_ordered_ignores_cancel_flag() {
+    let flag = Arc::new(AtomicBool::new(true));
+    let task = ExecutionTask::with_cancel_flag(
+        past_deadline_task(crate::bridge::envelope::Admission::Exempt(
+            crate::bridge::envelope::ExemptReason::AlreadyOrdered,
+        ))
+        .request,
+        Some(flag),
+    );
+    let check = DeadlineCheck::for_task(&task);
+    assert!(!check.expired_now());
+    assert!(!check.tripped());
+    assert_eq!(check.error_code(), ErrorCode::DeadlineExceeded);
 }

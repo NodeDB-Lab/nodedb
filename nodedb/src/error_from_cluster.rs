@@ -96,6 +96,9 @@ impl From<Error> for nodedb_cluster::rpc_codec::TypedClusterError {
                 term: leader_term,
             },
             Error::DeadlineExceeded { .. } => TypedClusterError::DeadlineExceeded { elapsed_ms: 0 },
+            Error::QueryCancelled { .. } => TypedClusterError::DataPlane {
+                code: nodedb_cluster::rpc_codec::DataPlaneErrorCode::QueryCancelled,
+            },
             Error::RemoteTyped { code, message } => TypedClusterError::Internal {
                 code: u32::from(code.0),
                 message,

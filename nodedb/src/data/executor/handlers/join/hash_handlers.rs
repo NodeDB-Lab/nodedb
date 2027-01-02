@@ -267,7 +267,7 @@ impl CoreLoop {
         };
 
         if deadline.expired_now() {
-            return self.response_error(join.task, ErrorCode::DeadlineExceeded);
+            return self.response_error(join.task, deadline.error_code());
         }
 
         // Memory-budget guard on the hash-join probe side (left).
@@ -333,7 +333,7 @@ impl CoreLoop {
         };
 
         if deadline.expired_now() {
-            return self.response_error(join.task, ErrorCode::DeadlineExceeded);
+            return self.response_error(join.task, deadline.error_code());
         }
 
         let database_id = join.task.request.database_id;

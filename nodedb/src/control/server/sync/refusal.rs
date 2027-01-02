@@ -28,6 +28,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
             // The fail-stopped core applied nothing: a restart serves the frame.
             ErrorCode::CoreFailStopped { detail, .. } => Some(detail),
             ErrorCode::DeadlineExceeded
+            | ErrorCode::QueryCancelled
             | ErrorCode::RejectedConstraint { .. }
             | ErrorCode::RejectedPrevalidation { .. }
             | ErrorCode::SyncRejected { .. }
@@ -91,6 +92,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
         | crate::Error::RejectedAuthz { .. }
         | crate::Error::OffsetRegression { .. }
         | crate::Error::DeadlineExceeded { .. }
+        | crate::Error::QueryCancelled { .. }
         | crate::Error::ConflictRetry { .. }
         | crate::Error::CalvinSerializationConflict
         | crate::Error::CalvinParticipantError
@@ -242,6 +244,7 @@ pub(super) fn retryable_refusal_reason(error: &crate::Error) -> Option<&str> {
 fn is_indeterminate(error: &crate::Error) -> bool {
     match error {
         crate::Error::DeadlineExceeded { .. }
+        | crate::Error::QueryCancelled { .. }
         | crate::Error::CrdtAdmissionTimeout { .. }
         | crate::Error::NoLeader { .. }
         | crate::Error::NotLeader { .. }
@@ -400,6 +403,7 @@ fn is_indeterminate(error: &crate::Error) -> bool {
 fn is_indeterminate_code(code: &ErrorCode) -> bool {
     match code {
         ErrorCode::DeadlineExceeded
+        | ErrorCode::QueryCancelled
         | ErrorCode::ExpiredBeforeExecution
         | ErrorCode::ResourcesExhausted
         | ErrorCode::Backpressure { .. }

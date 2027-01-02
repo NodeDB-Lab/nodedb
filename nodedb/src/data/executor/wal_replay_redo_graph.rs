@@ -366,6 +366,7 @@ impl CoreLoop {
             state: TaskState::Running,
             wal_lsn,
             resolved_now_ms: None,
+            cancel_flag: None,
         }
     }
 }

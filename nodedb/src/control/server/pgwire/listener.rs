@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{FutureExt, future::join_all};
-use tokio::net::TcpListener;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
@@ -140,7 +141,7 @@ impl PgListener {
             tokio::select! {
                 result = self.tcp.accept() => {
                     match result {
-                        Ok((stream, peer_addr)) => {
+                        Ok((mut stream, peer_addr)) => {
                             let tls = match crate::control::server::tls_reload::connection_acceptor(
                                 self.tls_watch.as_ref(),
                                 tls_acceptor.as_ref(),
@@ -190,10 +191,14 @@ impl PgListener {
                             info!(%peer_addr, "new pgwire connection");
                             active_connections.insert(connection_id, context);
                             let factory = Arc::clone(&factory);
+                            let cancel_state = Arc::clone(&conn_state);
                             let idle = idle_timeout_secs;
                             let absolute = absolute_timeout_secs;
                             connections.spawn(async move {
                                 let connection = async {
+                                    if try_handle_cancel_request(&mut stream, &cancel_state).await {
+                                        return;
+                                    }
                                     run_with_watchdog(
                                         stream, tls, &factory, context, cancel, idle, absolute,
                                     )
@@ -359,6 +364,46 @@ async fn run_with_watchdog(
     // On a timeout break the loop exits with `fut` still pending; it is dropped
     // here at scope end, which closes the socket. The caller then runs the
     // connection-end teardown hook.
+}
+
+/// Peek the first 8 bytes of a newly accepted socket inside its per-connection
+/// task to intercept PostgreSQL 16-byte `CancelRequest` packets without blocking
+/// the listener's `accept()` loop.
+///
+/// Returns `true` when the packet was a `CancelRequest` and the caller should
+/// close the socket without starting TLS or pgwire startup.
+async fn try_handle_cancel_request(stream: &mut TcpStream, state: &SharedState) -> bool {
+    let mut peek_buf = [0u8; 8];
+    let Ok(Ok(8)) =
+        tokio::time::timeout(Duration::from_millis(50), stream.peek(&mut peek_buf)).await
+    else {
+        return false;
+    };
+    let len = u32::from_be_bytes([peek_buf[0], peek_buf[1], peek_buf[2], peek_buf[3]]);
+    let code = u32::from_be_bytes([peek_buf[4], peek_buf[5], peek_buf[6], peek_buf[7]]);
+    if len != 16 || code != 80877102 {
+        return false;
+    }
+    let mut cancel_buf = [0u8; 16];
+    if matches!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            stream.read_exact(&mut cancel_buf)
+        )
+        .await,
+        Ok(Ok(16))
+    ) {
+        let pid =
+            i32::from_be_bytes([cancel_buf[8], cancel_buf[9], cancel_buf[10], cancel_buf[11]]);
+        let secret = i32::from_be_bytes([
+            cancel_buf[12],
+            cancel_buf[13],
+            cancel_buf[14],
+            cancel_buf[15],
+        ]);
+        state.cancel_registry.cancel_by_secret(pid, secret);
+    }
+    true
 }
 
 #[cfg(test)]

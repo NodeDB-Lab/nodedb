@@ -106,6 +106,7 @@ impl From<crate::Error> for ErrorCode {
     fn from(e: crate::Error) -> Self {
         match e {
             crate::Error::DeadlineExceeded { .. } => Self::DeadlineExceeded,
+            crate::Error::QueryCancelled { .. } => Self::QueryCancelled,
             crate::Error::RejectedConstraint {
                 constraint, detail, ..
             } => Self::RejectedConstraint { constraint, detail },

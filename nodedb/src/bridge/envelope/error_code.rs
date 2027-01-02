@@ -10,6 +10,9 @@
 pub enum ErrorCode {
     /// Request exceeded its deadline.
     DeadlineExceeded,
+    /// Statement cancelled by user request (`CancelRequest` or `pg_cancel_backend`).
+    /// SQLSTATE `57014` with message `"canceling statement due to user request"`.
+    QueryCancelled,
     /// Constraint violation at commit time.
     ///
     /// `constraint` names the kind (`unique`, `not_null`, ...). `detail`

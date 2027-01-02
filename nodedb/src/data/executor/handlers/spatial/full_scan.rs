@@ -110,7 +110,7 @@ impl CoreLoop {
         let mut results = Vec::new();
         for row in entries {
             if deadline.expired() {
-                return self.response_error(task, ErrorCode::DeadlineExceeded);
+                return self.response_error(task, deadline.error_code());
             }
             if results.len() >= stop_at {
                 break;

@@ -53,6 +53,9 @@ pub enum Error {
     #[error("request {request_id} exceeded deadline")]
     DeadlineExceeded { request_id: RequestId },
 
+    #[error("canceling statement due to user request")]
+    QueryCancelled { request_id: RequestId },
+
     #[error("write conflict on {collection}/{document_id}, retry with idempotency key")]
     ConflictRetry {
         collection: String,

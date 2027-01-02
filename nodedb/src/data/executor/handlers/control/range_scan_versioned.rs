@@ -228,7 +228,7 @@ impl CoreLoop {
         // answer. Returning it would look like a complete result, so the
         // statement fails instead.
         if deadline.tripped() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         // A stamped row names its document identity and stored interval.

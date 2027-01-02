@@ -99,6 +99,19 @@ impl SessionStore {
             .flatten()
     }
 
+    /// Record the pgwire backend PID advertised in `BackendKeyData`.
+    pub fn set_backend_pid(&self, id: impl Into<SessionId>, pid: i32) {
+        self.write_session(id, move |session| {
+            session.backend_pid = Some(pid);
+        });
+    }
+
+    /// Return the pgwire backend PID recorded for this session, if any.
+    pub fn backend_pid(&self, id: impl Into<SessionId>) -> Option<i32> {
+        self.read_session(id, |session| session.backend_pid)
+            .flatten()
+    }
+
     /// Register one immutable typed connection. Existing registrations are
     /// never overwritten, including registrations with matching endpoints.
     pub fn register_connection(

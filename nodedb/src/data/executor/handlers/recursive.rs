@@ -118,7 +118,7 @@ impl CoreLoop {
         };
         let results = match iterate(&rows, &spec, &self.crs_context()) {
             Ok(results) => results,
-            Err(e) => return self.response_error(task, recursion_error(collection, e)),
+            Err(e) => return self.response_error(task, recursion_error(collection, &deadline, e)),
         };
 
         tracing::debug!(
@@ -159,7 +159,7 @@ fn decode_columns(bytes: &[u8]) -> crate::Result<Vec<ComputedColumn>> {
 }
 
 /// The error a stopped recursion answers.
-fn recursion_error(collection: &str, error: RecursionError) -> ErrorCode {
+fn recursion_error(collection: &str, deadline: &DeadlineCheck, error: RecursionError) -> ErrorCode {
     match error {
         RecursionError::Eval(e) => ErrorCode::from(e),
         RecursionError::Project(e) => ErrorCode::from(e),
@@ -171,6 +171,6 @@ fn recursion_error(collection: &str, error: RecursionError) -> ErrorCode {
             max_depth,
         },
         RecursionError::OverBudget(code) => code,
-        RecursionError::DeadlineExceeded => ErrorCode::DeadlineExceeded,
+        RecursionError::DeadlineExceeded => deadline.error_code(),
     }
 }

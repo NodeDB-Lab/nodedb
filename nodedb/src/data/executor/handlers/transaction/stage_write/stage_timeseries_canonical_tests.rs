@@ -89,6 +89,7 @@ fn task() -> ExecutionTask {
         state: TaskState::Running,
         wal_lsn: None,
         resolved_now_ms: None,
+        cancel_flag: None,
     }
 }
 

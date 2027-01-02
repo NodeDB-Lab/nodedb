@@ -9,7 +9,6 @@
 use nodedb_types::{Surrogate, SystemTimeScope};
 
 use super::cut_rows::{SpatialRow, SpatialRowRead};
-use crate::bridge::envelope::ErrorCode;
 use crate::data::executor::core_loop::CoreLoop;
 use crate::data::executor::handlers::scan_budget::RowBudget;
 use crate::data::executor::handlers::transaction::overlay::KvBaseRow;
@@ -74,7 +73,7 @@ impl CoreLoop {
         let mut keep =
             |key: &[u8], value: &[u8], surrogate: Option<Surrogate>| -> crate::Result<()> {
                 if deadline.expired() {
-                    return Err(crate::Error::DataPlane(ErrorCode::DeadlineExceeded));
+                    return Err(crate::Error::DataPlane(deadline.error_code()));
                 }
                 let (id, body) = kv_row_to_doc_with_shape(key, value, shape.as_shape())?;
                 budget

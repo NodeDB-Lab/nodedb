@@ -103,6 +103,7 @@ pub(crate) fn classify_sync_refusal(code: &ErrorCode, field: &str) -> Option<Vio
         | ErrorCode::TransactionRollback { .. }
         | ErrorCode::CoreFailStopped { .. }
         | ErrorCode::DeadlineExceeded
+        | ErrorCode::QueryCancelled
         | ErrorCode::ExpiredBeforeExecution
         | ErrorCode::RollbackFailed { .. }
         | ErrorCode::SyncRejected { .. }

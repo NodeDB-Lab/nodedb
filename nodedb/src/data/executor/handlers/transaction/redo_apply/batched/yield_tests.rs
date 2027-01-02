@@ -104,6 +104,7 @@ impl Ring {
                     group,
                     settled: Vec::new(),
                 },
+                cancel_flag: None,
             })
             .expect("queue request");
     }

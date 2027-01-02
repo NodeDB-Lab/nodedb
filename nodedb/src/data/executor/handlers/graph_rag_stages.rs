@@ -66,6 +66,10 @@ impl CoreLoop {
             bm25,
             scope,
         } = params;
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let hits = match self.vector_leg_hits(
             task,
             &super::graph_rag::VectorLeg {
@@ -130,6 +134,10 @@ impl CoreLoop {
             scope,
         } = params;
         let database_id = task.request.database_id.as_u64();
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let mut rows: Vec<RagBindingRow> = Vec::new();
         let partition = match self.csr_view(database_id, tenant_id, Some(collection), scope) {
             Ok(partition) => partition,
@@ -147,6 +155,9 @@ impl CoreLoop {
             rows.push(RagBindingRow::KnowsCollection);
         }
         for &raw in surrogates {
+            if deadline.expired() {
+                return self.response_error(task, deadline.error_code());
+            }
             let surrogate = Surrogate::new(raw);
             let name = overlay
                 .and_then(|ov| ov.node_id_for_surrogate(&coll_key, surrogate))
@@ -159,6 +170,9 @@ impl CoreLoop {
             }
         }
         for name in names {
+            if deadline.expired() {
+                return self.response_error(task, deadline.error_code());
+            }
             let bound = overlay
                 .and_then(|ov| ov.node_surrogate(&coll_key, name))
                 .map(Surrogate::as_u32)

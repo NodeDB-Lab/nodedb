@@ -96,7 +96,7 @@ impl CoreLoop {
             };
 
         if deadline.expired_now() {
-            return self.response_error(task, ErrorCode::DeadlineExceeded);
+            return self.response_error(task, deadline.error_code());
         }
 
         match self.finalize_groups(super::finalize::FinalizeGroupsParams {

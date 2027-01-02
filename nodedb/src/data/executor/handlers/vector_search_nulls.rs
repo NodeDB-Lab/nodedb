@@ -57,6 +57,7 @@ pub(super) fn empty_index_null_response(
         Err(code) => return core.response_error(task, code),
     };
     let mut null_hits = Vec::new();
+    let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
     if let Err(e) = core.append_null_vector_hits(
         NullVectorAppend {
             database_id,
@@ -68,6 +69,7 @@ pub(super) fn empty_index_null_response(
             rls: &rls,
             residual: &residual,
             filter_bitmap,
+            deadline: &deadline,
         },
         &mut null_hits,
     ) {
@@ -89,6 +91,7 @@ pub(super) struct NullVectorAppend<'a> {
     /// Optional surrogate prefilter bitmap (e.g. from PK equality / `IN`).
     /// When `Some`, rows outside the bitmap are never appended.
     pub filter_bitmap: Option<&'a nodedb_types::SurrogateBitmap>,
+    pub deadline: &'a crate::data::executor::deadline::DeadlineCheck,
 }
 
 impl CoreLoop {
@@ -115,6 +118,7 @@ impl CoreLoop {
             rls,
             residual,
             filter_bitmap,
+            deadline,
         } = params;
         if field_name.is_empty() {
             return Ok(());
@@ -148,6 +152,9 @@ impl CoreLoop {
         let crs = self.crs_context();
         let mut pending: Vec<VectorSearchHit> = Vec::new();
         self.scan_collection_for_each(database_id, tid, collection, |row_id, bytes| {
+            if deadline.expired() {
+                return Err(crate::Error::DataPlane(deadline.error_code()));
+            }
             if let Some(limit) = top_k
                 && hits.len().saturating_add(pending.len()) >= limit
             {

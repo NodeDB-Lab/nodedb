@@ -42,6 +42,7 @@ pub(crate) fn is_unclassified_failure(e: &Error) -> bool {
         | Error::RejectedAuthz { .. }
         | Error::OffsetRegression { .. }
         | Error::DeadlineExceeded { .. }
+        | Error::QueryCancelled { .. }
         | Error::ConflictRetry { .. }
         | Error::CalvinSerializationConflict
         | Error::CalvinParticipantError

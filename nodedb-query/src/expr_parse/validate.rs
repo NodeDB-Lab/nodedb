@@ -30,6 +30,7 @@ const NON_DETERMINISTIC: &[&str] = &[
     "current_catalog",
     "current_database",
     "pg_client_encoding",
+    "pg_backend_pid",
 ];
 
 pub(super) fn validate_deterministic(expr: &SqlExpr) -> Result<(), ExprParseError> {

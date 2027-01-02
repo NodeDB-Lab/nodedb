@@ -36,6 +36,11 @@ pub struct ExecutionTask {
     /// Copied from [`Request::resolved_now_ms`](crate::bridge::envelope::Request)
     /// in [`ExecutionTask::new`], same as `wal_lsn`.
     pub resolved_now_ms: Option<u64>,
+
+    /// Optional cooperative cancellation flag propagated from
+    /// [`BridgeRequest::cancel_flag`](crate::bridge::dispatch::BridgeRequest).
+    /// Always `None` for already-ordered work (`AlreadyOrdered`).
+    pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Lifecycle states for a Data Plane task.
@@ -66,6 +71,34 @@ impl ExecutionTask {
             state: TaskState::Pending,
             wal_lsn,
             resolved_now_ms,
+            cancel_flag: None,
+        }
+    }
+
+    /// Construct a task carrying an optional cooperative cancel flag from the
+    /// bridge envelope. Already-ordered work ignores the flag.
+    pub fn with_cancel_flag(
+        request: Request,
+        cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        let wal_lsn = request.wal_lsn;
+        let resolved_now_ms = request.resolved_now_ms;
+        let cancel_flag = if matches!(
+            request.admission,
+            crate::bridge::envelope::Admission::Exempt(
+                crate::bridge::envelope::ExemptReason::AlreadyOrdered
+            )
+        ) {
+            None
+        } else {
+            cancel_flag
+        };
+        Self {
+            request,
+            state: TaskState::Pending,
+            wal_lsn,
+            resolved_now_ms,
+            cancel_flag,
         }
     }
 
@@ -78,6 +111,7 @@ impl ExecutionTask {
             state: TaskState::Pending,
             wal_lsn,
             resolved_now_ms: None,
+            cancel_flag: None,
         }
     }
 

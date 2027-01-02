@@ -15,7 +15,7 @@ pub(crate) fn error_variant_index(err: &crate::Error) -> usize {
         E::RejectedConstraint { .. } => 0,
         E::RejectedAuthz { .. } => 2,
         E::OffsetRegression { .. } => 3,
-        E::DeadlineExceeded { .. } => 4,
+        E::DeadlineExceeded { .. } | E::QueryCancelled { .. } => 4,
         E::ConflictRetry { .. } => 5,
         E::CalvinSerializationConflict => 6,
         E::CalvinParticipantError => 7,

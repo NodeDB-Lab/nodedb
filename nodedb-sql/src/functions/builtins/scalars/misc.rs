@@ -165,6 +165,16 @@ pub(super) fn misc_functions() -> Vec<FunctionMeta> {
         )
         .volatile(),
         m(
+            "pg_backend_pid",
+            Scalar,
+            0,
+            0,
+            no_trigger(),
+            Some(ColumnType::Int64),
+            arg_types::NO_ARGS,
+        )
+        .volatile(),
+        m(
             "current_schema",
             Scalar,
             0,

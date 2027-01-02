@@ -36,7 +36,12 @@ pub fn error_code_to_sqlstate(code: &ErrorCode) -> (&'static str, &'static str, 
         ErrorCode::DeadlineExceeded | ErrorCode::ExpiredBeforeExecution => (
             "ERROR",
             sqlstate::QUERY_CANCELED.0,
-            "query cancelled due to deadline".into(),
+            "query cancelled due to statement timeout".into(),
+        ),
+        ErrorCode::QueryCancelled => (
+            "ERROR",
+            sqlstate::QUERY_CANCELED.0,
+            "canceling statement due to user request".into(),
         ),
         ErrorCode::RejectedConstraint { constraint, detail } => {
             let code = constraint_sqlstate(constraint);

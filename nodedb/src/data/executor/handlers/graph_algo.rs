@@ -41,6 +41,10 @@ impl CoreLoop {
             ?scope,
             "graph algorithm dispatch"
         );
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
 
         // The export stage runs nothing: it answers this core's edges for the
         // coordinator to gather. The gathered stage reads no edges of its own.
@@ -85,6 +89,9 @@ impl CoreLoop {
                 Err(e) => self.response_error(task, ErrorCode::from(e)),
             };
         }
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
 
         run_algorithm(&scoped_csr, algorithm, params, &self.graph_tuning)
             .and_then(|batch| batch.to_msgpack())
@@ -103,6 +110,10 @@ impl CoreLoop {
         params: &AlgoParams,
         scope: &GraphReadScope,
     ) -> Response {
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         collection_edges(
             &self.edge_store,
             task.request.database_id.as_u64(),
@@ -169,5 +180,50 @@ pub(super) fn run_algorithm(
         GraphAlgorithm::Triangles => Ok(algo::triangles::run(csr, params)),
         GraphAlgorithm::Diameter => Ok(algo::diameter::run(csr, params)),
         GraphAlgorithm::KCore => Ok(algo::kcore::run(csr)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::envelope::{Admission, ExemptReason, Status};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn graph_algo_aborts_on_expired_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (core, _req_tx, _resp_rx) =
+            crate::data::executor::core_loop::tests::make_core_with_dir(dir.path());
+        let mut req = crate::data::executor::core_loop::tests::make_default_task().request;
+        req.admission = Admission::Exempt(ExemptReason::Read);
+        req.deadline = Instant::now() - Duration::from_secs(1);
+        let task = ExecutionTask::new(req);
+
+        let params = AlgoParams {
+            collection: "g".into(),
+            edge_label: None,
+            damping: None,
+            max_iterations: None,
+            tolerance: None,
+            source_node: None,
+            sample_size: None,
+            direction: None,
+            resolution: None,
+            mode: None,
+            personalization_vector: None,
+        };
+        let resp = core.execute_graph_algo(
+            &task,
+            1,
+            &GraphAlgorithm::PageRank,
+            &params,
+            &AlgoStage::Local,
+            &GraphReadScope::default(),
+        );
+        assert_eq!(resp.status, Status::Error);
+        assert!(matches!(
+            resp.error_code.as_deref(),
+            Some(ErrorCode::DeadlineExceeded)
+        ));
     }
 }

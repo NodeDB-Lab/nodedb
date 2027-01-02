@@ -118,6 +118,10 @@ impl CoreLoop {
         if let Err(resp) = self.ensure_array_open(task, array_id) {
             return resp;
         }
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
+        if deadline.expired_now() {
+            return self.response_error(task, deadline.error_code());
+        }
         let region: Option<ArrayRegion> = if region_msgpack.is_empty() {
             None
         } else {
@@ -310,8 +314,12 @@ impl CoreLoop {
         };
 
         if group_by_dim_idx < 0 {
+            let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
             let mut acc: Option<AggregateResult> = None;
             for tile in all_tiles {
+                if deadline.expired() {
+                    return self.response_error(task, deadline.error_code());
+                }
                 let sparse = match unwrap_sparse(tile) {
                     Ok(s) => s,
                     Err(code) => return self.response_error(task, code),
@@ -357,9 +365,13 @@ impl CoreLoop {
                 },
             );
         }
+        let deadline = crate::data::executor::deadline::DeadlineCheck::for_task(task);
         let mut order: Vec<CoordValue> = Vec::new();
         let mut by_key: HashMap<CoordValue, AggregateResult> = HashMap::new();
         for tile in all_tiles {
+            if deadline.expired() {
+                return self.response_error(task, deadline.error_code());
+            }
             let sparse = match unwrap_sparse(tile) {
                 Ok(s) => s,
                 Err(code) => return self.response_error(task, code),
