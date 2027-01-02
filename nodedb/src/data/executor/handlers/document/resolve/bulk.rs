@@ -143,7 +143,7 @@ impl CoreLoop {
             // Carry the logical user identity, never the hex `StorageKey`:
             // `ResolvedWrite` binds `document_id` into the surrogate catalog
             // on new-row puts, and existing-row mutations must not register
-            // the hex storage key as a second primary key (#792).
+            // the hex storage key as a second primary key.
             let doc_identity =
                 RowIdentity::of_row_value(&post, Some(&ctx.identity_column), storage_key);
             let value = doc_format::encode_typed_resolved_body(&post).map_err(ErrorCode::from)?;
@@ -212,7 +212,7 @@ impl CoreLoop {
         let mut rows: Vec<(RowIdentity, Vec<u8>)> = Vec::new();
         for (key, stored) in matched {
             // `RETURNING` and resolved mutations carry the row's logical
-            // identity, never the hex storage key (#792).
+            // identity, never the hex storage key.
             let identity = match &ctx.strict_schema {
                 Some(schema) => {
                     crate::data::executor::strict_format::binary_tuple_to_msgpack(&stored, schema)
