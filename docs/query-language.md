@@ -113,6 +113,16 @@ SELECT * FROM users u
 WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
 ```
 
+A collection with no declared columns can hold any field. So a field that no joined relation declares has no known owner when two of them have undeclared fields. An unqualified read of it is refused with SQLSTATE `42702`. Qualify the field. A query over a `SELECT *` of such a join needs the field named in the subquery:
+
+```sql
+-- Refused with 42702: users and orders can both hold a field `total`
+SELECT q.total FROM (SELECT * FROM users u JOIN orders o ON u.id = o.user_id) q;
+
+-- Answers
+SELECT q.total FROM (SELECT o.total AS total FROM users u JOIN orders o ON u.id = o.user_id) q;
+```
+
 ### Window Functions
 
 ```sql

@@ -9,6 +9,17 @@ use super::super::code::ErrorCode;
 use super::super::details::ErrorDetails;
 use super::super::types::NodeDbError;
 
+/// The text of an ambiguous column reference, on every transport.
+///
+/// It starts as PostgreSQL's does and names both repairs: the qualifier, and
+/// the alias inside a subquery whose star covers two relations.
+pub fn ambiguous_column_message(column: &str) -> String {
+    format!(
+        "column reference \"{column}\" is ambiguous: qualify it with its relation, or name it \
+         in the subquery, as in SELECT t.{column} AS {column}"
+    )
+}
+
 impl NodeDbError {
     pub fn collection_not_found(collection: impl Into<String>) -> Self {
         let collection = collection.into();
@@ -183,7 +194,7 @@ impl NodeDbError {
         let column = column.into();
         Self {
             code: ErrorCode::AMBIGUOUS_COLUMN,
-            message: format!("column reference \"{column}\" is ambiguous"),
+            message: ambiguous_column_message(&column),
             details: ErrorDetails::AmbiguousColumn { column },
             cause: None,
         }

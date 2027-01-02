@@ -78,11 +78,9 @@ pub(super) fn sqlstate_of(err: &crate::Error) -> (&'static str, &'static str, St
             format!("column \"{column}\" does not exist"),
         ),
         crate::Error::TextColumn { fault, .. } => ("ERROR", fault.sqlstate(), err.to_string()),
-        crate::Error::AmbiguousColumn { column } => (
-            "ERROR",
-            sqlstate::AMBIGUOUS_COLUMN,
-            format!("column reference \"{column}\" is ambiguous"),
-        ),
+        crate::Error::AmbiguousColumn { .. } => {
+            ("ERROR", sqlstate::AMBIGUOUS_COLUMN, err.to_string())
+        }
         crate::Error::UngroupedColumn { .. } | crate::Error::AggregateInClause { .. } => {
             ("ERROR", sqlstate::GROUPING_ERROR, err.to_string())
         }

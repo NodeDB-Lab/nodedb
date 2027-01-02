@@ -48,5 +48,6 @@ pub mod sqlstate;
 pub mod types;
 
 pub use code::ErrorCode;
+pub use ctors::read_query_auth::ambiguous_column_message;
 pub use details::ErrorDetails;
 pub use types::{NodeDbError, NodeDbResult};

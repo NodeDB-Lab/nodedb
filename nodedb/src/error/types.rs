@@ -375,7 +375,7 @@ pub enum Error {
     /// A bare column name resolved against more than one relation in scope.
     /// Propagated from `SqlError::AmbiguousColumn`; the pgwire layer renders
     /// it as SQLSTATE `42702` (ambiguous_column).
-    #[error("column reference \"{column}\" is ambiguous")]
+    #[error("{}", nodedb_types::error::ambiguous_column_message(column))]
     AmbiguousColumn { column: String },
 
     /// A grouped SELECT list read a column that is neither a GROUP BY key
